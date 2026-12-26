@@ -8,9 +8,9 @@ WhatsApp Local Vault saves a permanent, searchable copy of your iPhone WhatsApp 
 
 > ### ⬇️ Download for Mac (Apple Silicon)
 >
-> **[Download WhatsApp-Vault-0.1.0-macos-arm64.dmg](https://github.com/AppleMelonOrange/whatsapp-local-vault/releases/download/v0.1.0/WhatsApp-Vault-0.1.0-macos-arm64.dmg)** *(v0.1.0)*
+> **[Download WhatsApp-Vault-0.1.1-macos-arm64.dmg](https://github.com/AppleMelonOrange/whatsapp-local-vault/releases/download/v0.1.1/WhatsApp-Vault-0.1.1-macos-arm64.dmg)** *(v0.1.1)*
 >
-> **Mac users:** download **`WhatsApp-Vault-0.1.0-macos-arm64.dmg`** — you can ignore the `Source code (zip)` and `Source code (tar.gz)` files GitHub lists automatically.
+> **Mac users:** download **`WhatsApp-Vault-0.1.1-macos-arm64.dmg`** — you can ignore the `Source code (zip)` and `Source code (tar.gz)` files GitHub lists automatically.
 
 ---
 
@@ -39,7 +39,7 @@ WhatsApp Local Vault saves a permanent, searchable copy of your iPhone WhatsApp 
 ## How to Install & Use (4 Simple Steps)
 
 ### 1. Install the Mac App
-1. Download **[WhatsApp-Vault-0.1.0-macos-arm64.dmg](https://github.com/AppleMelonOrange/whatsapp-local-vault/releases/download/v0.1.0/WhatsApp-Vault-0.1.0-macos-arm64.dmg)**.
+1. Download **[WhatsApp-Vault-0.1.1-macos-arm64.dmg](https://github.com/AppleMelonOrange/whatsapp-local-vault/releases/download/v0.1.1/WhatsApp-Vault-0.1.1-macos-arm64.dmg)**.
 2. Open the `.dmg` file and drag **WhatsApp Vault** into **Applications**.
 3. Open **WhatsApp Vault** from Applications — it runs quietly as a **lock-shield icon** in your Mac's top menu bar and opens automatically in your web browser.
 
