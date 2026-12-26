@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover
 SPEC_DIR = Path(SPECPATH).resolve()
 ROOT_DIR = SPEC_DIR.parent.parent
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 pyproject_path = ROOT_DIR / "pyproject.toml"
 if tomllib is not None and pyproject_path.is_file():
     try:
