@@ -2389,7 +2389,8 @@ code {
   .wa-handoff-pill {
     width: 100%;
     min-height: 36px;
-    padding: 6px 10px;
+    padding: 6px 8px;
+    font-size: 12px;
   }
 
   /* Info Drawer full-screen overlay */

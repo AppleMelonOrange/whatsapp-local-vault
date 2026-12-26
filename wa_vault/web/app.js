@@ -1,13 +1,15 @@
 (() => {
   "use strict";
 
-  // Pure helper: derive WhatsApp Web & desktop/mobile app URLs for direct 1:1 chats.
-  // Returns null for groups (@g.us), unmapped @lid chats without phone digits, or invalid inputs.
+  // Pure helper: derive WhatsApp Web & desktop/mobile app URLs.
+  // Returns mode "direct" when phone digits are known, "copy_open" when only
+  // display_name is available (groups @g.us and unmapped @lid), or null otherwise.
   // Exported for Node unit tests when loaded outside a browser DOM.
   function deriveWhatsAppLinks(target) {
     const info = target && typeof target === "object" ? target : {};
     const jid = typeof info.chat_jid === "string" ? info.chat_jid.trim() : "";
     const rawPhone = typeof info.phone_number === "string" ? info.phone_number : "";
+    const displayName = typeof info.display_name === "string" ? info.display_name.trim() : "";
 
     const jidMatch = /^(\d+)@s\.whatsapp\.net$/.exec(jid);
     let digits = jidMatch ? jidMatch[1] : "";
@@ -18,14 +20,25 @@
       }
     }
 
-    if (!digits) {
-      return null;
+    if (digits) {
+      return {
+        mode: "direct",
+        digits,
+        displayName,
+        web: `https://web.whatsapp.com/send?phone=${digits}`,
+        app: `whatsapp://send?phone=${digits}`,
+      };
     }
-    return {
-      digits,
-      web: `https://web.whatsapp.com/send?phone=${digits}`,
-      app: `whatsapp://send?phone=${digits}`,
-    };
+    if (displayName) {
+      return {
+        mode: "copy_open",
+        digits: "",
+        displayName,
+        web: "https://web.whatsapp.com/",
+        app: "whatsapp://",
+      };
+    }
+    return null;
   }
 
   if (typeof document === "undefined") {
@@ -741,27 +754,45 @@
     }
     container.classList.remove("hidden");
 
-    const items = [
-      {
-        kind: "web",
-        title: "WhatsApp Web",
-        subtitle: "Open in browser",
-        href: links.web,
-        aria: "Open this chat in WhatsApp Web (new tab)",
-      },
-      {
-        kind: "app",
-        title: "WhatsApp App",
-        subtitle: "Open on device",
-        href: links.app,
-        aria: "Open this chat in the WhatsApp app",
-      },
-    ];
+    const isCopyOpen = links.mode === "copy_open";
+    const items = isCopyOpen
+      ? [
+          {
+            kind: "web",
+            title: "Copy & Open Web",
+            subtitle: "Copies name · paste in search",
+            href: links.web,
+            aria: "Copies chat name and opens WhatsApp Web",
+          },
+          {
+            kind: "app",
+            title: "Copy & Open App",
+            subtitle: "Copies name · paste in search",
+            href: links.app,
+            aria: "Copies chat name and opens WhatsApp app",
+          },
+        ]
+      : [
+          {
+            kind: "web",
+            title: "WhatsApp Web",
+            subtitle: "Open in browser",
+            href: links.web,
+            aria: "Open this chat in WhatsApp Web (new tab)",
+          },
+          {
+            kind: "app",
+            title: "WhatsApp App",
+            subtitle: "Open on device",
+            href: links.app,
+            aria: "Open this chat in the WhatsApp app",
+          },
+        ];
 
     if (variant === "bar") {
       const label = document.createElement("span");
       label.className = "wa-handoff-label";
-      label.textContent = "Continue live:";
+      label.textContent = isCopyOpen ? "No direct link —" : "Continue live:";
       container.appendChild(label);
     }
 
@@ -772,9 +803,21 @@
       a.title = item.aria;
       a.setAttribute("aria-label", item.aria);
       a.dataset.waKind = item.kind;
+      a.dataset.waMode = links.mode;
       if (item.kind === "web") {
         a.target = "_blank";
         a.rel = "noopener noreferrer";
+      }
+      if (isCopyOpen) {
+        a.addEventListener("click", () => {
+          copyTextToClipboard(links.displayName).then((ok) => {
+            showToast(
+              ok
+                ? `Copied "${links.displayName}" — paste in search`
+                : `Open WhatsApp and search for "${links.displayName}"`
+            );
+          });
+        });
       }
 
       if (variant === "tiles") {
@@ -1346,6 +1389,7 @@
     const waTarget = {
       chat_jid: c.chat_jid,
       phone_number: ct.phone_number || c.phone_number,
+      display_name: c.display_name || ct.display_name || "",
     };
     renderWhatsAppActions(body.querySelector("[data-wa-actions]"), waTarget, "tiles");
     if (ct.phone_number && state.activeChat && state.activeChat.chat_jid === c.chat_jid && !state.activeChat.phone_number) {

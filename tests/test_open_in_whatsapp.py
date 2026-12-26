@@ -36,18 +36,27 @@ class OpenInWhatsAppTests(unittest.TestCase):
             {
                 "chat_jid": "6598765432@s.whatsapp.net",
                 "phone_number": None,
+                "display_name": "Alice",
             },
             {
                 "chat_jid": "120363012345678901@g.us",
                 "phone_number": "+65 9123 4567",
+                "display_name": "Family Group",
             },
             {
                 "chat_jid": "9988776655@lid",
                 "phone_number": None,
+                "display_name": "Unmapped Contact",
             },
             {
                 "chat_jid": "9988776655@lid",
                 "phone_number": "+65 9123 4567",
+                "display_name": "Mapped Contact",
+            },
+            {
+                "chat_jid": "120363012345678901@g.us",
+                "phone_number": "+65 9123 4567",
+                "display_name": "   ",
             },
             {
                 "chat_jid": "12345;alert(1)@s.whatsapp.net",
@@ -64,6 +73,7 @@ class OpenInWhatsAppTests(unittest.TestCase):
             {
                 "chat_jid": "",
                 "phone_number": "",
+                "display_name": "",
             },
             None,
         ]
@@ -72,17 +82,39 @@ class OpenInWhatsAppTests(unittest.TestCase):
         self.assertEqual(
             results[0],
             {
+                "mode": "direct",
                 "digits": "6598765432",
+                "displayName": "Alice",
                 "web": "https://web.whatsapp.com/send?phone=6598765432",
                 "app": "whatsapp://send?phone=6598765432",
             },
         )
-        self.assertIsNone(results[1])
-        self.assertIsNone(results[2])
+        self.assertEqual(
+            results[1],
+            {
+                "mode": "copy_open",
+                "digits": "",
+                "displayName": "Family Group",
+                "web": "https://web.whatsapp.com/",
+                "app": "whatsapp://",
+            },
+        )
+        self.assertEqual(
+            results[2],
+            {
+                "mode": "copy_open",
+                "digits": "",
+                "displayName": "Unmapped Contact",
+                "web": "https://web.whatsapp.com/",
+                "app": "whatsapp://",
+            },
+        )
         self.assertEqual(
             results[3],
             {
+                "mode": "direct",
                 "digits": "6591234567",
+                "displayName": "Mapped Contact",
                 "web": "https://web.whatsapp.com/send?phone=6591234567",
                 "app": "whatsapp://send?phone=6591234567",
             },
@@ -119,18 +151,22 @@ class OpenInWhatsAppTests(unittest.TestCase):
         self.assertIn("data-wa-actions", js)
         self.assertIn('"WhatsApp Web"', js)
         self.assertIn('"WhatsApp App"', js)
+        self.assertIn('"Copy & Open Web"', js)
+        self.assertIn('"Copy & Open App"', js)
         self.assertIn('"bar"', js)
         self.assertIn('"tiles"', js)
         self.assertGreaterEqual(js.count("renderWhatsAppActions("), 4)
         self.assertNotIn("onclick=", js.lower())
+        self.assertEqual(js.count("execCommand("), 1)
+        self.assertIn("display_name:", js)
 
         renderer_match = re.search(
             r"function renderWhatsAppActions\(.*?\n  \}\n", js, re.DOTALL
         )
         self.assertIsNotNone(renderer_match)
         renderer_body = renderer_match.group(0)
-        self.assertNotIn("copyTextToClipboard", renderer_body)
-        self.assertNotIn("showToast", renderer_body)
+        self.assertIn("copyTextToClipboard(links.displayName)", renderer_body)
+        self.assertIn("showToast(", renderer_body)
         self.assertIn('classList.add("hidden")', renderer_body)
 
         self.assertIn(".wa-handoff-bar", css)
