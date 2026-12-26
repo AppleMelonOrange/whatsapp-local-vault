@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 
 def decode_wire_fields(data: bytes) -> list[tuple[int, int, bytes | int]]:
@@ -379,3 +380,136 @@ def extract_reactions(receipt_blob: bytes | None) -> list[dict[str, Any]]:
     ]
     active.sort(key=lambda item: item["ts_ms"])
     return active
+
+
+def _sanitize_http_url(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    url = raw.strip()
+    if not url or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return url
+
+
+def _first_bytes_field(
+    fields: list[tuple[int, int, bytes | int]], field_num: int
+) -> bytes | None:
+    for fnum, wtype, val in fields:
+        if fnum == field_num and wtype == 2 and isinstance(val, bytes):
+            return val
+    return None
+
+
+def _parse_template_24(inner_blob: bytes) -> dict[str, Any] | None:
+    """Decode MT 19 / MT 23 template payload (field 24 -> field 1)."""
+    title: str | None = None
+    body: str | None = None
+    footer: str | None = None
+    indexed_buttons: list[tuple[int, int, dict[str, str]]] = []
+    order = 0
+
+    for fnum, wtype, val in decode_wire_fields(inner_blob):
+        if wtype != 2 or not isinstance(val, bytes):
+            continue
+        if fnum == 2 and title is None:
+            title = _safe_utf8(val)
+        elif fnum == 6 and body is None:
+            body = _safe_utf8(val)
+        elif fnum == 7 and footer is None:
+            footer = _safe_utf8(val)
+        elif fnum == 8:
+            sub = decode_wire_fields(val)
+            btn: dict[str, str] | None = None
+            btn_idx: int | None = None
+            for sf, sw, sv in sub:
+                if sf == 4 and sw == 0 and isinstance(sv, int):
+                    btn_idx = int(sv)
+                elif sf == 1 and sw == 2 and isinstance(sv, bytes) and btn is None:
+                    bsub = decode_wire_fields(sv)
+                    label_raw = _first_bytes_field(bsub, 1)
+                    label = _safe_utf8(label_raw) if label_raw else None
+                    if label:
+                        btn = {"kind": "reply", "label": label}
+                elif sf == 2 and sw == 2 and isinstance(sv, bytes) and btn is None:
+                    bsub = decode_wire_fields(sv)
+                    label_raw = _first_bytes_field(bsub, 1)
+                    url_raw = _first_bytes_field(bsub, 2)
+                    label = _safe_utf8(label_raw) if label_raw else None
+                    safe_url = _sanitize_http_url(_safe_utf8(url_raw)) if url_raw else None
+                    if label and safe_url:
+                        btn = {"kind": "url", "label": label, "url": safe_url}
+            if btn is not None:
+                indexed_buttons.append((btn_idx if btn_idx is not None else order, order, btn))
+                order += 1
+
+    indexed_buttons.sort(key=lambda item: (item[0], item[1]))
+    buttons = [item[2] for item in indexed_buttons]
+    if not (title or body or footer or buttons):
+        return None
+    return {"body": body, "title": title, "footer": footer, "buttons": buttons}
+
+
+def _parse_template_43(inner_blob: bytes) -> dict[str, Any] | None:
+    """Decode MT 30 interactive payload (field 43 -> field 1)."""
+    body: str | None = None
+    footer: str | None = None
+    buttons: list[dict[str, str]] = []
+
+    for fnum, wtype, val in decode_wire_fields(inner_blob):
+        if wtype != 2 or not isinstance(val, bytes):
+            continue
+        if fnum == 2 and body is None:
+            body = _safe_utf8(val)
+        elif fnum == 3 and footer is None:
+            footer = _safe_utf8(val)
+        elif fnum == 5:
+            bsub_raw = _first_bytes_field(decode_wire_fields(val), 2)
+            if not bsub_raw:
+                continue
+            label_raw = _first_bytes_field(decode_wire_fields(bsub_raw), 1)
+            label = _safe_utf8(label_raw) if label_raw else None
+            if label:
+                buttons.append({"kind": "reply", "label": label})
+
+    if not (body or footer or buttons):
+        return None
+    return {"body": body, "title": None, "footer": footer, "buttons": buttons}
+
+
+def extract_template_metadata(blob: bytes | None) -> dict[str, Any] | None:
+    """Decode WhatsApp template/interactive metadata from ZWAMEDIAITEM.ZMETADATA.
+
+    Supports MT 19/23 (field 24 -> field 1) and MT 30 (field 43 -> field 1).
+    Returns {"body": str|None, "title": str|None, "footer": str|None, "buttons": [...]}
+    or None when empty, unparseable, or missing template fields.
+    """
+    if not blob or not isinstance(blob, (bytes, bytearray)) or blob.startswith(b"bplist00"):
+        return None
+
+    outer = decode_wire_fields(bytes(blob))
+    if not outer:
+        return None
+
+    for fnum, wtype, val in outer:
+        if fnum == 24 and wtype == 2 and isinstance(val, bytes):
+            inner = _first_bytes_field(decode_wire_fields(val), 1)
+            if inner:
+                parsed = _parse_template_24(inner)
+                if parsed is not None:
+                    return parsed
+
+    for fnum, wtype, val in outer:
+        if fnum == 43 and wtype == 2 and isinstance(val, bytes):
+            inner = _first_bytes_field(decode_wire_fields(val), 1)
+            if inner:
+                parsed = _parse_template_43(inner)
+                if parsed is not None:
+                    return parsed
+
+    return None

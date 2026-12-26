@@ -42,10 +42,12 @@ from wa_vault.proto import (
     extract_poll_metadata,
     extract_quote_metadata,
     extract_reactions,
+    extract_template_metadata,
 )
 from wa_vault.schema import connect_vault, init_vault_db
 
 SYSTEM_MSG_TYPES = (6, 10)
+TEMPLATE_MSG_TYPES = (19, 23, 30)
 CORE_DATA_EPOCH = 978307200  # 2001-01-01 00:00:00 UTC
 WA_SHARED_DOMAIN = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared"
 WA_SHARED_PLIST_REL = "Library/Preferences/group.net.whatsapp.WhatsApp.shared.plist"
@@ -1598,6 +1600,14 @@ def ingest_from_decrypted_files(
                             extra_obj = {"poll": poll}
                             if not text and poll.get("question"):
                                 text = poll["question"]
+                    elif msg_type in TEMPLATE_MSG_TYPES and row["media_metadata"]:
+                        tpl = extract_template_metadata(bytes(row["media_metadata"]))
+                        if tpl is not None:
+                            if not text and tpl.get("body"):
+                                text = tpl["body"]
+                            tpl_extra = _template_extra_payload(tpl)
+                            if tpl_extra:
+                                extra_obj = {"template": tpl_extra}
                     if row["receipt_info"]:
                         reactions = extract_reactions(bytes(row["receipt_info"]))
                         if reactions:
@@ -2616,6 +2626,144 @@ def refresh_vault_metadata_from_chatstorage(
         "polls_updated": polls_updated,
         "reactions_updated": reactions_updated,
         "poll_texts_updated": poll_texts_updated,
+    }
+
+
+def _template_extra_payload(tpl: dict[str, Any]) -> dict[str, Any] | None:
+    """Build extra_json['template'] without duplicating body (SSOT lives in messages.text)."""
+    payload: dict[str, Any] = {}
+    if tpl.get("title"):
+        payload["title"] = tpl["title"]
+    if tpl.get("footer"):
+        payload["footer"] = tpl["footer"]
+    if tpl.get("buttons"):
+        payload["buttons"] = tpl["buttons"]
+    return payload or None
+
+
+def backfill_template_messages(vault_dir: Path, chat_db_path: Path) -> dict[str, int]:
+    """Backfill template/interactive messages (msg_type 19, 23, 30) from ChatStorage.sqlite.
+
+    Populates messages.text when NULL/empty, merges extra_json['template'] without
+    duplicating body or clobbering existing keys (e.g. reactions), and relies on the
+    messages_au trigger to keep messages_fts in sync. Safe to run repeatedly.
+    """
+    init_vault_db(vault_dir)
+    cconn = sqlite3.connect(f"file:{chat_db_path}?mode=ro", uri=True)
+    cconn.row_factory = sqlite3.Row
+    vconn = connect_vault(vault_dir)
+
+    scanned = 0
+    matched = 0
+    updated = 0
+    texts_updated = 0
+    templates_updated = 0
+
+    try:
+        tables = {
+            r[0]
+            for r in cconn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        msg_cols = _table_columns(cconn, "ZWAMESSAGE") if "ZWAMESSAGE" in tables else set()
+        media_cols = _table_columns(cconn, "ZWAMEDIAITEM") if "ZWAMEDIAITEM" in tables else set()
+        has_template_src = (
+            "ZWAMESSAGE" in tables
+            and "ZWACHATSESSION" in tables
+            and "ZWAMEDIAITEM" in tables
+            and "ZMEDIAITEM" in msg_cols
+            and "ZMETADATA" in media_cols
+        )
+        if not has_template_src:
+            return {
+                "scanned": 0,
+                "matched": 0,
+                "updated": 0,
+                "texts_updated": 0,
+                "templates_updated": 0,
+            }
+
+        for row in cconn.execute(
+            """
+            SELECT cs.ZCONTACTJID AS chat_jid,
+                   m.ZSTANZAID AS stanza_id,
+                   mi.ZMETADATA AS media_metadata
+            FROM ZWAMESSAGE m
+            JOIN ZWACHATSESSION cs ON cs.Z_PK = m.ZCHATSESSION
+            JOIN ZWAMEDIAITEM mi ON mi.Z_PK = m.ZMEDIAITEM
+            WHERE m.ZMESSAGETYPE IN (19, 23, 30)
+              AND mi.ZMETADATA IS NOT NULL
+              AND m.ZSTANZAID IS NOT NULL
+              AND cs.ZCONTACTJID IS NOT NULL
+            """
+        ):
+            scanned += 1
+            tpl = extract_template_metadata(bytes(row["media_metadata"]))
+            if tpl is None:
+                continue
+
+            vrow = vconn.execute(
+                """
+                SELECT id, text, extra_json
+                FROM messages
+                WHERE chat_jid = ? AND stanza_id = ? AND msg_type IN (19, 23, 30)
+                """,
+                (str(row["chat_jid"]), str(row["stanza_id"])),
+            ).fetchone()
+            if not vrow:
+                continue
+            matched += 1
+
+            extra_obj: dict[str, Any] = {}
+            if vrow["extra_json"]:
+                try:
+                    parsed = json.loads(vrow["extra_json"])
+                    if isinstance(parsed, dict):
+                        extra_obj = parsed
+                except json.JSONDecodeError:
+                    extra_obj = {}
+
+            tpl_extra = _template_extra_payload(tpl)
+            need_template = bool(tpl_extra and extra_obj.get("template") != tpl_extra)
+            if need_template:
+                extra_obj["template"] = tpl_extra
+
+            need_text = bool(tpl.get("body") and not (vrow["text"] or "").strip())
+            if need_text and need_template:
+                vconn.execute(
+                    "UPDATE messages SET text = ?, extra_json = ? WHERE id = ?",
+                    (tpl["body"], json.dumps(extra_obj, ensure_ascii=False), vrow["id"]),
+                )
+                updated += 1
+                texts_updated += 1
+                templates_updated += 1
+            elif need_text:
+                vconn.execute(
+                    "UPDATE messages SET text = ? WHERE id = ?",
+                    (tpl["body"], vrow["id"]),
+                )
+                updated += 1
+                texts_updated += 1
+            elif need_template:
+                vconn.execute(
+                    "UPDATE messages SET extra_json = ? WHERE id = ?",
+                    (json.dumps(extra_obj, ensure_ascii=False), vrow["id"]),
+                )
+                updated += 1
+                templates_updated += 1
+
+        vconn.commit()
+    finally:
+        vconn.close()
+        cconn.close()
+
+    return {
+        "scanned": scanned,
+        "matched": matched,
+        "updated": updated,
+        "texts_updated": texts_updated,
+        "templates_updated": templates_updated,
     }
 
 

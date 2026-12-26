@@ -1053,11 +1053,40 @@
         `;
       }
 
+      const tpl = ex && ex.template && typeof ex.template === "object" ? ex.template : null;
+      const tplButtonsHtml = tpl && Array.isArray(tpl.buttons)
+        ? tpl.buttons.map((btn) => {
+            if (!btn || typeof btn !== "object" || !btn.label) return "";
+            if (btn.kind === "url" && typeof btn.url === "string") {
+              const safeUrl = btn.url.trim();
+              if (/^https?:\/\//i.test(safeUrl) && !/[\s\u0000-\u001f]/.test(safeUrl)) {
+                return `<a class="tpl-btn tpl-btn-url" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(btn.label)}</a>`;
+              }
+              return "";
+            }
+            if (btn.kind === "reply") {
+              return `<span class="tpl-btn tpl-btn-reply">${escapeHtml(btn.label)}</span>`;
+            }
+            return "";
+          }).filter(Boolean).join("")
+        : "";
+      const hasTplChrome = Boolean(tpl && (tpl.title || tpl.footer || tplButtonsHtml));
+      if (tpl && tpl.title) {
+        bodyHtml += `<div class="tpl-title">${escapeHtml(tpl.title)}</div>`;
+      }
+
       const displayText = msgType === 8 ? m.caption : (m.caption || m.text);
       if (displayText && !isPollCard) {
         bodyHtml += `<div class="msg-text">${linkify(displayText)}</div>`;
-      } else if (!bodyHtml) {
+      } else if (!bodyHtml && !hasTplChrome) {
         bodyHtml += `<div class="msg-text muted">[${escapeHtml(mediaTypeLabel(msgType))}]</div>`;
+      }
+
+      if (tpl && tpl.footer) {
+        bodyHtml += `<div class="tpl-footer">${escapeHtml(tpl.footer)}</div>`;
+      }
+      if (tplButtonsHtml) {
+        bodyHtml += `<div class="tpl-buttons">${tplButtonsHtml}</div>`;
       }
 
       const reactionGroups = getReactionGroups(ex);
