@@ -1,0 +1,3043 @@
+(() => {
+  "use strict";
+
+  const SENDER_COLORS = [
+    "#1f7a8c", "#c84b31", "#6a4c93", "#2b9348", "#d97706",
+    "#0f766e", "#be185d", "#2563eb", "#9333ea", "#b45309",
+  ];
+
+  const SIDEBAR_PAGE_SIZE = 250;
+  const STORAGE_PAGE_SIZE = 200;
+  const THEME_STORAGE_KEY = "wa_vault_theme";
+  const SIDEBAR_BADGE_STATUSES = new Set(["safe_to_clear", "needs_import", "vault_only"]);
+
+  const state = {
+    view: "chats",
+    allChats: [],
+    chats: [],
+    sidebarLimit: SIDEBAR_PAGE_SIZE,
+    storageChats: [],
+    storageByJid: new Map(),
+    storageLimit: STORAGE_PAGE_SIZE,
+    selectedStorageJids: new Set(),
+    storageSort: "overlap_desc",
+    sidebarFilter: "all",
+    activeChatJid: null,
+    activeChat: null,
+    infoOpen: false,
+    infoView: "main",
+    infoMediaTab: "media",
+    infoCounts: { media: 0, links: 0, docs: 0, starred: 0 },
+    infoMediaItems: [],
+    infoMediaHasMore: false,
+    infoStarredItems: [],
+    infoStarredHasMore: false,
+    latestSnapshotDate: null,
+    snapshotCount: 0,
+    sourcesCache: [],
+    bulkImportTargetJids: [],
+    bulkImportScope: "chats",
+    bannerDismissed: false,
+    lightboxStanzaId: null,
+    lightboxItems: [],
+    lightboxIndex: -1,
+    messages: [],
+    hasMoreBefore: false,
+    hasMoreAfter: false,
+    globalSearchMode: false,
+    importTimer: null,
+    folderCurrentPath: "",
+    folderParentPath: null,
+    locations: [],
+    accounts: [],
+    activeLocationId: null,
+    activeLocation: null,
+    moveTimer: null,
+    folderModalConfig: null,
+    pendingLocationChoice: null,
+    pendingMoveConflict: null,
+    pendingAccountMismatch: null,
+  };
+
+  function vaultQueryParam(prefix = "?") {
+    return state.activeLocationId
+      ? `${prefix}vault=${encodeURIComponent(state.activeLocationId)}`
+      : "";
+  }
+
+  function mediaUrlFor(sha256, extraParams = "") {
+    const parts = [];
+    if (extraParams) parts.push(extraParams);
+    if (state.activeLocationId) {
+      parts.push(`vault=${encodeURIComponent(state.activeLocationId)}`);
+    }
+    const qs = parts.length ? `?${parts.join("&")}` : "";
+    return `/media/${encodeURIComponent(sha256)}${qs}`;
+  }
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function isRawLid(s) {
+    return typeof s === "string" && s.endsWith("@lid");
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function linkify(text) {
+    const escaped = escapeHtml(text);
+    return escaped.replace(/(https?:\/\/[^\s<]+)/g, (url) => {
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+    });
+  }
+
+  function fmtBytes(bytes) {
+    let val = Number(bytes || 0);
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    for (let i = 0; i < units.length; i++) {
+      if (val < 1024 || i === units.length - 1) {
+        return i === 0 ? `${Math.round(val)} B` : `${val.toFixed(1)} ${units[i]}`;
+      }
+      val /= 1024;
+    }
+    return "0 B";
+  }
+
+  function fmtFilesBytes(count, bytes) {
+    const n = Number(count || 0);
+    if (n === 0 && Number(bytes || 0) === 0) return "0 files · 0 B";
+    return `${n.toLocaleString()} file${n === 1 ? "" : "s"} · ${fmtBytes(bytes || 0)}`;
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return "—";
+    const d = new Date(ts * 1000);
+    return d.toISOString().slice(0, 10);
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  function fmtDayPill(ts) {
+    if (!ts) return "Unknown date";
+    const d = new Date(ts * 1000);
+    return d.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  }
+
+  function fmtSnapshotDateTime(raw) {
+    if (!raw) return "";
+    const s = String(raw).trim();
+    if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s)) return s;
+    let iso = s.replace(" ", "T");
+    if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(iso)) iso += "Z";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return s;
+    const pad2 = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function colorFor(seed) {
+    let h = 0;
+    const s = String(seed || "");
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return SENDER_COLORS[h % SENDER_COLORS.length];
+  }
+
+  function initials(name) {
+    const clean = String(name || "?").trim().replace(/^[\u202a-\u202e+]/g, "");
+    const parts = clean.split(/\s+/).filter(Boolean);
+    if (!parts.length) return "?";
+    return parts.slice(0, 2).map((p) => p[0]).join("").toUpperCase();
+  }
+
+  function storageStatusLabel(status) {
+    switch (status) {
+      case "safe_to_clear": return "Safe to Clear";
+      case "needs_import": return "Needs Import";
+      case "vault_only": return "Vault Only";
+      case "text_only":
+      default:
+        return "Text Only";
+    }
+  }
+
+  function backupStatusMeta(status) {
+    switch (status) {
+      case "new_backup": return { label: "New Backup", cls: "badge-backup-new", action: true };
+      case "updated_backup": return { label: "Updated Backup", cls: "badge-backup-updated", action: true };
+      case "imported": return { label: "Imported", cls: "badge-backup-imported", action: false };
+      case "offline":
+      default:
+        return { label: "Offline", cls: "badge-backup-offline", action: false };
+    }
+  }
+
+  function mediaTypeLabel(msgType) {
+    switch (Number(msgType)) {
+      case 1: return "Photo";
+      case 2: return "Video";
+      case 3: return "Voice Note";
+      case 8: return "Document";
+      case 11: return "GIF";
+      case 15: return "Sticker";
+      case 46: return "Poll";
+      default: return "Media";
+    }
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function extractDomain(rawUrl) {
+    try {
+      return new URL(rawUrl).hostname.replace(/^www\./, "");
+    } catch (_) {
+      return rawUrl || "Link";
+    }
+  }
+
+  // Theme persistence & toggle (strictly UI preference only)
+  function initTheme() {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    } catch (_) {}
+  }
+  initTheme();
+
+  $("#theme-toggle").addEventListener("click", () => {
+    const root = document.documentElement;
+    const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch (_) {}
+  });
+
+  // Mobile chat navigation state (single responsive DOM)
+  function setMobileChatOpen(open) {
+    const isOpen = !!open;
+    document.body.classList.toggle("mobile-chat-open", isOpen);
+    $("#view-chats").classList.toggle("mobile-chat-open", isOpen);
+    $("#app-shell").classList.toggle("mobile-chat-open", isOpen);
+  }
+
+  // View switching
+  function switchView(viewName) {
+    state.view = viewName;
+    setMobileChatOpen(false);
+    $$(".rail-btn[data-view]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === viewName);
+    });
+    $$(".view").forEach((v) => v.classList.remove("active"));
+    $(`#view-${viewName}`).classList.add("active");
+    if (viewName === "storage") loadStorageTable();
+    if (viewName === "sources") {
+      loadSources();
+      checkBackups();
+    }
+    if (viewName === "locations") {
+      refreshLocations();
+    }
+  }
+
+  $$(".rail-btn[data-view]").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+
+  // Global Backup Check & Startup Banner
+  function renderWatchedBackups(data) {
+    const listEl = $("#watched-backups-list");
+    const checkedEl = $("#backups-checked-at");
+    if (checkedEl) {
+      checkedEl.textContent = data.checked_at ? `Last checked: ${data.checked_at}` : "";
+    }
+    const backups = data.backups || [];
+    if (!listEl) return;
+    if (!backups.length) {
+      listEl.innerHTML = `<div class="muted small">No local Finder or watched backups detected yet. Add a folder or <code>ssh://</code> path below.</div>`;
+      return;
+    }
+    listEl.innerHTML = backups.map((b) => {
+      const meta = backupStatusMeta(b.status);
+      const title = b.device_name || b.name || b.uri || b.path || "iPhone Backup";
+      const targetUri = b.uri || b.path || "";
+      const subParts = [];
+      if (b.snapshot_date) subParts.push(`Snapshot: ${fmtSnapshotDateTime(b.snapshot_date)}`);
+      if (b.is_encrypted != null) subParts.push(b.is_encrypted ? "Encrypted" : "Unencrypted");
+      if (b.device_udid) subParts.push(b.device_udid);
+      const btnHtml = meta.action && targetUri
+        ? `<button type="button" class="btn btn-sm btn-primary watched-select-btn" data-uri="${escapeHtml(targetUri)}">Select / Import</button>`
+        : "";
+      return `
+        <div class="disc-row">
+          <div class="disc-info">
+            <div class="disc-title-row">
+              <strong>${escapeHtml(title)}</strong>
+              <span class="badge ${meta.cls}">${escapeHtml(meta.label)}</span>
+            </div>
+            <div class="muted small"><code>${escapeHtml(targetUri)}</code>${subParts.length ? ` · ${escapeHtml(subParts.join(" · "))}` : ""}</div>
+          </div>
+          ${btnHtml}
+        </div>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll(".watched-select-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("#add-source-uri").value = btn.dataset.uri || "";
+        $("#add-source-form").scrollIntoView({ behavior: "smooth", block: "center" });
+        $("#add-source-password").focus();
+      });
+    });
+  }
+
+  async function checkBackups(showFeedback = false) {
+    try {
+      const data = await api("/api/backups/check");
+      const unimported = Number(data.unimported_count || 0);
+      const badge = $("#backups-badge");
+      if (unimported > 0) {
+        badge.textContent = unimported > 99 ? "99+" : String(unimported);
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+
+      const banner = $("#new-backup-banner");
+      if (unimported > 0 && !state.bannerDismissed) {
+        const backups = data.backups || [];
+        const pending = backups.find((b) => b.status === "new_backup" || b.status === "updated_backup") || backups[0];
+        const dev = pending?.device_name || pending?.name || "iPhone Backup";
+        const dt = pending?.snapshot_date ? ` (${fmtSnapshotDateTime(pending.snapshot_date)})` : "";
+        $("#new-backup-text").textContent = unimported === 1
+          ? `New un-imported backup found: ${dev}${dt}`
+          : `${unimported} un-imported backups found — latest: ${dev}${dt}`;
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+      }
+
+      renderWatchedBackups(data);
+      if (showFeedback) {
+        showToast(unimported > 0 ? `Found ${unimported} un-imported backup(s).` : "All watched backups are up to date.");
+      }
+    } catch (e) {
+      console.error(e);
+      if (showFeedback) showToast(e.message || "Could not check backup locations.");
+    }
+  }
+
+  $("#new-backup-open-btn").addEventListener("click", () => {
+    switchView("sources");
+  });
+  $("#new-backup-dismiss-btn").addEventListener("click", () => {
+    state.bannerDismissed = true;
+    $("#new-backup-banner").classList.add("hidden");
+  });
+  $("#backups-check-btn").addEventListener("click", async () => {
+    const btn = $("#backups-check-btn");
+    btn.disabled = true;
+    state.bannerDismissed = false;
+    try {
+      await checkBackups(true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Status & KPI rendering
+  function updateBackupNote(snapshotDate, snapshotCount) {
+    if (snapshotDate) {
+      state.latestSnapshotDate = snapshotDate;
+      if (snapshotCount != null) state.snapshotCount = Number(snapshotCount);
+    }
+    const noteEl = $("#storage-backup-note");
+    if (!noteEl) return;
+    if (state.latestSnapshotDate) {
+      const snaps = Math.max(1, Number(state.snapshotCount || 1));
+      noteEl.textContent = `Compared against latest backup: ${fmtSnapshotDateTime(state.latestSnapshotDate)} (${snaps} snapshot${snaps === 1 ? "" : "s"}).`;
+    } else {
+      noteEl.textContent = "";
+    }
+  }
+
+  function renderStorageKpis(storage) {
+    const st = storage || {};
+    const onCompCount = Number(st.on_computer_count || 0);
+    const onCompBytes = Number(st.on_computer_bytes || 0);
+    const vaultOnlyCount = Number(st.vault_only_count || 0);
+    const vaultOnlyBytes = Number(st.vault_only_bytes || 0);
+    const overlapCount = Number(st.overlap_count || 0);
+    const overlapBytes = Number(st.overlap_bytes || 0);
+    const newCount = Number(st.new_on_iphone_count || 0);
+    const newBytes = Number(st.new_on_iphone_bytes || 0);
+    const safeChats = Number(st.safe_to_clear_chats || 0);
+    const needsChats = Number(st.needs_import_chats || 0);
+
+    $("#kpi-on-computer").textContent = fmtFilesBytes(onCompCount, onCompBytes);
+    $("#kpi-on-computer-sub").textContent = `${vaultOnlyCount.toLocaleString()} Vault-only · ${overlapCount.toLocaleString()} Overlap`;
+
+    $("#kpi-overlap").textContent = fmtFilesBytes(overlapCount, overlapBytes);
+    $("#kpi-overlap-sub").textContent = `${safeChats.toLocaleString()} chat${safeChats === 1 ? "" : "s"} 100% safe to clear`;
+
+    $("#kpi-new-iphone").textContent = fmtFilesBytes(newCount, newBytes);
+    $("#kpi-new-iphone-sub").textContent = `${needsChats.toLocaleString()} chat${needsChats === 1 ? "" : "s"} need import`;
+
+    $("#kpi-vault-only").textContent = fmtFilesBytes(vaultOnlyCount, vaultOnlyBytes);
+    $("#kpi-vault-only-sub").textContent = "Cleaned or older backups";
+  }
+
+  async function refreshStatus() {
+    try {
+      const s = await api("/api/status");
+      if (s.needs_location) {
+        $("#vault-summary-pill").textContent = "No vault location";
+      } else {
+        const summaryParts = [];
+        if (s.account_phone) summaryParts.push(s.account_phone);
+        summaryParts.push(`${Number(s.chats || 0).toLocaleString()} chats`);
+        summaryParts.push(`${Number(s.messages || 0).toLocaleString()} msgs`);
+        $("#vault-summary-pill").textContent = summaryParts.join(" · ");
+      }
+
+      renderStorageKpis(s.storage);
+      updateBackupNote(s.latest_backup?.snapshot_date, s.latest_backup?.source_count);
+
+      renderImportStatus(s.import);
+      if (s.import && s.import.running && !state.importTimer) {
+        startImportPolling();
+      }
+      return s;
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
+  }
+
+  // Sidebar chats
+  function filterChatsClientSide(chats, q, filter) {
+    const qLower = (q || "").trim().toLowerCase();
+    return chats.filter((c) => {
+      if (filter === "safe_to_clear" && c.storage_status !== "safe_to_clear") return false;
+      if (filter === "needs_import" && c.storage_status !== "needs_import") return false;
+      if (filter === "vault_only" && c.storage_status !== "vault_only") return false;
+      if (filter === "group" && c.chat_type !== "group") return false;
+      if (qLower) {
+        const name = (c.display_name || "").toLowerCase();
+        const jid = (c.chat_jid || "").toLowerCase();
+        if (!name.includes(qLower) && !jid.includes(qLower)) return false;
+      }
+      return true;
+    });
+  }
+
+  async function loadSidebarChats() {
+    if (state.globalSearchMode) return;
+    const params = new URLSearchParams();
+    const q = $("#sidebar-search-input").value.trim();
+    if (q) params.set("q", q);
+    if (state.sidebarFilter === "safe_to_clear" || state.sidebarFilter === "needs_import" || state.sidebarFilter === "vault_only") {
+      params.set("storage_status", state.sidebarFilter);
+    }
+    if (state.sidebarFilter === "group") params.set("type", "group");
+    params.set("sort", "last_post_desc");
+
+    const data = await api(`/api/chats?${params}`);
+    state.chats = data.chats || [];
+    state.sidebarLimit = SIDEBAR_PAGE_SIZE;
+    if (!q && state.sidebarFilter === "all") {
+      state.allChats = state.chats;
+    }
+    renderSidebarList(state.chats);
+  }
+
+  function avatarInnerHtml(sha256, name) {
+    if (sha256) {
+      return `<img class="avatar-img" loading="lazy" src="${escapeHtml(mediaUrlFor(sha256))}" alt="">`;
+    }
+    return escapeHtml(initials(name));
+  }
+
+  function renderSidebarList(chats) {
+    const el = $("#chat-list");
+    if (!chats.length) {
+      el.innerHTML = `<div style="padding:20px;color:var(--text-muted);text-align:center">No chats match filter.</div>`;
+      return;
+    }
+    const visible = chats.slice(0, state.sidebarLimit);
+    const rowsHtml = visible.map((c) => {
+      const active = c.chat_jid === state.activeChatJid ? "active" : "";
+      const bg = colorFor(c.chat_jid);
+      const status = c.storage_status || "text_only";
+      const badge = SIDEBAR_BADGE_STATUSES.has(status)
+        ? `<span class="badge badge-${escapeHtml(status)}">${escapeHtml(storageStatusLabel(status))}</span>`
+        : "";
+      const compBytes = Number(c.on_computer_bytes || 0);
+      const sizeStr = compBytes > 0 ? fmtBytes(compBytes) : "";
+      const fallback = `${Number(c.post_count || 0).toLocaleString()} posts${sizeStr ? " · " + sizeStr : ""}`;
+      const preview = c.last_message_preview && String(c.last_message_preview).trim()
+        ? c.last_message_preview
+        : fallback;
+      return `
+        <div class="chat-item ${active}" data-jid="${escapeHtml(c.chat_jid)}" role="listitem">
+          <div class="avatar" style="background:${bg}">${avatarInnerHtml(c.avatar_sha256, c.display_name)}</div>
+          <div class="chat-item-body">
+            <div class="chat-item-top">
+              <span class="chat-name">${escapeHtml(c.display_name)}</span>
+              <span class="chat-date">${fmtDate(c.last_post_ts)}</span>
+            </div>
+            <div class="chat-item-sub">
+              <span class="chat-preview">${escapeHtml(preview)}</span>
+              ${badge}
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    const remaining = chats.length - visible.length;
+    const moreHtml = remaining > 0
+      ? `<div class="show-more-wrap"><button id="sidebar-show-more" class="btn btn-ghost btn-sm">Show more chats (${remaining.toLocaleString()} remaining)</button></div>`
+      : "";
+
+    el.innerHTML = rowsHtml + moreHtml;
+
+    el.querySelectorAll(".chat-item").forEach((node) => {
+      node.addEventListener("click", () => openChat(node.dataset.jid));
+    });
+    const moreBtn = el.querySelector("#sidebar-show-more");
+    if (moreBtn) {
+      moreBtn.addEventListener("click", () => {
+        state.sidebarLimit += SIDEBAR_PAGE_SIZE;
+        renderSidebarList(state.chats);
+      });
+    }
+  }
+
+  // Global FTS5 Search
+  async function runGlobalSearch(q) {
+    const data = await api(`/api/search?q=${encodeURIComponent(q)}&limit=50`);
+    state.globalSearchMode = true;
+    $("#global-search-banner").classList.remove("hidden");
+    $("#global-search-clear").classList.remove("hidden");
+    $("#global-search-count").textContent = `${data.results.length} message hits for "${q}"`;
+
+    const el = $("#chat-list");
+    if (!data.results.length) {
+      el.innerHTML = `<div style="padding:20px;color:var(--text-muted);text-align:center">No matching messages.</div>`;
+      return;
+    }
+    el.innerHTML = data.results.map((r) => {
+      const snippet = r.text || r.caption || r.media_filename || "";
+      return `
+        <div class="chat-item" data-jid="${escapeHtml(r.chat_jid)}" data-stanza="${escapeHtml(r.stanza_id)}">
+          <div class="avatar" style="background:${colorFor(r.chat_jid)}">${escapeHtml(initials(r.chat_name))}</div>
+          <div class="chat-item-body">
+            <div class="chat-item-top">
+              <span class="chat-name">${escapeHtml(r.chat_name)}</span>
+              <span class="chat-date">${fmtDate(r.sent_ts)}</span>
+            </div>
+            <div class="search-snippet">${escapeHtml(r.is_from_me ? "You: " : (r.sender_name ? r.sender_name + ": " : ""))}${escapeHtml(snippet)}</div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    el.querySelectorAll(".chat-item").forEach((node) => {
+      node.addEventListener("click", () => openChat(node.dataset.jid, { aroundStanzaId: node.dataset.stanza }));
+    });
+  }
+
+  function exitGlobalSearch() {
+    state.globalSearchMode = false;
+    $("#global-search-banner").classList.add("hidden");
+    $("#global-search-clear").classList.add("hidden");
+    $("#sidebar-search-input").value = "";
+    loadSidebarChats();
+  }
+
+  let sidebarDebounce = null;
+  $("#sidebar-search-input").addEventListener("input", () => {
+    clearTimeout(sidebarDebounce);
+    if (state.globalSearchMode) {
+      state.globalSearchMode = false;
+      $("#global-search-banner").classList.add("hidden");
+    }
+    const val = $("#sidebar-search-input").value.trim();
+    $("#global-search-clear").classList.toggle("hidden", !val);
+    if (state.allChats.length) {
+      state.chats = filterChatsClientSide(state.allChats, val, state.sidebarFilter);
+      state.sidebarLimit = SIDEBAR_PAGE_SIZE;
+      renderSidebarList(state.chats);
+    } else {
+      sidebarDebounce = setTimeout(loadSidebarChats, 180);
+    }
+  });
+  $("#sidebar-search-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      const q = ev.target.value.trim();
+      if (q) runGlobalSearch(q);
+    }
+  });
+  $("#global-search-clear").addEventListener("click", exitGlobalSearch);
+  $("#global-search-exit").addEventListener("click", exitGlobalSearch);
+
+  $$("#sidebar-filters .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      $$("#sidebar-filters .pill").forEach((p) => p.classList.remove("active"));
+      pill.classList.add("active");
+      state.sidebarFilter = pill.dataset.filter;
+      state.globalSearchMode = false;
+      $("#global-search-banner").classList.add("hidden");
+      if (state.allChats.length && !$("#sidebar-search-input").value.trim()) {
+        state.chats = filterChatsClientSide(state.allChats, "", state.sidebarFilter);
+        state.sidebarLimit = SIDEBAR_PAGE_SIZE;
+        renderSidebarList(state.chats);
+      } else {
+        loadSidebarChats();
+      }
+    });
+  });
+
+  // Conversation reader
+  async function openChat(jid, opts = {}) {
+    const isNewChat = state.activeChatJid !== jid;
+    state.activeChatJid = jid;
+    if (isNewChat) state.infoView = "main";
+    switchView("chats");
+    setMobileChatOpen(true);
+    $("#inchat-search").value = "";
+    $$("#chat-list .chat-item").forEach((n) => {
+      n.classList.toggle("active", n.dataset.jid === jid);
+    });
+
+    const params = new URLSearchParams({ limit: "100" });
+    if (opts.aroundStanzaId) params.set("around_stanza_id", opts.aroundStanzaId);
+
+    const data = await api(`/api/chats/${encodeURIComponent(jid)}/messages?${params}`);
+    state.activeChat = data.chat;
+    state.messages = data.messages || [];
+    state.hasMoreBefore = !!data.has_more_before;
+    state.hasMoreAfter = !!data.has_more_after;
+
+    renderConversationHeader();
+    renderMessages();
+
+    const scrollEl = $("#messages-scroll");
+    if (opts.aroundStanzaId) {
+      highlightStanza(opts.aroundStanzaId);
+    } else {
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+    }
+    if (state.infoOpen && (isNewChat || state.infoView === "main")) loadInfoDrawer();
+  }
+
+  function renderConversationHeader() {
+    const c = state.activeChat;
+    if (!c) return;
+    $("#conversation-empty").classList.add("hidden");
+    $("#conversation-active").classList.remove("hidden");
+
+    const av = $("#conv-avatar");
+    av.style.background = colorFor(c.chat_jid);
+    av.innerHTML = avatarInnerHtml(c.avatar_sha256, c.display_name);
+    $("#conv-title").textContent = c.display_name;
+
+    const status = c.storage_status || "text_only";
+    const badge = $("#conv-status-badge");
+    badge.className = `badge badge-${status}`;
+    badge.textContent = storageStatusLabel(status);
+
+    const onCompCount = Number(c.on_computer_count || 0);
+    const onCompBytes = Number(c.on_computer_bytes || 0);
+    const overlapCount = Number(c.overlap_count || 0);
+    const newCount = Number(c.new_on_iphone_count || 0);
+
+    $("#conv-subtitle").textContent =
+      `${c.chat_type === "group" ? "Group" : "DM"} · ${Number(c.post_count || 0).toLocaleString()} posts · ` +
+      `${fmtDate(c.first_post_ts)} → ${fmtDate(c.last_post_ts)}`;
+
+    if (onCompCount > 0 || newCount > 0) {
+      $("#conv-extract-mini").textContent =
+        `On computer: ${onCompCount.toLocaleString()} (${fmtBytes(onCompBytes)}) · Overlap on backup: ${overlapCount.toLocaleString()} · New on backup: ${newCount.toLocaleString()}`;
+    } else {
+      $("#conv-extract-mini").textContent = "No media files";
+    }
+  }
+
+  function getReactionGroups(ex) {
+    if (!ex) return [];
+    if (Array.isArray(ex.reaction_groups) && ex.reaction_groups.length) {
+      return ex.reaction_groups;
+    }
+    if (!Array.isArray(ex.reactions) || !ex.reactions.length) {
+      return [];
+    }
+    const byEmoji = new Map();
+    for (const r of ex.reactions) {
+      if (!r || !r.emoji) continue;
+      let g = byEmoji.get(r.emoji);
+      if (!g) {
+        g = { emoji: r.emoji, count: 0, senders: [], reacted_by_me: false };
+        byEmoji.set(r.emoji, g);
+      }
+      g.count += 1;
+      const rawSender = r.is_from_me ? "You" : (r.sender_name || r.sender_jid || "Member");
+      const sender = isRawLid(rawSender) ? "WhatsApp Member" : rawSender;
+      if (!g.senders.includes(sender)) g.senders.push(sender);
+      if (r.is_from_me || r.reacted_by_me) g.reacted_by_me = true;
+    }
+    return Array.from(byEmoji.values());
+  }
+
+  function renderMessages() {
+    const list = $("#messages-list");
+    $("#load-older-btn").classList.toggle("hidden", !state.hasMoreBefore);
+    $("#load-newer-btn").classList.toggle("hidden", !state.hasMoreAfter);
+
+    const isGroup = state.activeChat && state.activeChat.chat_type === "group";
+    let lastDay = "";
+    let lastSenderKey = null;
+    const parts = [];
+
+    for (const m of state.messages) {
+      const day = fmtDate(m.sent_ts);
+      if (day !== lastDay) {
+        lastDay = day;
+        lastSenderKey = null;
+        parts.push(`<div class="date-pill">${escapeHtml(fmtDayPill(m.sent_ts))}</div>`);
+      }
+
+      if (m.msg_type === 6 || m.msg_type === 10) {
+        lastSenderKey = null;
+        const label = m.text
+          ? m.text
+          : (m.msg_type === 10 ? "System / security code or chat status event" : "Group event");
+        parts.push(`<div class="system-pill" data-stanza="${escapeHtml(m.stanza_id)}">${escapeHtml(label)}</div>`);
+        continue;
+      }
+
+      const side = m.is_from_me ? "out" : "in";
+      const senderKey = m.is_from_me ? "__me__" : (m.sender_jid || m.sender_name || "__in__");
+      const tailAttr = senderKey !== lastSenderKey ? ' data-tail="1"' : "";
+      lastSenderKey = senderKey;
+
+      let senderHtml = "";
+      if (isGroup && !m.is_from_me && m.sender_name) {
+        const senderLabel = isRawLid(m.sender_name) ? "WhatsApp Member" : m.sender_name;
+        senderHtml = `<div class="sender-name" style="color:${colorFor(m.sender_jid || senderLabel)}">${escapeHtml(senderLabel)}</div>`;
+      }
+
+      let quoteHtml = "";
+      if (m.quote) {
+        const qSender = isRawLid(m.quote.sender_name) ? "WhatsApp Member" : (m.quote.sender_name || "Quoted message");
+        const qText = m.quote.preview || (m.quote.msg_type ? `[${mediaTypeLabel(m.quote.msg_type)}]` : "(message unavailable)");
+        const clickAttr = m.quote.stanza_id ? `data-jump-stanza="${escapeHtml(m.quote.stanza_id)}"` : "";
+        quoteHtml = `
+          <div class="quote-box" ${clickAttr} title="${m.quote.exists ? "Click to jump to original message" : "Original message not in this slice"}">
+            <div class="quote-sender">${escapeHtml(qSender)}</div>
+            <div class="quote-preview">${escapeHtml(qText)}</div>
+          </div>
+        `;
+      }
+
+      let bodyHtml = "";
+      let bubbleExtraClass = "";
+      if (m.media_sha256) {
+        const mediaUrl = mediaUrlFor(m.media_sha256);
+        if (m.msg_type === 1) {
+          bubbleExtraClass = "bubble-media";
+          bodyHtml += `<img class="media-photo" loading="lazy" src="${escapeHtml(mediaUrl)}" data-lightbox="${escapeHtml(mediaUrl)}" data-caption="${escapeHtml(m.caption || "")}" alt="Photo">`;
+        } else if (m.msg_type === 2 || m.msg_type === 11) {
+          bubbleExtraClass = "bubble-media";
+          bodyHtml += `<video class="media-video" controls playsinline preload="metadata" src="${escapeHtml(mediaUrl)}"></video>`;
+        } else if (m.msg_type === 3) {
+          const audioUrl = mediaUrlFor(m.media_sha256, "compat=m4a");
+          const dur = m.media_duration_s ? ` <span class="muted small audio-dur">${Math.floor(m.media_duration_s / 60)}:${String(m.media_duration_s % 60).padStart(2, "0")}</span>` : "";
+          bodyHtml += `<div class="audio-row"><audio class="media-audio" controls preload="metadata" src="${escapeHtml(audioUrl)}"></audio>${dur}</div>`;
+        } else if (m.msg_type === 15) {
+          bubbleExtraClass = "bubble-sticker";
+          bodyHtml += `<img class="media-sticker" loading="lazy" src="${escapeHtml(mediaUrl)}" alt="Sticker">`;
+        } else {
+          const fname = m.media_filename || "Attachment";
+          bodyHtml += `<div class="doc-card"><span>📄 ${escapeHtml(fname)} (${fmtBytes(m.media_size)})</span><a class="btn btn-sm btn-ghost" href="${escapeHtml(mediaUrl)}" target="_blank">Open</a></div>`;
+        }
+      } else if (m.media_rel_path) {
+        const label = mediaTypeLabel(m.msg_type);
+        const fname = m.media_filename ? ` · ${m.media_filename}` : "";
+        bodyHtml += `<div class="media-placeholder">${escapeHtml(label)}${escapeHtml(fname)} · ${fmtBytes(m.media_size)} — import in Storage or Backups tab to view</div>`;
+      } else if ([1, 2, 3, 8, 11, 15].includes(Number(m.msg_type))) {
+        bodyHtml += `<div class="media-placeholder">${escapeHtml(mediaTypeLabel(m.msg_type))} · Not downloaded</div>`;
+      }
+
+      const msgType = Number(m.msg_type);
+      let ex = m.extra || null;
+      if (!ex && typeof m.extra_json === "string") {
+        try { ex = JSON.parse(m.extra_json); } catch (_) {}
+      }
+      const isPollCard = msgType === 46 && ex && ex.poll;
+      if (msgType === 4 && ex) {
+        const phonesHtml = (ex.phones || []).map((p) => `<div class="muted small">${escapeHtml(p)}</div>`).join("");
+        bodyHtml += `<div class="contact-card"><span class="card-icon">👤</span><div><div class="card-title">${escapeHtml(ex.vcard_name || "Contact")}</div>${phonesHtml}</div></div>`;
+      } else if (msgType === 5 && ex) {
+        const hasCoords = ex.lat != null && ex.lng != null;
+        const coordText = hasCoords ? `${Number(ex.lat).toFixed(5)}, ${Number(ex.lng).toFixed(5)}` : "";
+        const mapLinks = hasCoords
+          ? `<div class="map-links"><a href="https://maps.google.com/?q=${ex.lat},${ex.lng}" target="_blank" rel="noopener noreferrer">Google Maps</a> · <a href="https://maps.apple.com/?ll=${ex.lat},${ex.lng}" target="_blank" rel="noopener noreferrer">Apple Maps</a></div>`
+          : "";
+        bodyHtml += `<div class="location-card"><span class="card-icon">📍</span><div><div class="card-title">${escapeHtml(ex.place || "Shared location")}</div>${coordText ? `<div class="muted small">${escapeHtml(coordText)}</div>` : ""}${mapLinks}</div></div>`;
+      } else if (msgType === 14) {
+        bodyHtml += `<div class="deleted-msg">⊘ ${m.is_from_me ? "You deleted this message" : "This message was deleted"}</div>`;
+      } else if (msgType === 38) {
+        bodyHtml += `<div class="deleted-msg">① View-once photo (expired)</div>`;
+      } else if (isPollCard) {
+        const poll = ex.poll;
+        const question = poll.question || m.text || "Poll";
+        const subLabel = Number(poll.selectable_count) === 1 ? "Select one" : "Select multiple";
+        const options = Array.isArray(poll.options) ? poll.options : [];
+        const totalVotes = Number(poll.total_votes ?? options.reduce((acc, o) => acc + Number(o.votes || 0), 0));
+        const maxVotes = options.reduce((mx, o) => Math.max(mx, Number(o.votes || 0)), 0);
+        const optionsHtml = options.map((opt) => {
+          const votes = Number(opt.votes || 0);
+          const pct = maxVotes > 0 ? Math.round((votes / maxVotes) * 100) : 0;
+          const check = opt.voted_by_me ? `<span class="poll-opt-check">✓</span>` : "";
+          return `
+            <div class="poll-opt-row">
+              <div class="poll-opt-top">
+                <span class="poll-opt-label">${check}<span>${escapeHtml(opt.text || "")}</span></span>
+                <span class="poll-opt-votes">${votes.toLocaleString()}</span>
+              </div>
+              <div class="poll-bar-track"><div class="poll-bar-fill" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join("");
+        bodyHtml += `
+          <div class="poll-card">
+            <div class="poll-header">
+              <span class="poll-icon">📊</span>
+              <div class="poll-head-text">
+                <div class="poll-question">${escapeHtml(question)}</div>
+                <div class="poll-subtitle">${escapeHtml(subLabel)}</div>
+              </div>
+            </div>
+            <div class="poll-options">${optionsHtml}</div>
+            <div class="poll-footer">${totalVotes.toLocaleString()} vote${totalVotes === 1 ? "" : "s"}</div>
+          </div>
+        `;
+      } else if (msgType === 59) {
+        const isVideo = ex && ex.is_video;
+        const missed = ex && ex.missed;
+        const dur = ex && ex.duration_s ? ` · ${Math.floor(ex.duration_s / 60)}:${String(ex.duration_s % 60).padStart(2, "0")}` : "";
+        const label = missed
+          ? `Missed ${isVideo ? "video" : "voice"} call`
+          : `${isVideo ? "Video" : "Voice"} call${dur}`;
+        bodyHtml += `<div class="call-card ${missed ? "missed" : ""}"><span class="card-icon">${isVideo ? "📹" : "📞"}</span><div><div class="card-title">${escapeHtml(label)}</div></div></div>`;
+      } else if (msgType === 66) {
+        bodyHtml += `<div class="media-placeholder">📊 Poll / Interactive message</div>`;
+      } else if (msgType === 12) {
+        bodyHtml += `<div class="deleted-msg">⌛ Waiting for this message</div>`;
+      }
+
+      if (m.link_title || m.link_summary) {
+        bodyHtml += `
+          <div class="link-card">
+            ${m.link_title ? `<div class="link-title">${escapeHtml(m.link_title)}</div>` : ""}
+            ${m.link_summary ? `<div class="link-summary">${escapeHtml(m.link_summary)}</div>` : ""}
+          </div>
+        `;
+      }
+
+      const displayText = msgType === 8 ? m.caption : (m.caption || m.text);
+      if (displayText && !isPollCard) {
+        bodyHtml += `<div class="msg-text">${linkify(displayText)}</div>`;
+      } else if (!bodyHtml) {
+        bodyHtml += `<div class="msg-text muted">[${escapeHtml(mediaTypeLabel(msgType))}]</div>`;
+      }
+
+      const reactionGroups = getReactionGroups(ex);
+      const hasReactions = reactionGroups.length > 0;
+      const reactionsHtml = hasReactions
+        ? `<div class="bubble-reactions">${reactionGroups.map((g) => {
+            const senders = (Array.isArray(g.senders) ? g.senders : []).map((s) => (isRawLid(s) ? "WhatsApp Member" : s));
+            const sendersText = senders.join(", ");
+            const countHtml = Number(g.count || 0) > 1 ? `<span class="reaction-count">${Number(g.count).toLocaleString()}</span>` : "";
+            const mineCls = g.reacted_by_me ? " reacted-by-me" : "";
+            const toastMsg = sendersText ? `${g.emoji} ${sendersText}` : g.emoji;
+            return `<button type="button" class="reaction-pill${mineCls}" title="${escapeHtml(sendersText)}" data-reaction-toast="${escapeHtml(toastMsg)}">${escapeHtml(g.emoji)}${countHtml}</button>`;
+          }).join("")}</div>`
+        : "";
+
+      const ticks = m.is_from_me ? `<span class="ticks">✓✓</span>` : "";
+      const star = m.is_starred ? "★ " : "";
+      parts.push(`
+        <div class="msg-row ${side}${hasReactions ? " has-reactions" : ""}"${tailAttr} data-stanza="${escapeHtml(m.stanza_id)}">
+          <div class="bubble ${bubbleExtraClass}">
+            ${senderHtml}
+            ${quoteHtml}
+            ${bodyHtml}
+            <div class="msg-meta">${star}${fmtTime(m.sent_ts)} ${ticks}</div>
+            ${reactionsHtml}
+          </div>
+        </div>
+      `);
+    }
+
+    list.innerHTML = parts.join("");
+
+    list.querySelectorAll("[data-jump-stanza]").forEach((el) => {
+      el.addEventListener("click", () => jumpToStanza(el.dataset.jumpStanza));
+    });
+    list.querySelectorAll("[data-reaction-toast]").forEach((el) => {
+      el.addEventListener("click", () => showToast(el.dataset.reactionToast));
+    });
+    const lbEls = Array.from(list.querySelectorAll("[data-lightbox]"));
+    const lbItems = lbEls.map((el) => {
+      const row = el.closest(".msg-row");
+      return {
+        src: el.dataset.lightbox,
+        caption: el.dataset.caption || "",
+        stanzaId: row ? row.dataset.stanza : null,
+      };
+    });
+    lbEls.forEach((img, idx) => {
+      img.addEventListener("click", () => openLightbox(img.dataset.lightbox, img.dataset.caption, lbItems[idx].stanzaId, lbItems, idx));
+    });
+  }
+
+  function highlightStanza(stanzaId) {
+    const row = $(`.msg-row[data-stanza="${CSS.escape(stanzaId)}"], .system-pill[data-stanza="${CSS.escape(stanzaId)}"]`);
+    if (!row) return false;
+    row.scrollIntoView({ behavior: "smooth", block: "center" });
+    const target = row.querySelector(".bubble") || row;
+    target.classList.remove("highlight");
+    void target.offsetWidth;
+    target.classList.add("highlight");
+    return true;
+  }
+
+  async function jumpToStanza(stanzaId) {
+    if (!stanzaId || !state.activeChatJid) return;
+    if (window.innerWidth <= 768 && state.infoOpen) toggleInfoDrawer(false);
+    if (highlightStanza(stanzaId)) return;
+    try {
+      await openChat(state.activeChatJid, { aroundStanzaId: stanzaId });
+    } catch (e) {
+      showToast("Original quoted message is not stored in this chat.");
+    }
+  }
+
+  $("#load-older-btn").addEventListener("click", async () => {
+    if (!state.activeChatJid || !state.messages.length) return;
+    const scrollEl = $("#messages-scroll");
+    const prevHeight = scrollEl.scrollHeight;
+    const firstId = state.messages[0].id;
+    const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/messages?before_id=${firstId}&limit=100`);
+    state.messages = [...(data.messages || []), ...state.messages];
+    state.hasMoreBefore = !!data.has_more_before;
+    renderMessages();
+    scrollEl.scrollTop = scrollEl.scrollHeight - prevHeight;
+  });
+
+  $("#load-newer-btn").addEventListener("click", async () => {
+    if (!state.activeChatJid || !state.messages.length) return;
+    const lastId = state.messages[state.messages.length - 1].id;
+    const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/messages?after_id=${lastId}&limit=100`);
+    state.messages = [...state.messages, ...(data.messages || [])];
+    state.hasMoreAfter = !!data.has_more_after;
+    renderMessages();
+  });
+
+  $("#messages-scroll").addEventListener("scroll", (ev) => {
+    const el = ev.target;
+    const distBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    $("#scroll-bottom-btn").classList.toggle("hidden", distBottom < 260);
+  });
+  $("#scroll-bottom-btn").addEventListener("click", () => {
+    const el = $("#messages-scroll");
+    el.scrollTop = el.scrollHeight;
+  });
+
+  let inchatDebounce = null;
+  $("#inchat-search").addEventListener("input", (ev) => {
+    clearTimeout(inchatDebounce);
+    const q = ev.target.value.trim();
+    inchatDebounce = setTimeout(async () => {
+      if (!state.activeChatJid) return;
+      if (!q) {
+        openChat(state.activeChatJid);
+        return;
+      }
+      const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/messages?q=${encodeURIComponent(q)}&limit=100`);
+      state.messages = data.messages || [];
+      state.hasMoreBefore = false;
+      state.hasMoreAfter = false;
+      renderMessages();
+    }, 200);
+  });
+
+  // Info Drawer (Overview + Media/Links/Docs + Starred sub-views)
+  function renderMemberRowsHtml(members, query = "") {
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? members.filter((m) =>
+          (m.display_name || "").toLowerCase().includes(q) ||
+          (m.push_name || "").toLowerCase().includes(q) ||
+          (m.phone_number || "").toLowerCase().includes(q) ||
+          (m.about_text || "").toLowerCase().includes(q) ||
+          (m.member_tag || "").toLowerCase().includes(q) ||
+          (m.member_jid || "").toLowerCase().includes(q)
+        )
+      : members;
+    if (!filtered.length) {
+      return `<div class="muted small">${q ? "No matching members." : "No member records in backup."}</div>`;
+    }
+    return filtered.map((m) => {
+      const cleanPhone = m.phone_number && !isRawLid(m.phone_number) ? m.phone_number : "";
+      const title = isRawLid(m.display_name)
+        ? (m.push_name ? `~${m.push_name}` : (cleanPhone || "WhatsApp Member"))
+        : (m.display_name || "WhatsApp Member");
+      const subParts = [];
+      if (cleanPhone && cleanPhone !== title) subParts.push(cleanPhone);
+      if (m.about_text) subParts.push(m.about_text);
+      if (m.message_count > 0) subParts.push(`${m.message_count.toLocaleString()} msgs`);
+      const subText = subParts.length
+        ? subParts.join(" · ")
+        : (!isRawLid(m.member_jid) ? (m.member_jid || "") : "");
+      const subHtml = subText ? `<div class="member-sub">${escapeHtml(subText)}</div>` : "";
+      const tagBadge = m.member_tag ? ` <span class="member-tag-badge">${escapeHtml(m.member_tag)}</span>` : "";
+      const badges = tagBadge +
+        (m.is_admin ? ` <span class="badge badge-admin">Admin</span>` : "") +
+        (!m.is_active ? ` <span class="badge badge-former">Former</span>` : "");
+      return `
+        <div class="member-row ${m.has_dm ? "clickable" : ""}" ${m.has_dm ? `data-open-dm="${escapeHtml(m.member_jid)}"` : ""}>
+          <div class="member-avatar" style="background:${colorFor(m.member_jid)}">${avatarInnerHtml(m.avatar_sha256, title)}</div>
+          <div class="member-meta">
+            <div class="member-name">${escapeHtml(title)}${badges}</div>
+            ${subHtml}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function wireMemberClicks(container) {
+    container.querySelectorAll("[data-open-dm]").forEach((el) => {
+      el.addEventListener("click", () => openChat(el.dataset.openDm));
+    });
+  }
+
+  function renderInfoOverview(data) {
+    const c = data.chat;
+    const ct = data.contact || {};
+    const counts = data.counts || { media: 0, links: 0, docs: 0, starred: 0 };
+    state.infoCounts = counts;
+    const mediaPreview = (data.media_preview || []).slice(0, 6);
+    const mldTotal = Number(counts.media || 0) + Number(counts.links || 0) + Number(counts.docs || 0);
+    const starredTotal = Number(counts.starred || 0);
+
+    $("#info-drawer-back").classList.add("hidden");
+    $("#info-drawer-title").textContent = c.chat_type === "group" ? "Group Info" : "Contact Info";
+    const body = $("#info-drawer-body");
+
+    const avatarSha = c.chat_type === "group" ? c.avatar_sha256 : (ct.avatar_sha256 || c.avatar_sha256);
+    const avatarAttr = avatarSha ? ` data-avatar-src="${escapeHtml(mediaUrlFor(avatarSha))}" title="Click to enlarge"` : "";
+    const members = data.members || [];
+    const activeCount = members.filter((m) => m.is_active).length;
+
+    const subtitleHtml = c.chat_type === "group"
+      ? `<div class="muted small">Group · ${members.length.toLocaleString()} members${members.length ? ` (${activeCount.toLocaleString()} active)` : ""}</div>`
+      : `${ct.phone_number ? `<div class="muted small">${escapeHtml(ct.phone_number)}</div>` : ""}` +
+        `${ct.push_name && ct.push_name !== c.display_name ? `<div class="muted small">~${escapeHtml(ct.push_name)}</div>` : ""}`;
+
+    const detailsSection = c.chat_type === "group"
+      ? `
+        <div class="info-section">
+          <div class="info-section-title">Group Details</div>
+          <div class="info-kv"><span>Created:</span> ${fmtDate(c.created_ts)}</div>
+          <div class="info-kv"><span>Creator:</span> ${escapeHtml(c.creator_name || "—")}</div>
+          <div class="info-kv"><span>Owner:</span> ${escapeHtml(c.owner_name || "—")}</div>
+        </div>
+      `
+      : (ct.about_text
+          ? `<div class="info-section"><div class="info-section-title">About</div><div class="info-kv">${escapeHtml(ct.about_text)}</div></div>`
+          : "");
+
+    const stripHtml = mediaPreview.length
+      ? `<div class="info-media-strip">${mediaPreview.map((item) => {
+          const isVideo = Number(item.msg_type) === 2;
+          if (item.media_sha256 && !isVideo) {
+            const url = mediaUrlFor(item.media_sha256);
+            return `<div class="info-media-thumb" data-preview-lightbox="${escapeHtml(url)}" data-caption="${escapeHtml(item.caption || "")}" data-stanza="${escapeHtml(item.stanza_id || "")}"><img loading="lazy" src="${escapeHtml(url)}" alt=""></div>`;
+          }
+          if (item.media_sha256 && isVideo) {
+            const url = mediaUrlFor(item.media_sha256);
+            return `<div class="info-media-thumb" data-open-media="media"><video preload="metadata" muted src="${escapeHtml(url)}"></video><span class="info-play-badge">▶</span></div>`;
+          }
+          return `<div class="info-media-thumb" data-open-media="media">${isVideo ? "🎬" : "📷"}</div>`;
+        }).join("")}</div>`
+      : "";
+
+    const snapDate = data.latest_backup?.snapshot_date || state.latestSnapshotDate;
+    const status = c.storage_status || "text_only";
+    const newCount = Number(c.new_on_iphone_count || 0);
+    const importBtnHtml = newCount > 0
+      ? `<button type="button" class="btn btn-sm btn-primary" data-import-chat-jid="${escapeHtml(c.chat_jid)}" style="width:100%;justify-content:center;margin-top:10px">Import New Media (${newCount.toLocaleString()})</button>`
+      : "";
+
+    const mediaBreakdownSection = `
+      <div class="info-section">
+        <div class="info-section-title">Media Breakdown (vs Latest Backup)</div>
+        <div class="info-status-card">
+          <div class="row-between">
+            <span class="badge badge-${escapeHtml(status)}">${escapeHtml(storageStatusLabel(status))}</span>
+            <span class="muted small">${Number(c.post_count || 0).toLocaleString()} posts</span>
+          </div>
+          <div class="info-breakdown-list">
+            <div class="info-breakdown-row">
+              <span class="info-breakdown-label">On Computer</span>
+              <span class="info-breakdown-val">${escapeHtml(fmtFilesBytes(c.on_computer_count, c.on_computer_bytes))}</span>
+            </div>
+            <div class="info-breakdown-row">
+              <span class="info-breakdown-label">Overlap · Safe to Clear</span>
+              <span class="info-breakdown-val accent-ok">${escapeHtml(fmtFilesBytes(c.overlap_count, c.overlap_bytes))}</span>
+            </div>
+            <div class="info-breakdown-row">
+              <span class="info-breakdown-label">New on Backup</span>
+              <span class="info-breakdown-val accent-warn">${escapeHtml(fmtFilesBytes(c.new_on_iphone_count, c.new_on_iphone_bytes))}</span>
+            </div>
+            <div class="info-breakdown-row">
+              <span class="info-breakdown-label">Vault Only</span>
+              <span class="info-breakdown-val">${escapeHtml(fmtFilesBytes(c.vault_only_count, c.vault_only_bytes))}</span>
+            </div>
+          </div>
+          ${snapDate ? `<div class="info-kv small muted" style="margin-top:8px">Latest backup: ${escapeHtml(fmtSnapshotDateTime(snapDate))}</div>` : ""}
+          <div class="info-kv small muted">${fmtDate(c.first_post_ts)} → ${fmtDate(c.last_post_ts)}</div>
+          ${importBtnHtml}
+        </div>
+      </div>
+    `;
+
+    let bottomSection = "";
+    if (c.chat_type === "group") {
+      const searchHtml = members.length > 8
+        ? `<input id="info-member-search" type="search" class="compact-input info-member-search" placeholder="Search members…">`
+        : "";
+      bottomSection = `
+        <div class="info-section" style="border-bottom:none">
+          <div class="info-section-title">Members (${members.length})</div>
+          ${searchHtml}
+          <div id="info-members-list">${renderMemberRowsHtml(members)}</div>
+        </div>
+      `;
+    } else {
+      const shared = data.shared_groups || [];
+      const sharedHtml = shared.map((g) => `
+        <div class="member-row clickable" data-open-group="${escapeHtml(g.chat_jid)}">
+          <div class="member-avatar" style="background:${colorFor(g.chat_jid)}">${avatarInnerHtml(g.avatar_sha256, g.display_name)}</div>
+          <div class="member-meta">
+            <div class="member-name">${escapeHtml(g.display_name)}</div>
+            <div class="member-sub">${Number(g.post_count || 0).toLocaleString()} posts${g.is_admin ? " · Admin" : ""}</div>
+          </div>
+        </div>
+      `).join("");
+      bottomSection = `
+        <div class="info-section" style="border-bottom:none">
+          <div class="info-section-title">Groups in Common (${shared.length})</div>
+          ${sharedHtml || `<div class="muted small">None in this vault.</div>`}
+        </div>
+      `;
+    }
+
+    body.innerHTML = `
+      <div class="info-hero">
+        <div class="info-avatar-lg${avatarSha ? " clickable" : ""}" style="background:${colorFor(c.chat_jid)}"${avatarAttr}>${avatarInnerHtml(avatarSha, c.display_name)}</div>
+        <div class="info-name">${escapeHtml(c.display_name)}</div>
+        ${subtitleHtml}
+      </div>
+      ${detailsSection}
+      <div class="info-section">
+        <button id="info-open-media" class="info-action-row" type="button">
+          <span>Media, links and docs</span>
+          <span class="info-action-meta">${mldTotal.toLocaleString()} <span class="info-chevron">›</span></span>
+        </button>
+        <div class="info-kv small muted" style="margin-top:4px">
+          Vault: ${Number(counts.media_vault ?? counts.media ?? 0).toLocaleString()} media · ${Number(counts.links || 0).toLocaleString()} links · ${Number(counts.docs_vault ?? counts.docs ?? 0).toLocaleString()} docs
+        </div>
+        <div class="info-kv small muted">
+          Backup (WhatsApp): ${Number(counts.media_backup ?? counts.media ?? 0).toLocaleString()} media · ${Number(counts.links || 0).toLocaleString()} links · ${Number(counts.docs_backup ?? counts.docs ?? 0).toLocaleString()} docs
+        </div>
+        ${(Number(counts.media_not_downloaded || 0) + Number(counts.docs_not_downloaded || 0)) > 0 ? `<div class="info-kv small muted">${(Number(counts.media_not_downloaded || 0) + Number(counts.docs_not_downloaded || 0)).toLocaleString()} not downloaded in WhatsApp</div>` : ""}
+        ${stripHtml}
+      </div>
+      <div class="info-section">
+        <button id="info-open-starred" class="info-action-row" type="button">
+          <span>★ Starred messages</span>
+          <span class="info-action-meta">${starredTotal.toLocaleString()} <span class="info-chevron">›</span></span>
+        </button>
+      </div>
+      ${mediaBreakdownSection}
+      ${bottomSection}
+    `;
+
+    const avatarEl = body.querySelector("[data-avatar-src]");
+    if (avatarEl) {
+      avatarEl.addEventListener("click", () => openLightbox(avatarEl.dataset.avatarSrc, c.display_name));
+    }
+    body.querySelector("#info-open-media").addEventListener("click", () => openInfoMedia("media"));
+    body.querySelector("#info-open-starred").addEventListener("click", () => openInfoStarred());
+    body.querySelectorAll("[data-open-media]").forEach((el) => {
+      el.addEventListener("click", () => openInfoMedia(el.dataset.openMedia || "media"));
+    });
+    const previewEls = Array.from(body.querySelectorAll("[data-preview-lightbox]"));
+    const previewItems = previewEls.map((el) => ({
+      src: el.dataset.previewLightbox,
+      caption: el.dataset.caption || "",
+      stanzaId: el.dataset.stanza || null,
+    }));
+    previewEls.forEach((el, idx) => {
+      el.addEventListener("click", () => openLightbox(el.dataset.previewLightbox, el.dataset.caption, el.dataset.stanza || null, previewItems, idx));
+    });
+    body.querySelectorAll("[data-open-group]").forEach((el) => {
+      el.addEventListener("click", () => openChat(el.dataset.openGroup));
+    });
+    const importChatBtn = body.querySelector("[data-import-chat-jid]");
+    if (importChatBtn) {
+      importChatBtn.addEventListener("click", () => {
+        openBulkImportModal([c.chat_jid], {
+          scope: "chat",
+          summary: `Import ${Number(c.new_on_iphone_count || 0).toLocaleString()} new media file(s) (${fmtBytes(c.new_on_iphone_bytes || 0)}) for "${c.display_name}".`,
+        });
+      });
+    }
+    const listWrap = body.querySelector("#info-members-list");
+    if (listWrap) {
+      wireMemberClicks(listWrap);
+      const memSearch = body.querySelector("#info-member-search");
+      if (memSearch) {
+        memSearch.addEventListener("input", () => {
+          listWrap.innerHTML = renderMemberRowsHtml(members, memSearch.value);
+          wireMemberClicks(listWrap);
+        });
+      }
+    }
+  }
+
+  async function loadInfoDrawer() {
+    if (!state.activeChatJid) return;
+    if (state.infoView === "media") return openInfoMedia(state.infoMediaTab);
+    if (state.infoView === "starred") return openInfoStarred();
+
+    state.infoView = "main";
+    $("#info-drawer-back").classList.add("hidden");
+    const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/info`);
+    renderInfoOverview(data);
+  }
+
+  async function openInfoMedia(tab = "media", append = false) {
+    if (!state.activeChatJid) return;
+    state.infoView = "media";
+    state.infoMediaTab = tab;
+    $("#info-drawer-back").classList.remove("hidden");
+    $("#info-drawer-title").textContent = "Media, links and docs";
+    const body = $("#info-drawer-body");
+    if (!append) {
+      state.infoMediaItems = [];
+      body.innerHTML = `<div class="muted small" style="padding:12px 0">Loading…</div>`;
+    }
+
+    const offset = append ? state.infoMediaItems.length : 0;
+    let data;
+    try {
+      data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/media?tab=${encodeURIComponent(tab)}&offset=${offset}&limit=60`);
+    } catch (err) {
+      body.innerHTML = `<div class="muted small" style="padding:12px 0">${escapeHtml(err.message)}</div>`;
+      return;
+    }
+
+    const newItems = data.items || data.messages || [];
+    state.infoMediaItems = append ? [...state.infoMediaItems, ...newItems] : newItems;
+    state.infoMediaHasMore = !!data.has_more;
+    const counts = data.counts || state.infoCounts || { media: 0, links: 0, docs: 0 };
+
+    const tabsHtml = `
+      <div class="drawer-tabs">
+        <button class="drawer-tab ${tab === "media" ? "active" : ""}" data-tab="media">Media (${Number(counts.media || 0).toLocaleString()})</button>
+        <button class="drawer-tab ${tab === "links" ? "active" : ""}" data-tab="links">Links (${Number(counts.links || 0).toLocaleString()})</button>
+        <button class="drawer-tab ${tab === "docs" ? "active" : ""}" data-tab="docs">Docs (${Number(counts.docs || 0).toLocaleString()})</button>
+      </div>
+      ${tab === "media"
+        ? `<div class="muted small" style="padding:6px 0 8px">Vault: ${Number(counts.media_vault ?? counts.media ?? 0).toLocaleString()} · Backup (WhatsApp): ${Number(counts.media_backup ?? counts.media ?? 0).toLocaleString()}${Number(counts.media_not_downloaded || 0) > 0 ? ` · ${Number(counts.media_not_downloaded).toLocaleString()} not downloaded` : ""}</div>`
+        : (tab === "docs"
+            ? `<div class="muted small" style="padding:6px 0 8px">Vault: ${Number(counts.docs_vault ?? counts.docs ?? 0).toLocaleString()} · Backup (WhatsApp): ${Number(counts.docs_backup ?? counts.docs ?? 0).toLocaleString()}${Number(counts.docs_not_downloaded || 0) > 0 ? ` · ${Number(counts.docs_not_downloaded).toLocaleString()} not downloaded` : ""}</div>`
+            : "")}
+    `;
+
+    let contentHtml = "";
+    if (!state.infoMediaItems.length) {
+      contentHtml = `<div class="muted small" style="padding:16px 0;text-align:center">No ${escapeHtml(tab)} in this chat.</div>`;
+    } else if (tab === "media") {
+      contentHtml = `<div class="drawer-media-grid">${state.infoMediaItems.map((item) => {
+        const isVideo = Number(item.msg_type) === 2;
+        const jumpBtn = item.stanza_id
+          ? `<button class="drawer-tile-jump" data-jump-stanza="${escapeHtml(item.stanza_id)}" title="Jump to message">↗</button>`
+          : "";
+        if (item.media_sha256 && !isVideo) {
+          const url = mediaUrlFor(item.media_sha256);
+          return `
+            <div class="drawer-media-tile has-thumb" data-tile-lightbox="${escapeHtml(url)}" data-caption="${escapeHtml(item.caption || "")}" data-stanza="${escapeHtml(item.stanza_id || "")}">
+              <img loading="lazy" src="${escapeHtml(url)}" alt="">
+              ${jumpBtn}
+            </div>
+          `;
+        }
+        if (item.media_sha256 && isVideo) {
+          const url = mediaUrlFor(item.media_sha256);
+          return `
+            <div class="drawer-media-tile has-thumb" data-jump-stanza="${escapeHtml(item.stanza_id || "")}">
+              <video preload="metadata" muted src="${escapeHtml(url)}"></video>
+              <span class="info-play-badge">▶</span>
+            </div>
+          `;
+        }
+        return `
+          <div class="drawer-media-tile" data-jump-stanza="${escapeHtml(item.stanza_id || "")}">
+            <div style="font-size:18px">${isVideo ? "🎬" : "📷"}</div>
+            <div>${escapeHtml(mediaTypeLabel(item.msg_type))}</div>
+          </div>
+        `;
+      }).join("")}</div>`;
+    } else if (tab === "links") {
+      contentHtml = `<div class="drawer-list">${state.infoMediaItems.map((item) => {
+        const url = item.url || "";
+        const title = item.link_title || extractDomain(url);
+        const snippet = item.link_summary || item.text || item.caption || "";
+        return `
+          <div class="drawer-card">
+            <div class="drawer-card-top">
+              <span class="drawer-card-title">${escapeHtml(title)}</span>
+              <span class="muted small">${fmtDate(item.sent_ts)}</span>
+            </div>
+            ${url ? `<a class="drawer-card-url" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>` : ""}
+            ${snippet ? `<div class="muted small" style="margin-top:3px">${escapeHtml(snippet)}</div>` : ""}
+            ${item.stanza_id ? `<div style="margin-top:6px"><button class="link-btn" data-jump-stanza="${escapeHtml(item.stanza_id)}">Jump to message ↗</button></div>` : ""}
+          </div>
+        `;
+      }).join("")}</div>`;
+    } else {
+      contentHtml = `<div class="drawer-list">${state.infoMediaItems.map((item) => {
+        const fname = item.media_filename || "Document";
+        const openLink = item.media_sha256
+          ? `<a class="btn btn-sm btn-ghost" href="${escapeHtml(mediaUrlFor(item.media_sha256))}" target="_blank" rel="noopener noreferrer">Open</a>`
+          : "";
+        return `
+          <div class="drawer-card">
+            <div class="drawer-card-top">
+              <span class="drawer-card-title">📄 ${escapeHtml(fname)}</span>
+              <span class="muted small">${fmtDate(item.sent_ts)}</span>
+            </div>
+            <div class="row-between" style="margin-top:4px">
+              <span class="muted small">${fmtBytes(item.media_size)}</span>
+              <div style="display:flex;gap:8px;align-items:center">
+                ${openLink}
+                ${item.stanza_id ? `<button class="link-btn" data-jump-stanza="${escapeHtml(item.stanza_id)}">Jump ↗</button>` : ""}
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("")}</div>`;
+    }
+
+    const loadMoreHtml = state.infoMediaHasMore
+      ? `<div class="drawer-load-more"><button id="drawer-media-more" class="btn btn-ghost btn-sm">Load more</button></div>`
+      : "";
+
+    body.innerHTML = tabsHtml + contentHtml + loadMoreHtml;
+
+    body.querySelectorAll(".drawer-tab").forEach((btn) => {
+      btn.addEventListener("click", () => openInfoMedia(btn.dataset.tab));
+    });
+    const tileEls = Array.from(body.querySelectorAll("[data-tile-lightbox]"));
+    const tileItems = tileEls.map((el) => ({
+      src: el.dataset.tileLightbox,
+      caption: el.dataset.caption || "",
+      stanzaId: el.dataset.stanza || null,
+    }));
+    tileEls.forEach((tile, idx) => {
+      tile.addEventListener("click", () => openLightbox(tile.dataset.tileLightbox, tile.dataset.caption, tile.dataset.stanza || null, tileItems, idx));
+    });
+    body.querySelectorAll("[data-jump-stanza]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        jumpToStanza(el.dataset.jumpStanza);
+      });
+    });
+    const moreBtn = body.querySelector("#drawer-media-more");
+    if (moreBtn) {
+      moreBtn.addEventListener("click", () => openInfoMedia(tab, true));
+    }
+  }
+
+  async function openInfoStarred(append = false) {
+    if (!state.activeChatJid) return;
+    state.infoView = "starred";
+    $("#info-drawer-back").classList.remove("hidden");
+    $("#info-drawer-title").textContent = "Starred messages";
+    const body = $("#info-drawer-body");
+    if (!append) {
+      state.infoStarredItems = [];
+      body.innerHTML = `<div class="muted small" style="padding:12px 0">Loading…</div>`;
+    }
+
+    const offset = append ? state.infoStarredItems.length : 0;
+    let data;
+    try {
+      data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/starred?offset=${offset}&limit=50`);
+    } catch (err) {
+      body.innerHTML = `<div class="muted small" style="padding:12px 0">${escapeHtml(err.message)}</div>`;
+      return;
+    }
+
+    const newItems = data.items || data.messages || [];
+    state.infoStarredItems = append ? [...state.infoStarredItems, ...newItems] : newItems;
+    state.infoStarredHasMore = !!data.has_more;
+
+    if (!state.infoStarredItems.length) {
+      body.innerHTML = `<div class="muted small" style="padding:16px 0;text-align:center">No starred messages in this chat.</div>`;
+      return;
+    }
+
+    const listHtml = `<div class="drawer-list">${state.infoStarredItems.map((m) => {
+      const sender = m.is_from_me ? "You" : (m.sender_name || "Contact");
+      const preview = m.text || m.caption || m.media_filename || `[${mediaTypeLabel(m.msg_type)}]`;
+      const thumbHtml = m.media_sha256 && Number(m.msg_type) === 1
+        ? `<img class="drawer-starred-thumb" loading="lazy" src="${escapeHtml(mediaUrlFor(m.media_sha256))}" alt="">`
+        : "";
+      return `
+        <div class="drawer-starred-item" data-jump-stanza="${escapeHtml(m.stanza_id)}">
+          ${thumbHtml}
+          <div style="flex:1;min-width:0">
+            <div class="drawer-card-top">
+              <span class="drawer-card-title">★ ${escapeHtml(sender)}</span>
+              <span class="muted small">${fmtDate(m.sent_ts)} ${fmtTime(m.sent_ts)}</span>
+            </div>
+            <div class="small" style="color:var(--text-main);word-break:break-word">${escapeHtml(preview)}</div>
+          </div>
+        </div>
+      `;
+    }).join("")}</div>`;
+
+    const loadMoreHtml = state.infoStarredHasMore
+      ? `<div class="drawer-load-more"><button id="drawer-starred-more" class="btn btn-ghost btn-sm">Load more</button></div>`
+      : "";
+
+    body.innerHTML = listHtml + loadMoreHtml;
+    body.querySelectorAll("[data-jump-stanza]").forEach((el) => {
+      el.addEventListener("click", () => jumpToStanza(el.dataset.jumpStanza));
+    });
+    const moreBtn = body.querySelector("#drawer-starred-more");
+    if (moreBtn) {
+      moreBtn.addEventListener("click", () => openInfoStarred(true));
+    }
+  }
+
+  function toggleInfoDrawer(force) {
+    if (!state.activeChatJid) return;
+    state.infoOpen = typeof force === "boolean" ? force : !state.infoOpen;
+    $("#info-drawer").classList.toggle("hidden", !state.infoOpen);
+    if (state.infoOpen) {
+      state.infoView = "main";
+      loadInfoDrawer();
+    }
+  }
+  $("#mobile-chat-back-btn").addEventListener("click", () => {
+    setMobileChatOpen(false);
+    if (state.infoOpen) toggleInfoDrawer(false);
+  });
+  $("#conv-info-btn").addEventListener("click", () => toggleInfoDrawer());
+  $("#conv-avatar").addEventListener("click", () => toggleInfoDrawer());
+  $("#conv-meta-btn").addEventListener("click", () => toggleInfoDrawer());
+  $("#info-drawer-close").addEventListener("click", () => toggleInfoDrawer(false));
+  $("#info-drawer-back").addEventListener("click", () => {
+    state.infoView = "main";
+    loadInfoDrawer();
+  });
+
+  // Lightbox
+  function applyLightboxItem(src, caption, stanzaId) {
+    $("#lightbox-img").src = src;
+    $("#lightbox-caption").textContent = caption || "";
+    state.lightboxStanzaId = stanzaId || null;
+    $("#lightbox-jump").classList.toggle("hidden", !state.lightboxStanzaId);
+  }
+  function openLightbox(src, caption, stanzaId = null, items = null, index = -1) {
+    if (Array.isArray(items) && items.length && index >= 0 && index < items.length) {
+      state.lightboxItems = items;
+      state.lightboxIndex = index;
+    } else {
+      state.lightboxItems = [{ src, caption: caption || "", stanzaId: stanzaId || null }];
+      state.lightboxIndex = 0;
+    }
+    applyLightboxItem(src, caption, stanzaId);
+    $("#lightbox").classList.remove("hidden");
+  }
+  function stepLightbox(delta) {
+    if (!state.lightboxItems.length || state.lightboxIndex < 0) return;
+    const next = state.lightboxIndex + delta;
+    if (next < 0 || next >= state.lightboxItems.length) return;
+    state.lightboxIndex = next;
+    const item = state.lightboxItems[next];
+    applyLightboxItem(item.src, item.caption, item.stanzaId);
+  }
+  function closeLightbox() {
+    $("#lightbox").classList.add("hidden");
+    $("#lightbox-img").src = "";
+    state.lightboxStanzaId = null;
+    state.lightboxItems = [];
+    state.lightboxIndex = -1;
+    $("#lightbox-jump").classList.add("hidden");
+  }
+  $("#lightbox-close").addEventListener("click", closeLightbox);
+  $("#lightbox-jump").addEventListener("click", () => {
+    const stanzaId = state.lightboxStanzaId;
+    closeLightbox();
+    if (stanzaId) jumpToStanza(stanzaId);
+  });
+  $("#lightbox").addEventListener("click", (ev) => {
+    if (ev.target.id === "lightbox") closeLightbox();
+  });
+  let lbTouchStartX = 0;
+  let lbTouchStartY = 0;
+  $("#lightbox").addEventListener("touchstart", (ev) => {
+    if (ev.touches.length !== 1) return;
+    lbTouchStartX = ev.touches[0].clientX;
+    lbTouchStartY = ev.touches[0].clientY;
+  }, { passive: true });
+  $("#lightbox").addEventListener("touchend", (ev) => {
+    if (ev.changedTouches.length !== 1) return;
+    const dx = ev.changedTouches[0].clientX - lbTouchStartX;
+    const dy = ev.changedTouches[0].clientY - lbTouchStartY;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
+      stepLightbox(dx < 0 ? 1 : -1);
+    }
+  }, { passive: true });
+  document.addEventListener("keydown", (ev) => {
+    if (!$("#lightbox").classList.contains("hidden")) {
+      if (ev.key === "ArrowRight") stepLightbox(1);
+      if (ev.key === "ArrowLeft") stepLightbox(-1);
+    }
+    if (ev.key === "Escape") {
+      closeAccountSwitcher();
+      if (!$("#bulk-import-modal").classList.contains("hidden")) closeBulkImportModal();
+      if (!$("#folder-modal").classList.contains("hidden")) closeFolderModal();
+      if (!$("#location-choice-modal").classList.contains("hidden")) closeLocationChoiceModal();
+      if (!$("#move-conflict-modal").classList.contains("hidden")) closeMoveConflictModal();
+      if (!$("#account-mismatch-modal").classList.contains("hidden")) closeAccountMismatchModal();
+      closeLightbox();
+    }
+  });
+
+  // Storage Manager
+  function updateExportChecklistLink() {
+    const inactive = $("#storage-inactive").value;
+    const params = new URLSearchParams();
+    if (inactive) params.set("inactive_months", inactive);
+    if (state.activeLocationId) params.set("vault", state.activeLocationId);
+    const qs = params.toString();
+    $("#export-checklist-link").href = qs
+      ? `/api/export/cleanup-checklist?${qs}`
+      : "/api/export/cleanup-checklist";
+  }
+
+  function updateStorageSelectionSummary() {
+    let newFiles = 0;
+    let newBytes = 0;
+    for (const jid of state.selectedStorageJids) {
+      const c = state.storageByJid.get(jid);
+      if (c) {
+        newFiles += Number(c.new_on_iphone_count || 0);
+        newBytes += Number(c.new_on_iphone_bytes || 0);
+      }
+    }
+    $("#storage-selected-label").textContent =
+      `${state.selectedStorageJids.size.toLocaleString()} selected · ${newFiles.toLocaleString()} new files (${fmtBytes(newBytes)})`;
+    $("#storage-import-selected-btn").disabled = state.selectedStorageJids.size === 0;
+  }
+
+  const ASC_FIRST_SORT_COLS = new Set(["name", "type"]);
+
+  function normalizeStorageSort(sort) {
+    if (sort === "new_iphone_desc") return "new_backup_desc";
+    if (sort === "new_iphone_asc") return "new_backup_asc";
+    if (sort === "media_desc") return "on_computer_desc";
+    return sort || "overlap_desc";
+  }
+
+  function updateStorageSortUI() {
+    const sort = normalizeStorageSort(state.storageSort);
+    state.storageSort = sort;
+    const sel = $("#storage-sort");
+    if (sel) {
+      sel.querySelectorAll("option[data-dynamic-sort]").forEach((opt) => opt.remove());
+      const matching = Array.from(sel.options).find((opt) => opt.value === sort);
+      if (matching) {
+        sel.value = sort;
+      } else {
+        const dyn = document.createElement("option");
+        dyn.value = sort;
+        dyn.dataset.dynamicSort = "1";
+        dyn.hidden = true;
+        const dirLabel = sort.endsWith("_asc") ? "↑" : "↓";
+        const colRaw = sort.replace(/_(asc|desc)$/, "").replace(/_/g, " ");
+        dyn.textContent = `Sort: ${colRaw} ${dirLabel}`;
+        sel.appendChild(dyn);
+        sel.value = sort;
+      }
+    }
+    $$(".th-sort-btn[data-sort-col]").forEach((btn) => {
+      const col = btn.dataset.sortCol;
+      const isAsc = sort === `${col}_asc`;
+      const isDesc = sort === `${col}_desc`;
+      btn.classList.toggle("active", isAsc || isDesc);
+      const ind = btn.querySelector(".sort-ind");
+      if (ind) ind.textContent = isAsc ? "▲" : isDesc ? "▼" : "⇅";
+    });
+  }
+
+  async function loadStorageTable() {
+    updateExportChecklistLink();
+    updateStorageSortUI();
+    const params = new URLSearchParams();
+    const inactive = $("#storage-inactive").value;
+    const storageStatus = $("#storage-status-filter").value;
+    const sort = state.storageSort;
+    const q = $("#storage-search").value.trim();
+
+    if (inactive) params.set("inactive_months", inactive);
+    if (storageStatus) params.set("storage_status", storageStatus);
+    if (sort) params.set("sort", sort);
+    if (q) params.set("q", q);
+
+    const data = await api(`/api/chats?${params}`);
+    state.storageChats = data.chats || [];
+    state.storageByJid = new Map(state.storageChats.map((c) => [c.chat_jid, c]));
+    state.storageLimit = STORAGE_PAGE_SIZE;
+    state.selectedStorageJids.clear();
+    $("#storage-select-all").checked = false;
+
+    if (data.latest_backup?.snapshot_date) {
+      updateBackupNote(data.latest_backup.snapshot_date, data.latest_backup.source_count);
+    }
+    if (data.storage) {
+      renderStorageKpis(data.storage);
+    }
+    renderStorageTable();
+  }
+
+  function renderStorageTable() {
+    $("#storage-filtered-count").textContent = state.storageChats.length.toLocaleString();
+    updateStorageSelectionSummary();
+
+    const tbody = $("#storage-tbody");
+    const visible = state.storageChats.slice(0, state.storageLimit);
+    if (!visible.length) {
+      tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">No chats match these filters.</td></tr>`;
+    } else {
+      tbody.innerHTML = visible.map((c) => {
+        const checked = state.selectedStorageJids.has(c.chat_jid) ? "checked" : "";
+        const status = c.storage_status || "text_only";
+        const newCount = Number(c.new_on_iphone_count || 0);
+        const importOneBtn = newCount > 0
+          ? ` <button type="button" class="link-btn storage-import-one" data-jid="${escapeHtml(c.chat_jid)}">Import</button>`
+          : "";
+        return `
+          <tr>
+            <td><input type="checkbox" class="storage-row-check" data-jid="${escapeHtml(c.chat_jid)}" ${checked}></td>
+            <td><button type="button" class="chat-link" data-open-jid="${escapeHtml(c.chat_jid)}">${escapeHtml(c.display_name)}</button></td>
+            <td>${c.chat_type === "group" ? "Group" : "DM"}</td>
+            <td>${fmtDate(c.last_post_ts)}</td>
+            <td>${escapeHtml(fmtFilesBytes(c.on_computer_count, c.on_computer_bytes))}</td>
+            <td>${escapeHtml(fmtFilesBytes(c.overlap_count, c.overlap_bytes))}</td>
+            <td>${escapeHtml(fmtFilesBytes(c.new_on_iphone_count, c.new_on_iphone_bytes))}${importOneBtn}</td>
+            <td>${escapeHtml(fmtFilesBytes(c.vault_only_count, c.vault_only_bytes))}</td>
+            <td><span class="badge badge-${escapeHtml(status)}">${escapeHtml(storageStatusLabel(status))}</span></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    const moreWrap = $("#storage-more-wrap");
+    const remaining = state.storageChats.length - visible.length;
+    if (remaining > 0) {
+      moreWrap.classList.remove("hidden");
+      moreWrap.innerHTML = `
+        <button id="storage-show-more" type="button" class="btn btn-ghost btn-sm">Show more (${remaining.toLocaleString()} remaining)</button>
+        <button id="storage-show-all" type="button" class="btn btn-ghost btn-sm">Show all (${state.storageChats.length.toLocaleString()})</button>
+      `;
+      moreWrap.querySelector("#storage-show-more").addEventListener("click", () => {
+        state.storageLimit += STORAGE_PAGE_SIZE;
+        renderStorageTable();
+      });
+      moreWrap.querySelector("#storage-show-all").addEventListener("click", () => {
+        state.storageLimit = state.storageChats.length;
+        renderStorageTable();
+      });
+    } else {
+      moreWrap.classList.add("hidden");
+      moreWrap.innerHTML = "";
+    }
+
+    tbody.querySelectorAll(".storage-row-check").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.selectedStorageJids.add(cb.dataset.jid);
+        else state.selectedStorageJids.delete(cb.dataset.jid);
+        $("#storage-select-all").checked =
+          state.storageChats.length > 0 && state.selectedStorageJids.size === state.storageChats.length;
+        updateStorageSelectionSummary();
+      });
+    });
+    tbody.querySelectorAll(".chat-link").forEach((btn) => {
+      btn.addEventListener("click", () => openChat(btn.dataset.openJid));
+    });
+    tbody.querySelectorAll(".storage-import-one").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = state.storageByJid.get(btn.dataset.jid);
+        if (!c) return;
+        openBulkImportModal([c.chat_jid], {
+          scope: "chats",
+          summary: `Import ${Number(c.new_on_iphone_count || 0).toLocaleString()} new file(s) (${fmtBytes(c.new_on_iphone_bytes || 0)}) from "${c.display_name}".`,
+        });
+      });
+    });
+  }
+
+  ["#storage-inactive", "#storage-status-filter"].forEach((sel) => {
+    $(sel).addEventListener("change", loadStorageTable);
+  });
+  $("#storage-sort").addEventListener("change", () => {
+    state.storageSort = normalizeStorageSort($("#storage-sort").value);
+    loadStorageTable();
+  });
+  $$(".th-sort-btn[data-sort-col]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const col = btn.dataset.sortCol;
+      const current = normalizeStorageSort(state.storageSort);
+      if (current === `${col}_asc`) state.storageSort = `${col}_desc`;
+      else if (current === `${col}_desc`) state.storageSort = `${col}_asc`;
+      else state.storageSort = ASC_FIRST_SORT_COLS.has(col) ? `${col}_asc` : `${col}_desc`;
+      loadStorageTable();
+    });
+  });
+  updateStorageSortUI();
+  let storageSearchTimer = null;
+  $("#storage-search").addEventListener("input", () => {
+    clearTimeout(storageSearchTimer);
+    storageSearchTimer = setTimeout(loadStorageTable, 180);
+  });
+  $("#storage-select-all").addEventListener("change", (ev) => {
+    state.selectedStorageJids.clear();
+    if (ev.target.checked) {
+      state.storageChats.forEach((c) => state.selectedStorageJids.add(c.chat_jid));
+    }
+    $("#storage-tbody").querySelectorAll(".storage-row-check").forEach((cb) => {
+      cb.checked = ev.target.checked;
+    });
+    updateStorageSelectionSummary();
+  });
+  $("#storage-import-selected-btn").addEventListener("click", () => {
+    const jids = Array.from(state.selectedStorageJids);
+    if (!jids.length) return showToast("Select one or more chats first.");
+    let newFiles = 0;
+    let newBytes = 0;
+    for (const jid of jids) {
+      const c = state.storageByJid.get(jid);
+      if (c) {
+        newFiles += Number(c.new_on_iphone_count || 0);
+        newBytes += Number(c.new_on_iphone_bytes || 0);
+      }
+    }
+    if (newFiles === 0) {
+      return showToast("Selected chats have no remaining un-imported media on iPhone.");
+    }
+    openBulkImportModal(jids, {
+      scope: "chats",
+      summary: `Import ${newFiles.toLocaleString()} new media file(s) (${fmtBytes(newBytes)}) across ${jids.length.toLocaleString()} selected chat(s).`,
+    });
+  });
+
+  // Bulk Import Password Modal
+  async function ensureSourcesLoaded() {
+    if (state.sourcesCache.length) return state.sourcesCache;
+    const data = await api("/api/sources");
+    state.sourcesCache = data.sources || [];
+    return state.sourcesCache;
+  }
+
+  async function openBulkImportModal(chatJids, opts = {}) {
+    state.bulkImportTargetJids = [...chatJids];
+    state.bulkImportScope = opts.scope || "chats";
+    $("#bulk-import-summary").textContent = opts.summary || `${chatJids.length} chat(s) selected.`;
+    $("#bulk-import-password").value = "";
+
+    const sel = $("#bulk-import-source");
+    sel.innerHTML = `<option value="">Loading backup sources…</option>`;
+    $("#bulk-import-modal").classList.remove("hidden");
+
+    try {
+      const sources = await ensureSourcesLoaded();
+      if (!sources.length) {
+        sel.innerHTML = `<option value="">No backup sources scanned yet</option>`;
+      } else {
+        sel.innerHTML = sources.map((s) => {
+          const pending = Number(s.pending_media_files || 0);
+          const label = `${s.device_name || s.label} (${fmtSnapshotDateTime(s.snapshot_date) || "latest"}) — ${pending.toLocaleString()} pending`;
+          return `<option value="${escapeHtml(s.source_id)}" data-encrypted="${s.is_encrypted ? "1" : "0"}">${escapeHtml(label)}</option>`;
+        }).join("");
+      }
+    } catch (err) {
+      sel.innerHTML = `<option value="">Failed to load sources</option>`;
+      showToast(err.message);
+    }
+    $("#bulk-import-password").focus();
+  }
+
+  function closeBulkImportModal() {
+    $("#bulk-import-password").value = "";
+    $("#bulk-import-modal").classList.add("hidden");
+  }
+
+  $("#bulk-import-close").addEventListener("click", closeBulkImportModal);
+  $("#bulk-import-cancel").addEventListener("click", closeBulkImportModal);
+  $("#bulk-import-modal").addEventListener("click", (ev) => {
+    if (ev.target.id === "bulk-import-modal") closeBulkImportModal();
+  });
+
+  $("#bulk-import-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const sourceId = $("#bulk-import-source").value;
+    const pwInput = $("#bulk-import-password");
+    const password = pwInput.value;
+    pwInput.value = "";
+
+    if (!sourceId) return showToast("Add and scan a backup first in the Backups tab.");
+    const selectedOpt = $("#bulk-import-source").selectedOptions[0];
+    const isEncrypted = selectedOpt && selectedOpt.dataset.encrypted === "1";
+    if (isEncrypted && !password) return showToast("Enter the iPhone backup password.");
+
+    const btn = $("#bulk-import-submit");
+    btn.disabled = true;
+    btn.textContent = "Starting import…";
+    try {
+      const payload = {
+        source_id: sourceId,
+        scope: state.bulkImportScope,
+      };
+      if (password) payload.password = password;
+      if (state.bulkImportScope === "chat") {
+        payload.chat_jid = state.bulkImportTargetJids[0];
+      } else {
+        payload.chat_jids = state.bulkImportTargetJids;
+      }
+      const res = await api("/api/import", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      closeBulkImportModal();
+      if (!res.started) {
+        showToast(res.message || "Nothing new to import for the selected chats.");
+      } else {
+        showToast(`Importing ${Number(res.total_files || 0).toLocaleString()} file(s) (${fmtBytes(res.total_bytes || 0)})...`);
+        startImportPolling();
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Start Import";
+    }
+  });
+
+  // Backups & Sources View
+  async function loadSources() {
+    const [data, chatsData] = await Promise.all([
+      api("/api/sources"),
+      api("/api/chats?sort=name_asc"),
+    ]);
+    const sources = data.sources || [];
+    state.sourcesCache = sources;
+    const allChats = chatsData.chats || [];
+
+    const srcSelect = $("#import-source");
+    srcSelect.innerHTML = sources.length
+      ? sources.map((s) => {
+          const pending = Number(s.pending_media_files || 0);
+          const pendingBytes = Number(s.pending_media_bytes || 0);
+          const label = `${s.device_name || s.label} — ${pending.toLocaleString()} files (${fmtBytes(pendingBytes)}) pending`;
+          return `<option value="${escapeHtml(s.source_id)}" data-encrypted="${s.is_encrypted ? "1" : "0"}">${escapeHtml(label)}</option>`;
+        }).join("")
+      : `<option value="">No scanned backups yet</option>`;
+
+    const chatSelect = $("#import-chat");
+    const prevChat = chatSelect.value;
+    chatSelect.innerHTML = allChats.map((c) => {
+      const pending = Number(c.new_on_iphone_count || 0);
+      const onComp = Number(c.on_computer_count || 0);
+      const tag = c.chat_type === "group" ? "[Group]" : "[DM]";
+      return `<option value="${escapeHtml(c.chat_jid)}">${escapeHtml(`${tag} ${c.display_name} (${onComp.toLocaleString()} on computer · ${pending.toLocaleString()} new on backup)`)}</option>`;
+    }).join("");
+    if (prevChat) chatSelect.value = prevChat;
+    $("#import-chat-wrap").classList.toggle("hidden", $("#import-scope").value !== "chat");
+
+    const el = $("#sources-list");
+    if (!sources.length) {
+      el.innerHTML = `<div class="card muted small">No backups imported yet.</div>`;
+    } else {
+      el.innerHTML = sources.map((s) => {
+        const pending = Number(s.pending_media_files || 0);
+        const badge = pending === 0
+          ? `<span class="badge badge-safe_to_clear">Fully imported</span>`
+          : `<span class="badge badge-needs_import">${pending.toLocaleString()} pending (${fmtBytes(s.pending_media_bytes)})</span>`;
+        const acctMeta = s.account_phone ? `Account: ${escapeHtml(s.account_phone)} · ` : "";
+        return `
+          <div class="card">
+            <div class="row-between">
+              <div>
+                <strong>${escapeHtml(s.device_name || s.label)}</strong>
+                <div class="muted small">${escapeHtml(s.uri)}</div>
+              </div>
+              ${badge}
+            </div>
+            <div class="muted small" style="margin-top:6px">
+              ${acctMeta}Snapshot: ${escapeHtml(fmtSnapshotDateTime(s.snapshot_date) || "—")} · ${s.is_encrypted ? "Encrypted iOS backup" : "Unencrypted backup"} · ${Number(s.message_count || 0).toLocaleString()} messages · ${Number(s.indexed_files || 0).toLocaleString()} indexed media files
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  // Folder Browser Modal
+  function openFolderModal(opts = {}) {
+    const mode = opts.mode || "backup";
+    const currentUri = $("#add-source-uri").value.trim();
+    const defaultStart = currentUri && !currentUri.startsWith("ssh://") ? currentUri : "";
+    const startPath = opts.startPath !== undefined ? opts.startPath : (mode === "backup" ? defaultStart : "");
+
+    state.folderModalConfig = {
+      mode,
+      title: opts.title || "Select iPhone Backup Folder",
+      useBtnLabel: opts.useBtnLabel || "Use This Folder",
+      onSelect: opts.onSelect || selectBackupPath,
+    };
+
+    $("#folder-modal-title").textContent = state.folderModalConfig.title;
+    $("#folder-use-current").textContent = state.folderModalConfig.useBtnLabel;
+    $("#folder-new-row").classList.add("hidden");
+    $("#folder-new-name").value = "";
+    $("#folder-modal").classList.remove("hidden");
+    loadFolderBrowser(startPath);
+  }
+
+  function closeFolderModal() {
+    $("#folder-new-row").classList.add("hidden");
+    $("#folder-new-name").value = "";
+    $("#folder-modal").classList.add("hidden");
+  }
+
+  function selectBackupPath(path) {
+    if (!path) return;
+    $("#add-source-uri").value = path;
+    $("#add-source-password").focus();
+  }
+
+  async function confirmFolderSelection(path) {
+    if (!path) return;
+    const cfg = state.folderModalConfig;
+    closeFolderModal();
+    if (cfg && typeof cfg.onSelect === "function") {
+      await cfg.onSelect(path);
+    } else {
+      selectBackupPath(path);
+    }
+  }
+
+  async function loadFolderBrowser(path = "") {
+    const listEl = $("#folder-list");
+    const rootsEl = $("#folder-quick-roots");
+    listEl.innerHTML = `<div class="muted small" style="padding:14px">Loading folders…</div>`;
+
+    const qs = path ? `?path=${encodeURIComponent(path)}` : "";
+    let data;
+    try {
+      data = await api(`/api/fs/list${qs}`);
+    } catch (err) {
+      listEl.innerHTML = `<div class="error-box">${escapeHtml(err.message)}</div>`;
+      return;
+    }
+
+    const currentPath = data.path || data.current_path || "";
+    state.folderCurrentPath = currentPath;
+    state.folderParentPath = data.parent || null;
+
+    $("#folder-current-path").textContent = currentPath || "/";
+    $("#folder-up-btn").disabled = !state.folderParentPath;
+    $("#folder-use-current").disabled = !currentPath;
+    $("#folder-new-toggle").disabled = !currentPath;
+
+    let roots = [];
+    if (Array.isArray(data.roots)) {
+      roots = data.roots;
+    } else if (Array.isArray(data.quick_roots)) {
+      roots = data.quick_roots;
+    } else if (data.roots && typeof data.roots === "object") {
+      roots = Object.entries(data.roots).map(([label, p]) => ({ label, path: p }));
+    }
+    rootsEl.innerHTML = roots
+      .filter((r) => r && r.path)
+      .map((r) => {
+        const label = r.label || r.name || r.path;
+        const active = r.path === currentPath ? " active" : "";
+        return `<button type="button" class="pill${active}" data-root-path="${escapeHtml(r.path)}">${escapeHtml(label)}</button>`;
+      })
+      .join("");
+    rootsEl.querySelectorAll("[data-root-path]").forEach((btn) => {
+      btn.addEventListener("click", () => loadFolderBrowser(btn.dataset.rootPath));
+    });
+
+    const entries = data.entries || data.dirs || data.items || [];
+    if (!entries.length) {
+      listEl.innerHTML = `<div class="muted small" style="padding:14px;text-align:center">No subfolders found in this directory.</div>`;
+      return;
+    }
+
+    const isBackupMode = !state.folderModalConfig || state.folderModalConfig.mode === "backup";
+    listEl.innerHTML = entries.map((e) => {
+      const isBackup = isBackupMode && e.is_backup === true;
+      const isDir = e.is_dir !== false;
+      const name = e.name || e.path || "";
+      if (isBackup) {
+        const meta = [e.device_name, e.snapshot_date].filter(Boolean).join(" · ");
+        return `
+          <div class="folder-row folder-row-backup">
+            <div class="folder-row-main">
+              <span>📱</span>
+              <div class="folder-row-text">
+                <div class="folder-row-name">${escapeHtml(name)}</div>
+                ${meta ? `<div class="folder-row-sub">${escapeHtml(meta)}</div>` : ""}
+              </div>
+            </div>
+            <div class="folder-row-actions">
+              <span class="badge folder-backup-badge">iPhone Backup</span>
+              <button type="button" class="btn btn-sm btn-primary folder-select-btn" data-select-path="${escapeHtml(e.path)}">Select Backup</button>
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div class="folder-row" ${isDir && e.path ? `data-nav-path="${escapeHtml(e.path)}"` : ""}>
+          <div class="folder-row-main">
+            <span>📁</span>
+            <div class="folder-row-text">
+              <div class="folder-row-name">${escapeHtml(name)}</div>
+            </div>
+          </div>
+          <div class="folder-row-actions">
+            <span class="muted small">›</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll("[data-nav-path]").forEach((row) => {
+      row.addEventListener("click", () => loadFolderBrowser(row.dataset.navPath));
+    });
+    listEl.querySelectorAll(".folder-select-btn").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        confirmFolderSelection(btn.dataset.selectPath);
+      });
+    });
+  }
+
+  async function createNewFolderInBrowser() {
+    const name = $("#folder-new-name").value.trim();
+    if (!state.folderCurrentPath) return showToast("Navigate to a parent folder first.");
+    if (!name) return showToast("Enter a folder name.");
+    const btn = $("#folder-new-create");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/fs/mkdir", {
+        method: "POST",
+        body: JSON.stringify({ parent: state.folderCurrentPath, name }),
+      });
+      $("#folder-new-name").value = "";
+      $("#folder-new-row").classList.add("hidden");
+      await loadFolderBrowser(res.path);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  $("#browse-folder-btn").addEventListener("click", () => openFolderModal());
+  $("#folder-modal-close").addEventListener("click", closeFolderModal);
+  $("#folder-modal").addEventListener("click", (ev) => {
+    if (ev.target.id === "folder-modal") closeFolderModal();
+  });
+  $("#folder-up-btn").addEventListener("click", () => {
+    if (state.folderParentPath) loadFolderBrowser(state.folderParentPath);
+  });
+  $("#folder-use-current").addEventListener("click", () => {
+    if (state.folderCurrentPath) confirmFolderSelection(state.folderCurrentPath);
+  });
+  $("#folder-new-toggle").addEventListener("click", () => {
+    const row = $("#folder-new-row");
+    row.classList.toggle("hidden");
+    if (!row.classList.contains("hidden")) {
+      $("#folder-new-name").focus();
+    }
+  });
+  $("#folder-new-create").addEventListener("click", createNewFolderInBrowser);
+  $("#folder-new-name").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      createNewFolderInBrowser();
+    }
+  });
+
+  $("#add-source-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const uri = $("#add-source-uri").value.trim();
+    const pwInput = $("#add-source-password");
+    const password = pwInput.value;
+    pwInput.value = "";
+    const autoImportMedia = $("#add-source-auto-media").checked;
+
+    if (!uri) return showToast("Enter a backup folder path or ssh:// URI.");
+
+    const btn = $("#add-source-submit");
+    const prevLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = autoImportMedia ? "Scanning backup & starting import..." : "Scanning backup DBs...";
+    try {
+      const res = await api("/api/sources/add", {
+        method: "POST",
+        body: JSON.stringify({
+          uri,
+          password: password || null,
+          auto_import_media: autoImportMedia,
+        }),
+      });
+      const stats = res.stats || res.summary || res;
+      const chatsCount = Number(stats.chats ?? stats.chats_added ?? 0);
+      const msgsCount = Number(stats.messages ?? stats.messages_added ?? 0);
+      const acctPhone = stats.account_phone || res.account_phone || "";
+      const acctPart = acctPhone ? ` (${acctPhone})` : "";
+      showToast(`Added backup${acctPart}: ${chatsCount.toLocaleString()} chats, ${msgsCount.toLocaleString()} messages.`);
+      $("#add-source-uri").value = "";
+      state.allChats = [];
+      state.sourcesCache = [];
+      if (res.import_job) {
+        renderImportStatus(res.import_job);
+        if (res.import_job.started || res.import_job.running) {
+          startImportPolling();
+        }
+      }
+      await Promise.all([refreshLocations(), loadSources(), refreshStatus(), loadSidebarChats(), checkBackups()]);
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.code === "account_mismatch") {
+        openAccountMismatchModal(err.data, uri);
+      } else {
+        showToast(err.message);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+    }
+  });
+
+  $("#import-scope").addEventListener("change", () => {
+    $("#import-chat-wrap").classList.toggle("hidden", $("#import-scope").value !== "chat");
+  });
+
+  $("#import-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const sourceId = $("#import-source").value;
+    const scope = $("#import-scope").value;
+    const chatJid = scope === "chat" ? $("#import-chat").value : null;
+    const pwInput = $("#import-password");
+    const password = pwInput.value;
+    pwInput.value = "";
+
+    if (!sourceId) return showToast("No backup source available.");
+    if (scope === "chat" && !chatJid) return showToast("Select a chat or group to import.");
+    const selectedOpt = $("#import-source").selectedOptions[0];
+    const isEncrypted = selectedOpt && selectedOpt.dataset.encrypted === "1";
+    if (isEncrypted && !password) return showToast("Enter the iPhone backup encryption password.");
+
+    const btn = $("#import-submit-btn");
+    btn.disabled = true;
+    btn.textContent = "Decrypting KeyBag (~2s)...";
+    try {
+      const payload = { source_id: sourceId, scope };
+      if (password) payload.password = password;
+      if (chatJid) payload.chat_jid = chatJid;
+      const res = await api("/api/import", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res.started) {
+        showToast(res.message || "Nothing new to import.");
+      } else {
+        showToast(`Importing ${Number(res.total_files || 0).toLocaleString()} file(s) (${fmtBytes(res.total_bytes || 0)})...`);
+        startImportPolling();
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Decrypt & Import Media";
+    }
+  });
+
+  function renderImportStatus(st) {
+    const card = $("#import-status-card");
+    if (!st || (!st.running && Number(st.total_files || 0) === 0)) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+    $("#import-msg").textContent = st.message || "Idle";
+    const totalBytes = Number(st.total_bytes || 0);
+    const doneBytes = Number(st.done_bytes || 0);
+    const totalFiles = Number(st.total_files || 0);
+    const doneFiles = Number(st.done_files || 0);
+    const pct = totalBytes > 0 ? Math.min(100, (doneBytes / totalBytes) * 100) : (totalFiles > 0 ? (doneFiles / totalFiles) * 100 : 0);
+    $("#import-progress-bar").style.width = `${pct.toFixed(1)}%`;
+
+    const fps = Number(st.files_per_sec || 0);
+    const bps = Number(st.bytes_per_sec || 0);
+    let detail = `${doneFiles.toLocaleString()}/${totalFiles.toLocaleString()} files (${fmtBytes(doneBytes)} / ${fmtBytes(totalBytes)})`;
+    if (st.running && (fps > 0 || bps > 0)) {
+      detail += ` · ${fps.toFixed(1)} files/s (${fmtBytes(bps)}/s)`;
+    }
+    $("#import-detail").textContent = detail;
+    $("#import-current").textContent = st.current_file || "";
+    $("#import-cancel-btn").classList.toggle("hidden", !st.running);
+
+    const errBox = $("#import-errors");
+    if (st.errors && st.errors.length) {
+      errBox.classList.remove("hidden");
+      errBox.textContent = st.errors.slice(-5).join("\n");
+    } else {
+      errBox.classList.add("hidden");
+    }
+  }
+
+  function startImportPolling() {
+    clearInterval(state.importTimer);
+    state.importTimer = setInterval(async () => {
+      try {
+        const st = await api("/api/import/status");
+        renderImportStatus(st);
+        if (!st.running) {
+          clearInterval(state.importTimer);
+          state.importTimer = null;
+          state.allChats = [];
+          state.sourcesCache = [];
+          await Promise.all([refreshStatus(), loadSources(), loadSidebarChats(), checkBackups()]);
+          if (state.activeChatJid) openChat(state.activeChatJid);
+          if (state.view === "storage") loadStorageTable();
+          showToast(st.message || "Import finished.");
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }, 600);
+  }
+
+  $("#import-cancel-btn").addEventListener("click", async () => {
+    await api("/api/import/cancel", { method: "POST" });
+  });
+
+  // Storage Locations, Multi-Account Switcher, Move/Merge & Account-Mismatch
+  function closeAccountSwitcher() {
+    $("#account-switcher-popover").classList.add("hidden");
+  }
+
+  function toggleAccountSwitcher() {
+    $("#account-switcher-popover").classList.toggle("hidden");
+  }
+
+  function resetPerVaultUiState() {
+    state.activeChatJid = null;
+    state.activeChat = null;
+    state.messages = [];
+    state.hasMoreBefore = false;
+    state.hasMoreAfter = false;
+    state.allChats = [];
+    state.chats = [];
+    state.storageChats = [];
+    state.storageByJid = new Map();
+    state.selectedStorageJids.clear();
+    state.sourcesCache = [];
+    state.latestSnapshotDate = null;
+    state.snapshotCount = 0;
+    state.bannerDismissed = false;
+    state.globalSearchMode = false;
+    state.infoOpen = false;
+    setMobileChatOpen(false);
+    $("#global-search-banner").classList.add("hidden");
+    $("#global-search-clear").classList.add("hidden");
+    $("#sidebar-search-input").value = "";
+    $("#conversation-active").classList.add("hidden");
+    $("#conversation-empty").classList.remove("hidden");
+    $("#info-drawer").classList.add("hidden");
+    $("#new-backup-banner").classList.add("hidden");
+    closeAccountSwitcher();
+  }
+
+  function renderAccountSwitcher() {
+    const active = state.activeLocation;
+    const av = $("#account-switcher-avatar");
+    const btn = $("#account-switcher-btn");
+    if (active) {
+      av.textContent = initials(active.name);
+      av.style.background = colorFor(active.account_jid || active.id);
+      const acctPart = active.account_phone ? ` (${active.account_phone})` : "";
+      btn.title = `${active.name}${acctPart} — ${active.path}`;
+    } else {
+      av.textContent = "?";
+      av.style.background = "var(--text-muted)";
+      btn.title = "Choose Storage Location";
+    }
+
+    const badge = $("#accounts-count-badge");
+    const switchCount = Math.max(state.accounts.length, state.locations.length);
+    if (switchCount > 1) {
+      badge.textContent = switchCount > 99 ? "99+" : String(switchCount);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+
+    const listEl = $("#account-switcher-list");
+    if (!state.locations.length) {
+      listEl.innerHTML = `<div class="muted small" style="padding:12px;text-align:center">No storage locations saved yet.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = state.locations.map((loc) => {
+      const bg = colorFor(loc.account_jid || loc.id);
+      const activeCls = loc.is_active ? " active" : "";
+      const acctText = loc.account_phone || (loc.has_data ? "Account unknown" : "Empty vault");
+      const statusBadge = !loc.online
+        ? `<span class="badge badge-loc-offline">Offline</span>`
+        : (loc.is_active ? `<span class="badge badge-loc-active">Active</span>` : "");
+      const statsText = loc.has_data
+        ? `${Number(loc.chats || 0).toLocaleString()} chats · ${fmtFilesBytes(loc.media_files, loc.media_bytes)}`
+        : loc.path;
+      return `
+        <button type="button" class="switcher-item${activeCls}" data-switch-loc-id="${escapeHtml(loc.id)}">
+          <span class="switcher-item-avatar" style="background:${bg}">${escapeHtml(initials(loc.name))}</span>
+          <span class="switcher-item-body">
+            <span class="switcher-item-top">
+              <span class="switcher-item-name">${escapeHtml(loc.name)}</span>
+              ${statusBadge}
+            </span>
+            <div class="switcher-item-sub">${escapeHtml(acctText)} · ${escapeHtml(statsText)}</div>
+          </span>
+        </button>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll("[data-switch-loc-id]").forEach((item) => {
+      item.addEventListener("click", () => switchLocation(item.dataset.switchLocId));
+    });
+  }
+
+  function renderLocationsView() {
+    const acctSection = $("#locations-accounts-section");
+    const acctGrid = $("#locations-accounts-grid");
+    if (state.accounts.length > 0) {
+      acctSection.classList.remove("hidden");
+      acctGrid.innerHTML = state.accounts.map((a) => {
+        const bg = colorFor(a.account_jid);
+        const label = a.account_phone || a.account_jid;
+        const locCount = (a.location_ids || []).length;
+        return `
+          <div class="account-card">
+            <div class="account-card-head">
+              <span class="account-card-avatar" style="background:${bg}">${escapeHtml(initials(label))}</span>
+              <div>
+                <div class="account-card-title">${escapeHtml(label)}</div>
+                <div class="muted small">${locCount} location${locCount === 1 ? "" : "s"} · ${Number(a.online_count || 0)} online</div>
+              </div>
+            </div>
+            <div class="account-card-stats">
+              ${Number(a.total_chats || 0).toLocaleString()} chats · ${Number(a.total_messages || 0).toLocaleString()} msgs · ${escapeHtml(fmtBytes(a.total_media_bytes || 0))}
+            </div>
+            ${a.primary_location_id ? `<div><button type="button" class="btn btn-sm btn-ghost acct-open-btn" data-loc-id="${escapeHtml(a.primary_location_id)}">Open Primary Vault</button></div>` : ""}
+          </div>
+        `;
+      }).join("");
+      acctGrid.querySelectorAll(".acct-open-btn").forEach((btn) => {
+        btn.addEventListener("click", () => switchLocation(btn.dataset.locId));
+      });
+    } else {
+      acctSection.classList.add("hidden");
+      acctGrid.innerHTML = "";
+    }
+
+    const listEl = $("#locations-list");
+    if (!state.locations.length) {
+      listEl.innerHTML = `<div class="card muted small">No storage locations saved yet. Click <strong>Change / Choose Location…</strong> above to select a folder.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = state.locations.map((loc) => {
+      const badges = [];
+      if (loc.is_active) badges.push(`<span class="badge badge-loc-active">Active</span>`);
+      badges.push(
+        loc.online
+          ? `<span class="badge badge-loc-online">Online</span>`
+          : `<span class="badge badge-loc-offline">Offline</span>`
+      );
+      if (loc.online && !loc.has_data) {
+        badges.push(`<span class="badge badge-loc-empty">Empty</span>`);
+      }
+
+      const acctText = loc.account_phone || (loc.has_data ? "Unknown account" : "No account yet");
+      const freeText = loc.disk_free_bytes != null ? `${fmtBytes(loc.disk_free_bytes)} free` : "Free space unavailable";
+      const statsParts = [
+        `Account: ${acctText}`,
+        `${Number(loc.chats || 0).toLocaleString()} chats`,
+        `${Number(loc.messages || 0).toLocaleString()} msgs`,
+        `Media: ${fmtFilesBytes(loc.media_files, loc.media_bytes)}`,
+        freeText,
+      ];
+      if (loc.latest_snapshot) statsParts.push(`Latest backup: ${fmtSnapshotDateTime(loc.latest_snapshot)}`);
+
+      const switchBtn = loc.is_active
+        ? `<button type="button" class="btn btn-sm btn-ghost" disabled>Active</button>`
+        : `<button type="button" class="btn btn-sm btn-primary loc-switch-btn" data-loc-id="${escapeHtml(loc.id)}">Switch</button>`;
+      const moveDisabled = !loc.online || !loc.has_data ? "disabled" : "";
+      const moveBtn = `<button type="button" class="btn btn-sm btn-ghost loc-move-btn" data-loc-id="${escapeHtml(loc.id)}" ${moveDisabled}>Move Data…</button>`;
+      const removeBtn = `<button type="button" class="btn btn-sm btn-danger-ghost loc-remove-btn" data-loc-id="${escapeHtml(loc.id)}">Remove from List</button>`;
+
+      return `
+        <div class="location-card${loc.is_active ? " is-active" : ""}">
+          <div class="location-card-head">
+            <div>
+              <div class="location-card-title-row">
+                <strong>${escapeHtml(loc.name)}</strong>
+                <div class="location-badges">${badges.join("")}</div>
+              </div>
+              <code class="location-card-path">${escapeHtml(loc.path)}</code>
+              ${loc.error ? `<div class="error-box">${escapeHtml(loc.error)}</div>` : ""}
+            </div>
+            <div class="location-card-actions">
+              ${switchBtn}
+              ${moveBtn}
+              ${removeBtn}
+            </div>
+          </div>
+          <div class="location-card-meta">${escapeHtml(statsParts.join(" · "))}</div>
+        </div>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll(".loc-switch-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchLocation(btn.dataset.locId));
+    });
+    listEl.querySelectorAll(".loc-move-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const loc = state.locations.find((l) => l.id === btn.dataset.locId);
+        if (loc) startMoveFromLocation(loc);
+      });
+    });
+    listEl.querySelectorAll(".loc-remove-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const loc = state.locations.find((l) => l.id === btn.dataset.locId);
+        if (loc) removeLocationFromList(loc);
+      });
+    });
+  }
+
+  function copyTextToClipboard(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(
+        () => true,
+        () => false
+      );
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return Promise.resolve(!!ok);
+    } catch (_) {
+      return Promise.resolve(false);
+    }
+  }
+
+  function renderNetworkAccessCard(net) {
+    const modeBadge = $("#network-mode-badge");
+    const ffmpegBadge = $("#network-ffmpeg-badge");
+    const urlsEl = $("#network-urls-list");
+    if (!modeBadge || !ffmpegBadge || !urlsEl || !net) return;
+
+    const netEnabled = !!net.network_enabled;
+    modeBadge.textContent = netEnabled ? "LAN / VPN Enabled" : "This Mac Only";
+    modeBadge.className = `badge ${netEnabled ? "badge-loc-online" : "badge-text_only"}`;
+
+    const hasFfmpeg = !!net.ffmpeg_available;
+    ffmpegBadge.textContent = hasFfmpeg ? "iPhone Voice Notes Ready" : "ffmpeg not found";
+    ffmpegBadge.className = `badge ${hasFfmpeg ? "badge-loc-online" : "badge-needs_import"}`;
+
+    const rows = [];
+    if (net.local_url) {
+      rows.push({ label: "This Mac", url: net.local_url, active: true });
+    }
+    const lanUrls = Array.isArray(net.lan_urls) ? net.lan_urls : [];
+    for (const url of lanUrls) {
+      rows.push({
+        label: netEnabled ? "iPhone / LAN / VPN" : "LAN / VPN (enable in menu bar)",
+        url,
+        active: netEnabled,
+      });
+    }
+
+    if (!rows.length) {
+      urlsEl.innerHTML = `<div class="muted small">No network URLs detected.</div>`;
+      return;
+    }
+
+    urlsEl.innerHTML = rows
+      .map((r) => {
+        const linkHtml = r.active
+          ? `<a class="network-url-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.url)}</a>`
+          : `<span class="network-url-link" style="opacity:0.65">${escapeHtml(r.url)}</span>`;
+        return `
+          <div class="network-url-row">
+            <div class="network-url-main">
+              <span class="network-url-label">${escapeHtml(r.label)}</span>
+              ${linkHtml}
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost network-copy-btn" data-url="${escapeHtml(r.url)}">Copy URL</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    urlsEl.querySelectorAll(".network-copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const ok = await copyTextToClipboard(btn.dataset.url || "");
+        showToast(ok ? "Copied URL to clipboard" : "Could not copy URL");
+      });
+    });
+  }
+
+  async function refreshNetworkInfo() {
+    try {
+      const net = await api("/api/network");
+      renderNetworkAccessCard(net);
+      return net;
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
+  }
+
+  async function refreshLocations() {
+    try {
+      const [data] = await Promise.all([api("/api/locations"), refreshNetworkInfo()]);
+      state.locations = data.locations || [];
+      state.accounts = data.accounts || [];
+      state.activeLocationId = data.active_location_id || null;
+      state.activeLocation = state.locations.find((l) => l.id === state.activeLocationId) || null;
+      renderAccountSwitcher();
+      if (state.view === "locations") {
+        renderLocationsView();
+      }
+      if (data.move && data.move.running) {
+        renderMoveProgress(data.move);
+        if (!state.moveTimer) startMovePolling();
+      }
+      return data;
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
+  }
+
+  async function switchLocation(locId) {
+    if (!locId) return;
+    setMobileChatOpen(false);
+    try {
+      await api("/api/locations/select", {
+        method: "POST",
+        body: JSON.stringify({ id: locId }),
+      });
+      resetPerVaultUiState();
+      await refreshLocations();
+      const st = await refreshStatus();
+      if (!st || !st.needs_location) {
+        await Promise.all([loadSidebarChats(), checkBackups()]);
+      }
+      if (state.view === "storage") loadStorageTable();
+      if (state.view === "sources") loadSources();
+      showToast(`Switched to ${state.activeLocation?.name || "storage location"}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function addAndActivateLocation(chosenPath) {
+    const res = await api("/api/locations/add", {
+      method: "POST",
+      body: JSON.stringify({
+        path: chosenPath,
+        create_if_missing: true,
+        set_active: true,
+      }),
+    });
+    closeSetupLocationModal();
+    resetPerVaultUiState();
+    await refreshLocations();
+    const st = await refreshStatus();
+    if (!st || !st.needs_location) {
+      await Promise.all([loadSidebarChats(), checkBackups()]);
+    }
+    if (state.view === "storage") loadStorageTable();
+    if (state.view === "sources") loadSources();
+    return res;
+  }
+
+  async function removeLocationFromList(loc) {
+    const ok = window.confirm(
+      `Remove "${loc.name}" from the saved locations list?\n\nFiles on disk (${loc.path}) will NOT be deleted.`
+    );
+    if (!ok) return;
+    try {
+      await api("/api/locations/remove", {
+        method: "POST",
+        body: JSON.stringify({ id: loc.id }),
+      });
+      resetPerVaultUiState();
+      await refreshLocations();
+      const st = await refreshStatus();
+      if (st && st.needs_location) {
+        openSetupLocationModal();
+      } else {
+        await Promise.all([loadSidebarChats(), checkBackups()]);
+        if (state.view === "storage") loadStorageTable();
+        if (state.view === "sources") loadSources();
+      }
+      showToast(`Removed "${loc.name}" from list (files kept on disk).`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  // Location Choice Modal (Move vs Keep)
+  function openLocationChoiceModal(sourceLoc, destPath) {
+    state.pendingLocationChoice = { sourceLoc, destPath };
+    $("#loc-choice-summary").textContent =
+      `Current location "${sourceLoc.name}" contains ${Number(sourceLoc.chats || 0).toLocaleString()} chats and ${Number(sourceLoc.messages || 0).toLocaleString()} messages. What would you like to do?`;
+    $("#loc-choice-dest").textContent = destPath;
+    $("#location-choice-modal").classList.remove("hidden");
+  }
+
+  function closeLocationChoiceModal() {
+    state.pendingLocationChoice = null;
+    $("#location-choice-modal").classList.add("hidden");
+  }
+
+  function startChooseLocationFlow() {
+    closeAccountSwitcher();
+    openFolderModal({
+      mode: "location",
+      title: "Choose Vault Storage Location",
+      useBtnLabel: "Use This Folder",
+      startPath: state.activeLocation?.path || "",
+      onSelect: async (chosenPath) => {
+        try {
+          if (
+            state.activeLocation &&
+            state.activeLocation.has_data &&
+            chosenPath !== state.activeLocation.path
+          ) {
+            openLocationChoiceModal(state.activeLocation, chosenPath);
+          } else {
+            await addAndActivateLocation(chosenPath);
+            showToast("Storage location set.");
+          }
+        } catch (err) {
+          showToast(err.message);
+        }
+      },
+    });
+  }
+
+  $("#loc-choice-move-btn").addEventListener("click", async () => {
+    const pending = state.pendingLocationChoice;
+    closeLocationChoiceModal();
+    if (!pending) return;
+    await executeMove({
+      source_path: pending.sourceLoc.path,
+      dest_path: pending.destPath,
+      remove_source: true,
+    });
+  });
+
+  $("#loc-choice-keep-btn").addEventListener("click", async () => {
+    const pending = state.pendingLocationChoice;
+    closeLocationChoiceModal();
+    if (!pending) return;
+    try {
+      await addAndActivateLocation(pending.destPath);
+      showToast("Added and switched to new storage location.");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("#loc-choice-cancel-btn").addEventListener("click", closeLocationChoiceModal);
+  $("#location-choice-modal").addEventListener("click", (ev) => {
+    if (ev.target.id === "location-choice-modal") closeLocationChoiceModal();
+  });
+
+  // Move Data & Conflict Resolution
+  function startMoveFromLocation(loc) {
+    openFolderModal({
+      mode: "location",
+      title: `Select Destination Folder for ${loc.name}`,
+      useBtnLabel: "Move Here",
+      startPath: loc.path,
+      onSelect: async (chosenPath) => {
+        await executeMove({
+          source_path: loc.path,
+          dest_path: chosenPath,
+          remove_source: true,
+        });
+      },
+    });
+  }
+
+  function openMoveConflictModal(payload, conflictData) {
+    state.pendingMoveConflict = { payload, conflict: conflictData };
+    const sameAcct = !!conflictData.same_account;
+    const acctLabel = conflictData.dest_account_phone || "this WhatsApp account";
+    $("#move-conflict-msg").textContent = sameAcct
+      ? `Destination already contains vault data for ${acctLabel}. You can merge both vaults without losing history, or move into a subfolder.`
+      : `Destination already contains vault data for a different WhatsApp account (${acctLabel}). Move into a dedicated subfolder instead to keep accounts separate.`;
+    $("#move-conflict-merge-btn").classList.toggle("hidden", !sameAcct);
+    $("#move-conflict-subfolder-btn").classList.remove("hidden");
+    $("#move-conflict-modal").classList.remove("hidden");
+  }
+
+  function closeMoveConflictModal() {
+    state.pendingMoveConflict = null;
+    $("#move-conflict-modal").classList.add("hidden");
+  }
+
+  async function executeMove(payload) {
+    try {
+      const res = await api("/api/locations/move", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (state.view !== "locations") {
+        switchView("locations");
+      }
+      renderMoveProgress(res.move);
+      startMovePolling();
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.code === "dest_has_data") {
+        openMoveConflictModal(payload, err.data);
+      } else {
+        showToast(err.message);
+      }
+    }
+  }
+
+  $("#move-conflict-merge-btn").addEventListener("click", async () => {
+    const pending = state.pendingMoveConflict;
+    closeMoveConflictModal();
+    if (!pending) return;
+    await executeMove({ ...pending.payload, merge: true });
+  });
+
+  $("#move-conflict-subfolder-btn").addEventListener("click", async () => {
+    const pending = state.pendingMoveConflict;
+    closeMoveConflictModal();
+    if (!pending) return;
+    const srcLoc = state.locations.find((l) => l.path === pending.payload.source_path);
+    const rawName = (srcLoc?.account_phone || srcLoc?.name || "WhatsAppVault").trim();
+    const cleanName = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || "WhatsAppVault";
+    try {
+      const mk = await api("/api/fs/mkdir", {
+        method: "POST",
+        body: JSON.stringify({
+          parent: pending.payload.dest_path,
+          name: cleanName,
+        }),
+      });
+      await executeMove({ ...pending.payload, dest_path: mk.path });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("#move-conflict-cancel-btn").addEventListener("click", closeMoveConflictModal);
+  $("#move-conflict-modal").addEventListener("click", (ev) => {
+    if (ev.target.id === "move-conflict-modal") closeMoveConflictModal();
+  });
+
+  function renderMoveProgress(st) {
+    const card = $("#move-progress-card");
+    if (!st || (!st.running && st.phase === "idle")) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+    $("#move-progress-title").textContent = st.merge ? "Merging Vault Data" : "Moving Vault Data";
+    $("#move-progress-phase").textContent = st.phase || (st.running ? "running" : "done");
+
+    const totalBytes = Number(st.total_bytes || 0);
+    const doneBytes = Number(st.done_bytes || 0);
+    const totalFiles = Number(st.total_files || 0);
+    const doneFiles = Number(st.done_files || 0);
+    const pct = totalBytes > 0
+      ? Math.min(100, (doneBytes / totalBytes) * 100)
+      : (totalFiles > 0 ? (doneFiles / totalFiles) * 100 : (st.running ? 15 : 100));
+    $("#move-progress-bar").style.width = `${pct.toFixed(1)}%`;
+
+    const bps = Number(st.bytes_per_sec || 0);
+    const statsParts = [];
+    if (totalFiles > 0 || doneFiles > 0) {
+      statsParts.push(`${doneFiles.toLocaleString()}/${totalFiles.toLocaleString()} files (${fmtBytes(doneBytes)} / ${fmtBytes(totalBytes)})`);
+    } else if (st.message) {
+      statsParts.push(st.message);
+    }
+    if (st.running && bps > 0) {
+      statsParts.push(`${fmtBytes(bps)}/s`);
+    }
+    $("#move-progress-stats").textContent = statsParts.join(" · ");
+    $("#move-progress-detail").textContent = st.current_file || (st.dest_path ? `→ ${st.dest_path}` : "");
+    $("#move-cancel-btn").classList.toggle("hidden", !st.running);
+  }
+
+  function startMovePolling() {
+    clearInterval(state.moveTimer);
+    state.moveTimer = setInterval(async () => {
+      try {
+        const st = await api("/api/locations/move/status");
+        renderMoveProgress(st);
+        if (!st.running) {
+          clearInterval(state.moveTimer);
+          state.moveTimer = null;
+          if (st.phase === "error") {
+            showToast(`Move failed: ${st.message || "Unknown error"}`);
+          } else {
+            showToast(st.message || "Move complete");
+          }
+          $("#move-progress-card").classList.add("hidden");
+          resetPerVaultUiState();
+          await refreshLocations();
+          const status = await refreshStatus();
+          if (!status || !status.needs_location) {
+            await Promise.all([loadSidebarChats(), checkBackups()]);
+          }
+          if (state.view === "storage") loadStorageTable();
+          if (state.view === "sources") loadSources();
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }, 500);
+  }
+
+  $("#move-cancel-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/locations/move/cancel", { method: "POST" });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // First-Run Setup Location Modal
+  function openSetupLocationModal() {
+    $("#setup-location-modal").classList.remove("hidden");
+  }
+
+  function closeSetupLocationModal() {
+    $("#setup-location-modal").classList.add("hidden");
+  }
+
+  $("#setup-choose-folder-btn").addEventListener("click", () => {
+    openFolderModal({
+      mode: "location",
+      title: "Choose Vault Storage Location",
+      useBtnLabel: "Use This Folder",
+      startPath: "",
+      onSelect: async (chosenPath) => {
+        try {
+          await addAndActivateLocation(chosenPath);
+          showToast("Storage location set.");
+        } catch (err) {
+          showToast(err.message);
+        }
+      },
+    });
+  });
+
+  // Account Mismatch Modal (on /api/sources/add 409)
+  function openAccountMismatchModal(errData, uri) {
+    state.pendingAccountMismatch = { errData, uri };
+    const backupAcct = errData.backup_account_phone || errData.backup_account_jid || "another account";
+    const vaultAcct = errData.vault_account_phone || errData.vault_account_jid || "a different account";
+    $("#mismatch-msg").textContent =
+      `This backup belongs to WhatsApp account ${backupAcct}, while the active vault stores ${vaultAcct}. Switch to a vault for ${backupAcct} or create a new storage location to keep accounts separate.`;
+
+    const match = errData.matching_location;
+    const switchBtn = $("#mismatch-switch-btn");
+    if (match && match.id) {
+      const labelPhone = match.account_phone ? ` (${match.account_phone})` : "";
+      switchBtn.textContent = `Switch to "${match.name}"${labelPhone}`;
+      switchBtn.classList.remove("hidden");
+    } else {
+      switchBtn.classList.add("hidden");
+    }
+    $("#account-mismatch-modal").classList.remove("hidden");
+  }
+
+  function closeAccountMismatchModal() {
+    state.pendingAccountMismatch = null;
+    $("#account-mismatch-modal").classList.add("hidden");
+  }
+
+  $("#mismatch-switch-btn").addEventListener("click", async () => {
+    const pending = state.pendingAccountMismatch;
+    closeAccountMismatchModal();
+    if (!pending || !pending.errData.matching_location) return;
+    await switchLocation(pending.errData.matching_location.id);
+    $("#add-source-uri").value = pending.uri || "";
+    $("#add-source-password").focus();
+    showToast("Switched to matching location. Re-enter password if encrypted and click Add & Import Backup.");
+  });
+
+  $("#mismatch-new-loc-btn").addEventListener("click", () => {
+    const pending = state.pendingAccountMismatch;
+    closeAccountMismatchModal();
+    const acct = pending?.errData?.backup_account_phone || "This Account";
+    openFolderModal({
+      mode: "location",
+      title: `Create New Location for ${acct}`,
+      useBtnLabel: "Use This Folder",
+      startPath: "",
+      onSelect: async (chosenPath) => {
+        try {
+          await addAndActivateLocation(chosenPath);
+          $("#add-source-uri").value = pending?.uri || "";
+          $("#add-source-password").focus();
+          showToast("Created & activated new location. Click Add & Import Backup to import.");
+        } catch (err) {
+          showToast(err.message);
+        }
+      },
+    });
+  });
+
+  $("#mismatch-cancel-btn").addEventListener("click", closeAccountMismatchModal);
+  $("#account-mismatch-modal").addEventListener("click", (ev) => {
+    if (ev.target.id === "account-mismatch-modal") closeAccountMismatchModal();
+  });
+
+  // Switcher & Locations View Controls
+  $("#account-switcher-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleAccountSwitcher();
+  });
+  document.addEventListener("click", (ev) => {
+    const pop = $("#account-switcher-popover");
+    if (!pop.classList.contains("hidden")) {
+      if (!pop.contains(ev.target) && !$("#account-switcher-btn").contains(ev.target)) {
+        closeAccountSwitcher();
+      }
+    }
+  });
+  $("#switcher-add-loc-btn").addEventListener("click", startChooseLocationFlow);
+  $("#switcher-manage-loc-btn").addEventListener("click", () => {
+    closeAccountSwitcher();
+    switchView("locations");
+  });
+  $("#choose-location-btn").addEventListener("click", startChooseLocationFlow);
+  $("#add-location-btn").addEventListener("click", () => {
+    openFolderModal({
+      mode: "location",
+      title: "Add Storage Location",
+      useBtnLabel: "Add This Folder",
+      startPath: "",
+      onSelect: async (chosenPath) => {
+        try {
+          await addAndActivateLocation(chosenPath);
+          showToast("Added and activated storage location.");
+        } catch (err) {
+          showToast(err.message);
+        }
+      },
+    });
+  });
+
+  // Initial boot
+  (async () => {
+    await refreshLocations();
+    const status = await refreshStatus();
+    if (status && status.needs_location) {
+      openSetupLocationModal();
+    } else {
+      await Promise.all([loadSidebarChats(), checkBackups()]);
+    }
+  })();
+})();

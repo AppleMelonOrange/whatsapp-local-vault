@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whatsapp-vault"
+version = "0.1.0"
+description = "Reusable, privacy-first WhatsApp iPhone backup aggregator and Safari web viewer."
+readme = "README.md"
+authors = [{name = "AppleMelonOrange"}]
+license = "LicenseRef-MITNC-1.1"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=41.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/AppleMelonOrange/whatsapp-local-vault"
+Repository = "https://github.com/AppleMelonOrange/whatsapp-local-vault"
+Issues = "https://github.com/AppleMelonOrange/whatsapp-local-vault/issues"
+
+[project.optional-dependencies]
+macos = ["pyobjc-framework-Cocoa>=10.0"]
+build = ["pyinstaller>=6.0", "pyobjc-framework-Cocoa>=10.0"]
+
+[project.scripts]
+wa-vault = "wa_vault.cli:main"
+wa-vault-desktop = "wa_vault.app_entry:main"
+
+[tool.setuptools.packages.find]
+include = ["wa_vault*"]
+
+[tool.setuptools.package-data]
+wa_vault = ["web/*.html", "web/*.css", "web/*.js", "web/*.json", "web/*.svg", "web/*.png"]

@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+"""Command-line interface for WhatsApp Vault."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from wa_vault.crypto import discover_local_backups
+from wa_vault.ingest import (
+    check_watched_backups,
+    ingest_from_decrypted_files,
+    seed_from_existing_vault,
+)
+from wa_vault.locations import default_registry_path
+from wa_vault.menubar import DesktopServerController, run_macos_menubar
+from wa_vault.server import serve
+from wa_vault.settings import AppSettings, default_settings_path
+
+
+def cmd_discover(_args: argparse.Namespace) -> None:
+    backups = discover_local_backups()
+    print(json.dumps(backups, indent=2))
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    vault_dir = Path(args.vault).expanduser().resolve()
+    stats = ingest_from_decrypted_files(
+        vault_dir=vault_dir,
+        source_id=args.source_id,
+        label=args.label,
+        source_uri=args.source_uri,
+        chat_db_path=Path(args.chat_db).expanduser().resolve(),
+        contacts_db_path=Path(args.contacts_db).expanduser().resolve() if args.contacts_db else None,
+        addressbook_db_path=Path(args.addressbook_db).expanduser().resolve() if args.addressbook_db else None,
+        lid_db_path=Path(args.lid_db).expanduser().resolve() if args.lid_db else None,
+        manifest_db_path=Path(args.manifest_db).expanduser().resolve(),
+        manifest_plist_path=Path(args.manifest_plist).expanduser().resolve(),
+        device_name=args.device_name,
+        device_udid=args.device_udid,
+        snapshot_date=args.snapshot_date,
+        account_phone=args.account_phone,
+        earliest_n=args.earliest_n,
+    )
+    if args.seed_vault:
+        seed_stats = seed_from_existing_vault(
+            source_vault_dir=Path(args.seed_vault).expanduser().resolve(),
+            target_vault_dir=vault_dir,
+        )
+        stats["seed"] = seed_stats
+    print(json.dumps(stats, indent=2))
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    registry_path = (
+        Path(args.registry).expanduser().resolve() if args.registry else default_registry_path()
+    )
+    vault_dir = Path(args.vault).expanduser().resolve() if args.vault else None
+    serve(vault_dir, host=args.host, port=args.port, registry_path=registry_path)
+
+
+def cmd_desktop(args: argparse.Namespace) -> None:
+    registry_path = (
+        Path(args.registry).expanduser().resolve() if args.registry else default_registry_path()
+    )
+    settings_path = (
+        Path(args.settings).expanduser().resolve() if args.settings else default_settings_path()
+    )
+    vault_dir = Path(args.vault).expanduser().resolve() if args.vault else None
+    settings = AppSettings(settings_path)
+    if args.port is not None:
+        settings.update(port=args.port)
+    controller = DesktopServerController(
+        settings=settings,
+        registry_path=registry_path,
+        vault_dir=vault_dir,
+    )
+    run_macos_menubar(controller, open_browser=not args.no_browser)
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    vault_dir = Path(args.vault).expanduser().resolve()
+    print(json.dumps(check_watched_backups(vault_dir), indent=2))
+
+
+def _add_init_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--vault", required=True, help="Target vault directory.")
+    parser.add_argument("--source-id", default="primary-ios", help="Unique source identifier.")
+    parser.add_argument("--label", default="iPhone Backup", help="Human-readable source label.")
+    parser.add_argument("--source-uri", required=True, help="Local path or ssh://host/abs/path.")
+    parser.add_argument("--chat-db", required=True, help="Decrypted ChatStorage.sqlite path.")
+    parser.add_argument("--contacts-db", help="Optional decrypted ContactsV2.sqlite path.")
+    parser.add_argument("--addressbook-db", help="Optional decrypted iOS AddressBook.sqlitedb path.")
+    parser.add_argument("--lid-db", help="Optional decrypted WhatsApp LID.sqlite path.")
+    parser.add_argument("--manifest-db", required=True, help="Decrypted (or filtered) Manifest.db path.")
+    parser.add_argument("--manifest-plist", required=True, help="Manifest.plist path.")
+    parser.add_argument("--device-name", help="Device display name.")
+    parser.add_argument("--device-udid", help="Device UDID.")
+    parser.add_argument("--snapshot-date", help="Backup snapshot date (YYYY-MM-DD).")
+    parser.add_argument("--account-phone", help="Optional WhatsApp account phone number or JID (fallback when not auto-detected).")
+    parser.add_argument("--earliest-n", type=int, default=None, help="Limit to earliest N chats by first post.")
+    parser.add_argument("--seed-vault", help="Optional existing vault directory to seed extracted media blobs from.")
+    parser.set_defaults(func=cmd_init)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="wa-vault",
+        description="WhatsApp Vault: multi-backup aggregator & Safari web viewer.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_disc = sub.add_parser("discover", help="Discover local Finder/iTunes backups.")
+    p_disc.set_defaults(func=cmd_discover)
+
+    p_init = sub.add_parser(
+        "init",
+        help="Populate a vault read-only from already-decrypted WhatsApp & backup DBs.",
+    )
+    _add_init_args(p_init)
+
+    p_alpha = sub.add_parser(
+        "init-alpha",
+        help="Backwards-compatible alias for init.",
+    )
+    _add_init_args(p_alpha)
+
+    p_srv = sub.add_parser("serve", help="Run the local Safari web app.")
+    p_srv.add_argument("--vault", required=False, default=None, help="Vault directory.")
+    p_srv.add_argument("--registry", default=None, help="Path to locations registry JSON.")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1).")
+    p_srv.add_argument("--port", type=int, default=8765, help="Port (default 8765).")
+    p_srv.set_defaults(func=cmd_serve)
+
+    p_desk = sub.add_parser("desktop", help="Run the macOS menu-bar desktop app.")
+    p_desk.add_argument("--vault", required=False, default=None, help="Vault directory.")
+    p_desk.add_argument("--registry", default=None, help="Path to locations registry JSON.")
+    p_desk.add_argument("--settings", default=None, help="Path to desktop settings JSON.")
+    p_desk.add_argument("--port", type=int, default=None, help="Override HTTP port.")
+    p_desk.add_argument("--no-browser", action="store_true", help="Do not open browser on launch.")
+    p_desk.set_defaults(func=cmd_desktop)
+
+    p_chk = sub.add_parser("check", help="Check watched and discovered backups against the vault.")
+    p_chk.add_argument("--vault", required=True, help="Vault directory.")
+    p_chk.set_defaults(func=cmd_check)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

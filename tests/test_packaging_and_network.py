@@ -1,0 +1,237 @@
+"""Tests for desktop settings, LaunchAgent SSOT, network API, controller, and packaging."""
+
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import re
+import socket
+import tempfile
+import threading
+import tomllib
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from wa_vault.menubar import DesktopServerController
+from wa_vault.server import WEB_DIR, create_server, discover_network_ips, find_ffmpeg
+from wa_vault.settings import (
+    LAUNCH_AGENT_LABEL,
+    AppSettings,
+    default_settings_path,
+    is_start_at_login_enabled,
+    set_start_at_login,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _http_get_json(url: str) -> tuple[int, dict]:
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+class SettingsAndLaunchAgentTests(unittest.TestCase):
+    def test_app_settings_defaults_persistence_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "nested" / "settings.json"
+            s1 = AppSettings(settings_path)
+            self.assertEqual(s1.bind_mode, "local")
+            self.assertEqual(s1.host(), "127.0.0.1")
+            self.assertEqual(s1.port, 8765)
+            self.assertTrue(s1.open_browser_on_launch)
+
+            updated = s1.update(
+                bind_mode="network",
+                port=8799,
+                open_browser_on_launch=False,
+            )
+            self.assertEqual(
+                updated,
+                {
+                    "bind_mode": "network",
+                    "port": 8799,
+                    "open_browser_on_launch": False,
+                },
+            )
+            self.assertEqual(s1.host(), "0.0.0.0")
+            self.assertTrue(settings_path.is_file())
+
+            s2 = AppSettings(settings_path)
+            self.assertEqual(s2.to_dict(), updated)
+            self.assertEqual(s2.host(), "0.0.0.0")
+
+            with self.assertRaises(ValueError):
+                s2.update(bind_mode="public")
+            with self.assertRaises(ValueError):
+                s2.update(port=-1)
+            with self.assertRaises(ValueError):
+                s2.update(port=70000)
+
+    def test_default_settings_path_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            override = str(Path(tmp) / "custom_settings.json")
+            with mock.patch.dict(os.environ, {"WA_VAULT_SETTINGS": override}):
+                self.assertEqual(default_settings_path(), Path(override))
+
+    def test_start_at_login_plist_ssot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = Path(tmp) / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
+            self.assertFalse(is_start_at_login_enabled(plist_path))
+
+            res = set_start_at_login(
+                True,
+                ["/Applications/WhatsApp Vault.app/Contents/MacOS/WhatsApp Vault"],
+                plist_path=plist_path,
+            )
+            self.assertTrue(res)
+            self.assertTrue(is_start_at_login_enabled(plist_path))
+
+            parsed = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(parsed["Label"], LAUNCH_AGENT_LABEL)
+            self.assertEqual(
+                parsed["ProgramArguments"],
+                ["/Applications/WhatsApp Vault.app/Contents/MacOS/WhatsApp Vault"],
+            )
+            self.assertIs(parsed["RunAtLoad"], True)
+            self.assertIs(parsed["KeepAlive"], False)
+
+            res_off = set_start_at_login(False, [], plist_path=plist_path)
+            self.assertFalse(res_off)
+            self.assertFalse(is_start_at_login_enabled(plist_path))
+            self.assertFalse(plist_path.exists())
+
+
+class NetworkAndFfmpegTests(unittest.TestCase):
+    def test_find_ffmpeg_env_override_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ffmpeg = Path(tmp) / "ffmpeg"
+            fake_ffmpeg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_ffmpeg.chmod(0o755)
+            with mock.patch.dict(os.environ, {"WA_VAULT_FFMPEG": str(fake_ffmpeg)}):
+                self.assertEqual(find_ffmpeg(), str(fake_ffmpeg))
+
+        with mock.patch.dict(os.environ, {"WA_VAULT_FFMPEG": ""}):
+            with mock.patch("wa_vault.server.shutil.which", return_value=None):
+                with mock.patch("pathlib.Path.is_file", return_value=False):
+                    self.assertIsNone(find_ffmpeg())
+
+    def test_discover_network_ips_filters_loopback_and_link_local(self) -> None:
+        ips = discover_network_ips()
+        for ip in ips:
+            self.assertFalse(ip.startswith("127."))
+            self.assertFalse(ip.startswith("169.254."))
+
+    def test_api_network_local_and_network_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = Path(tmp) / "locations.json"
+
+            srv_local = create_server(None, host="127.0.0.1", port=0, registry_path=reg_path)
+            t1 = threading.Thread(target=srv_local.serve_forever, daemon=True)
+            t1.start()
+            try:
+                port1 = srv_local.server_address[1]
+                code, payload = _http_get_json(f"http://127.0.0.1:{port1}/api/network")
+                self.assertEqual(code, 200)
+                self.assertEqual(payload["bind_host"], "127.0.0.1")
+                self.assertEqual(payload["port"], port1)
+                self.assertFalse(payload["network_enabled"])
+                self.assertEqual(payload["local_url"], f"http://127.0.0.1:{port1}")
+                self.assertIsInstance(payload["lan_urls"], list)
+                self.assertIsInstance(payload["ffmpeg_available"], bool)
+            finally:
+                srv_local.shutdown()
+                srv_local.server_close()
+                t1.join(timeout=5)
+
+            srv_net = create_server(None, host="0.0.0.0", port=0, registry_path=reg_path)
+            t2 = threading.Thread(target=srv_net.serve_forever, daemon=True)
+            t2.start()
+            try:
+                port2 = srv_net.server_address[1]
+                code, payload = _http_get_json(f"http://127.0.0.1:{port2}/api/network")
+                self.assertEqual(code, 200)
+                self.assertEqual(payload["bind_host"], "0.0.0.0")
+                self.assertEqual(payload["port"], port2)
+                self.assertTrue(payload["network_enabled"])
+                self.assertEqual(payload["local_url"], f"http://127.0.0.1:{port2}")
+            finally:
+                srv_net.shutdown()
+                srv_net.server_close()
+                t2.join(timeout=5)
+
+
+class DesktopControllerTests(unittest.TestCase):
+    def test_controller_start_port_busy_fallback_bind_switch_and_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            registry_path = Path(tmp) / "locations.json"
+
+            # Occupy a specific port on 127.0.0.1 to verify EADDRINUSE fallback.
+            blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen(1)
+            busy_port = blocker.getsockname()[1]
+
+            try:
+                settings = AppSettings(settings_path)
+                settings.update(bind_mode="local", port=busy_port, open_browser_on_launch=False)
+                ctrl = DesktopServerController(
+                    settings=settings,
+                    registry_path=registry_path,
+                    vault_dir=None,
+                )
+                url = ctrl.start()
+                try:
+                    self.assertTrue(ctrl.is_running())
+                    self.assertNotEqual(ctrl.bound_port(), busy_port)
+                    self.assertEqual(url, ctrl.local_url())
+                    code, data = _http_get_json(f"{url}/api/network")
+                    self.assertEqual(code, 200)
+                    self.assertFalse(data["network_enabled"])
+                finally:
+                    blocker.close()
+
+                # Switch bind mode to "network" -> restarts server cleanly on 0.0.0.0
+                settings.update(port=0)
+                new_url = ctrl.set_bind_mode("network")
+                self.assertTrue(ctrl.is_running())
+                self.assertEqual(ctrl.bind_mode(), "network")
+                code2, data2 = _http_get_json(f"{new_url}/api/network")
+                self.assertEqual(code2, 200)
+                self.assertTrue(data2["network_enabled"])
+                self.assertEqual(data2["bind_host"], "0.0.0.0")
+            finally:
+                ctrl.stop()
+                self.assertFalse(ctrl.is_running())
+
+
+class PackagingAndWebDomTests(unittest.TestCase):
+    def test_pyproject_toml_package_data_and_scripts(self) -> None:
+        data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        scripts = data["project"]["scripts"]
+        self.assertEqual(scripts["wa-vault"], "wa_vault.cli:main")
+        self.assertEqual(scripts["wa-vault-desktop"], "wa_vault.app_entry:main")
+
+        opt_deps = data["project"]["optional-dependencies"]
+        self.assertIn("macos", opt_deps)
+        self.assertIn("build", opt_deps)
+
+        pkg_data = data["tool"]["setuptools"]["package-data"]["wa_vault"]
+        for pattern in ("web/*.html", "web/*.css", "web/*.js", "web/*.json", "web/*.svg", "web/*.png"):
+            self.assertIn(pattern, pkg_data)
+
+    def test_every_js_id_selector_exists_in_index_html(self) -> None:
+        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        html_ids = set(re.findall(r'id="([^"]+)"', html))
+        js_id_selectors = set(re.findall(r'\$\(\s*"#([A-Za-z0-9_-]+)"\s*\)', js))
+        missing = sorted(js_id_selectors - html_ids)
+        self.assertEqual(missing, [], f"Missing IDs in index.html: {missing}")
+
+
+if __name__ == "__main__":
+    unittest.main()

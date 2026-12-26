@@ -1,0 +1,3719 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+"""Multi-backup ingest/merge engine, RAM-only password session, and media extractor."""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import json
+import mimetypes
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, BinaryIO
+from urllib.parse import unquote, urlparse
+
+from wa_vault.crypto import (
+    SQLITE_MAGIC,
+    KeyBag,
+    WrongPasswordError,
+    chmod_private,
+    decrypt_stream,
+    discover_local_backups,
+    format_backup_timestamp,
+    open_transport,
+    parse_mbfile,
+    read_backup_metadata,
+    unwrap_file_key,
+)
+from wa_vault.proto import (
+    decode_wire_fields,
+    extract_call_metadata,
+    extract_poll_metadata,
+    extract_quote_metadata,
+    extract_reactions,
+)
+from wa_vault.schema import connect_vault, init_vault_db
+
+SYSTEM_MSG_TYPES = (6, 10)
+CORE_DATA_EPOCH = 978307200  # 2001-01-01 00:00:00 UTC
+WA_SHARED_DOMAIN = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared"
+WA_SHARED_PLIST_REL = "Library/Preferences/group.net.whatsapp.WhatsApp.shared.plist"
+HOME_DOMAIN = "HomeDomain"
+ADDRESSBOOK_REL_PATH = "Library/AddressBook/AddressBook.sqlitedb"
+LID_REL_PATH = "LID.sqlite"
+
+_DEFAULT_MIME_BY_TYPE = {
+    1: "image/jpeg",
+    2: "video/mp4",
+    3: "audio/ogg",
+    8: "application/octet-stream",
+    11: "video/mp4",
+    15: "image/webp",
+}
+
+
+def _guess_mime(rel_path: str, vcard_string: str | None, msg_type: int) -> str:
+    if vcard_string and "/" in vcard_string and len(vcard_string) < 100 and " " not in vcard_string:
+        return vcard_string.strip().lower()
+    guessed, _ = mimetypes.guess_type(rel_path)
+    if guessed:
+        return guessed
+    ext = Path(rel_path).suffix.lower()
+    if ext == ".opus":
+        return "audio/ogg"
+    if ext == ".webp":
+        return "image/webp"
+    return _DEFAULT_MIME_BY_TYPE.get(msg_type, "application/octet-stream")
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_BASE64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=_-]{10,}$")
+
+
+def _strip_bidi(s: str) -> str:
+    return _BIDI_RE.sub("", s).replace("\xa0", " ").strip()
+
+
+def _is_phone_like(s: str | None) -> bool:
+    if not s:
+        return True
+    cleaned = _strip_bidi(s)
+    if not cleaned:
+        return True
+    if cleaned.endswith(("@s.whatsapp.net", "@lid", "@g.us")):
+        return True
+    stripped = re.sub(r"[\s+\-\u2010-\u2015\u2212()]", "", cleaned)
+    return bool(stripped) and stripped.isdigit()
+
+
+def _decode_encoded_name(s: str | None) -> str | None:
+    """Decode WhatsApp iOS '+' base64 protobuf member names or reject opaque tokens.
+
+    Newer WhatsApp iOS builds store a '+'-prefixed base64 protobuf in
+    ZWAGROUPMEMBER.ZFIRSTNAME where field 1 (wire type 2) holds the UTF-8
+    contact name when present, or empty/varint-only metadata when absent.
+    """
+    if not s:
+        return None
+    cleaned = _strip_bidi(s)
+    if not cleaned:
+        return None
+    if cleaned.startswith("+") and " " not in cleaned and not _is_phone_like(cleaned):
+        payload = cleaned[1:]
+        if len(payload) >= 4 and len(payload) % 4 == 0:
+            try:
+                blob = base64.b64decode(payload, validate=True)
+            except Exception:
+                blob = b""
+            if blob and blob[0] in (0x08, 0x0A, 0x10, 0x18, 0x20):
+                fields = decode_wire_fields(blob)
+                if fields:
+                    for fnum, wtype, val in fields:
+                        if fnum == 1 and wtype == 2 and isinstance(val, bytes) and val:
+                            try:
+                                decoded = _strip_bidi(val.decode("utf-8"))
+                            except UnicodeDecodeError:
+                                decoded = ""
+                            if decoded and not _is_phone_like(decoded):
+                                return decoded
+                    return None
+    if " " not in cleaned and cleaned.endswith("=") and _BASE64_TOKEN_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def _is_valid_pushname(s: str | None) -> bool:
+    if not s:
+        return False
+    decoded = _decode_encoded_name(s)
+    if not decoded or _is_phone_like(decoded):
+        return False
+    return True
+
+
+def _is_encoded_member_tag(val: str | None) -> bool:
+    """Return True if val is a '+'-prefixed base64/protobuf group member tag (not a phone number)."""
+    if not val:
+        return False
+    s = _strip_bidi(str(val))
+    if not s or not s.startswith("+") or " " in s:
+        return False
+    if re.match(r"^\+[\d\s\-()]+$", s) or _is_phone_like(s):
+        return False
+    decoded = _decode_encoded_name(s)
+    if decoded is not None and decoded != s:
+        return True
+    payload = s[1:]
+    if len(payload) >= 4 and len(payload) % 4 == 0:
+        try:
+            return bool(base64.b64decode(payload, validate=True))
+        except Exception:
+            return False
+    return False
+
+
+def _is_protobuf_b64_blob(val: str) -> bool:
+    """Return True if val is a raw base64-encoded protobuf blob (no spaces)."""
+    if not val or " " in val or len(val) < 4:
+        return False
+    if not re.match(r"^[A-Za-z0-9+/=_-]{4,}$", val):
+        return False
+    if (
+        re.match(r"^[a-z0-9]+$", val)
+        or re.match(r"^[A-Z][a-z]+$", val)
+        or re.match(r"^[A-Z]+$", val)
+    ):
+        return False
+    blob: bytes | None = None
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            blob = decoder(val, validate=True)
+            break
+        except Exception:
+            continue
+    if not blob or len(blob) < 2:
+        return False
+    pos = 0
+    end = len(blob)
+    fields = 0
+    while pos < end:
+        tag = 0
+        shift = 0
+        ok = False
+        while pos < end and shift < 64:
+            b = blob[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                ok = True
+                break
+            shift += 7
+        if not ok or tag == 0:
+            return False
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0 or field_num > 1000:
+            return False
+        if wire_type == 0:
+            ok = False
+            shift = 0
+            while pos < end and shift < 64:
+                b = blob[pos]
+                pos += 1
+                if not (b & 0x80):
+                    ok = True
+                    break
+                shift += 7
+            if not ok:
+                return False
+        elif wire_type == 1:
+            if pos + 8 > end:
+                return False
+            pos += 8
+        elif wire_type == 2:
+            length = 0
+            shift = 0
+            ok = False
+            while pos < end and shift < 64:
+                b = blob[pos]
+                pos += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    ok = True
+                    break
+                shift += 7
+            if not ok or pos + length > end:
+                return False
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > end:
+                return False
+            pos += 4
+        else:
+            return False
+        fields += 1
+    return fields > 0 and pos == end
+
+
+class AccountMismatchError(ValueError):
+    """Raised when attempting to merge or seed backups from different WhatsApp accounts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        vault_account_jid: str | None = None,
+        backup_account_jid: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.vault_account_jid = vault_account_jid
+        self.backup_account_jid = backup_account_jid
+
+
+def _format_phone_from_jid(jid: str | None) -> str | None:
+    if not jid or not jid.endswith("@s.whatsapp.net"):
+        return None
+    num = jid.split("@", 1)[0]
+    if not num.isdigit():
+        return None
+    if num.startswith("852") and len(num) == 11:
+        return f"+852 {num[3:7]} {num[7:]}"
+    if num.startswith("86") and len(num) == 13:
+        return f"+86 {num[2:5]} {num[5:9]} {num[9:]}"
+    return f"+{num}"
+
+
+format_phone_from_jid = _format_phone_from_jid
+
+
+def _normalize_account_jid(raw: str | None) -> str | None:
+    """Normalize a WhatsApp JID or phone string to `<digits>@s.whatsapp.net`."""
+    if not raw:
+        return None
+    cleaned = _strip_bidi(str(raw))
+    if not cleaned:
+        return None
+    if "@" in cleaned:
+        user_part, domain = cleaned.split("@", 1)
+        if domain.strip().lower() != "s.whatsapp.net":
+            return None
+        user_base = user_part.split(":", 1)[0].strip()
+        if not user_base.isdigit() or len(user_base) < 6:
+            return None
+        return f"{user_base}@s.whatsapp.net"
+    if re.search(r"[A-Za-z]", cleaned):
+        return None
+    digits = re.sub(r"\D", "", cleaned)
+    if len(digits) < 6:
+        return None
+    return f"{digits}@s.whatsapp.net"
+
+
+def _resolve_account_candidate(raw: Any, lid_map: dict[str, str] | None) -> str | None:
+    if raw is None:
+        return None
+    s = _strip_bidi(str(raw))
+    if not s:
+        return None
+    norm = _normalize_account_jid(s)
+    if norm:
+        return norm
+    if lid_map and "@" in s:
+        user_part, domain = s.split("@", 1)
+        lid_key = f"{user_part.split(':', 1)[0].strip()}@{domain.strip().lower()}"
+        mapped = lid_map.get(s) or lid_map.get(lid_key)
+        if mapped:
+            return _normalize_account_jid(mapped)
+    return None
+
+
+def detect_whatsapp_account(
+    chat_db_path: Path,
+    shared_plist_path: Path | None = None,
+    lid_map: dict[str, str] | None = None,
+) -> str | None:
+    """Detect the owning WhatsApp account JID (`<digits>@s.whatsapp.net`) read-only."""
+    if shared_plist_path is not None and shared_plist_path.exists():
+        try:
+            plist_data = plistlib.loads(shared_plist_path.read_bytes())
+        except Exception:
+            plist_data = {}
+        if isinstance(plist_data, dict):
+            for key in ("OwnJabberID", "LastPhoneNumber", "OwnPhoneNumber"):
+                val = plist_data.get(key)
+                if val is not None:
+                    norm = _normalize_account_jid(str(val))
+                    if norm:
+                        return norm
+
+    conn = sqlite3.connect(f"file:{chat_db_path}?mode=ro", uri=True)
+    try:
+        cols = _table_columns(conn, "ZWAMESSAGE")
+        if "ZTOJID" in cols:
+            for (raw_jid, _cnt) in conn.execute(
+                "SELECT ZTOJID, COUNT(*) FROM ZWAMESSAGE "
+                "WHERE ZISFROMME = 0 AND ZTOJID IS NOT NULL AND ZTOJID != '' "
+                "GROUP BY ZTOJID ORDER BY 2 DESC"
+            ):
+                resolved = _resolve_account_candidate(raw_jid, lid_map)
+                if resolved:
+                    return resolved
+        if "ZFROMJID" in cols:
+            for (raw_jid, _cnt) in conn.execute(
+                "SELECT ZFROMJID, COUNT(*) FROM ZWAMESSAGE "
+                "WHERE ZISFROMME = 1 AND ZFROMJID IS NOT NULL AND ZFROMJID != '' "
+                "GROUP BY ZFROMJID ORDER BY 2 DESC"
+            ):
+                resolved = _resolve_account_candidate(raw_jid, lid_map)
+                if resolved:
+                    return resolved
+    finally:
+        conn.close()
+    return None
+
+
+def get_vault_account_jid(conn: sqlite3.Connection) -> str | None:
+    """Read the owning account JID from `sources` (Structural SSOT)."""
+    rows = [
+        str(r[0])
+        for r in conn.execute(
+            "SELECT DISTINCT account_jid FROM sources WHERE account_jid IS NOT NULL AND account_jid != ''"
+        ).fetchall()
+    ]
+    if not rows:
+        return None
+    if len(rows) > 1:
+        raise AccountMismatchError(f"Vault contains multiple conflicting account JIDs: {', '.join(rows)}")
+    return rows[0]
+
+
+def _clean_text(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val)
+    return s if s != "" else None
+
+
+def _backup_rel_path(file_id: str) -> str:
+    return f"{file_id[:2]}/{file_id}"
+
+
+def derive_storage_status(
+    vault_only_count: int,
+    overlap_count: int,
+    new_on_iphone_count: int,
+) -> str:
+    """Derive canonical 3-bucket storage status structurally from exact counts."""
+    if new_on_iphone_count > 0:
+        return "needs_import"
+    if overlap_count > 0:
+        return "safe_to_clear"
+    if vault_only_count > 0:
+        return "vault_only"
+    return "text_only"
+
+
+def query_storage_breakdown(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]], dict[str, int]]:
+    """Compute 3-bucket media breakdown from messages + latest backup_file_index (Structural SSOT)."""
+    latest_row = conn.execute(
+        """
+        SELECT source_id, label, device_name, device_udid, snapshot_date, ingested_at
+        FROM sources
+        ORDER BY COALESCE(snapshot_date, ingested_at) DESC, ingested_at DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    latest_backup: dict[str, Any] | None = None
+    latest_source_id: str | None = None
+    if latest_row:
+        source_count = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
+        latest_source_id = str(latest_row["source_id"])
+        latest_backup = {
+            "source_id": latest_source_id,
+            "label": latest_row["label"],
+            "device_name": latest_row["device_name"],
+            "device_udid": latest_row["device_udid"],
+            "snapshot_date": latest_row["snapshot_date"],
+            "ingested_at": latest_row["ingested_at"],
+            "source_count": source_count,
+        }
+
+    breakdown_map: dict[str, dict[str, Any]] = {}
+    totals: dict[str, int] = {
+        "vault_only_count": 0,
+        "vault_only_bytes": 0,
+        "overlap_count": 0,
+        "overlap_bytes": 0,
+        "new_on_iphone_count": 0,
+        "new_on_iphone_bytes": 0,
+        "on_computer_count": 0,
+        "on_computer_bytes": 0,
+        "on_iphone_count": 0,
+        "on_iphone_bytes": 0,
+        "safe_to_clear_chats": 0,
+        "needs_import_chats": 0,
+        "vault_only_chats": 0,
+        "text_only_chats": 0,
+    }
+
+    for row in conn.execute(
+        """
+        SELECT
+            m.chat_jid,
+            SUM(CASE WHEN m.media_sha256 IS NOT NULL AND bfi.relative_path IS NULL THEN 1 ELSE 0 END) AS vault_only_count,
+            COALESCE(SUM(CASE WHEN m.media_sha256 IS NOT NULL AND bfi.relative_path IS NULL THEN COALESCE(m.media_size, 0) ELSE 0 END), 0) AS vault_only_bytes,
+            SUM(CASE WHEN m.media_sha256 IS NOT NULL AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS overlap_count,
+            COALESCE(SUM(CASE WHEN m.media_sha256 IS NOT NULL AND bfi.relative_path IS NOT NULL THEN COALESCE(m.media_size, bfi.size, 0) ELSE 0 END), 0) AS overlap_bytes,
+            SUM(CASE WHEN m.media_sha256 IS NULL AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS new_on_iphone_count,
+            COALESCE(SUM(CASE WHEN m.media_sha256 IS NULL AND bfi.relative_path IS NOT NULL THEN COALESCE(bfi.size, m.media_size, 0) ELSE 0 END), 0) AS new_on_iphone_bytes
+        FROM messages m
+        LEFT JOIN backup_file_index bfi
+            ON bfi.source_id = ?
+           AND bfi.domain = ?
+           AND bfi.relative_path = m.media_rel_path
+        WHERE m.media_rel_path IS NOT NULL
+        GROUP BY m.chat_jid
+        """,
+        (latest_source_id, WA_SHARED_DOMAIN),
+    ):
+        vo_c = int(row["vault_only_count"] or 0)
+        vo_b = int(row["vault_only_bytes"] or 0)
+        ov_c = int(row["overlap_count"] or 0)
+        ov_b = int(row["overlap_bytes"] or 0)
+        nw_c = int(row["new_on_iphone_count"] or 0)
+        nw_b = int(row["new_on_iphone_bytes"] or 0)
+        on_comp_c = vo_c + ov_c
+        on_comp_b = vo_b + ov_b
+        on_iph_c = ov_c + nw_c
+        on_iph_b = ov_b + nw_b
+        status = derive_storage_status(vo_c, ov_c, nw_c)
+
+        breakdown_map[str(row["chat_jid"])] = {
+            "vault_only_count": vo_c,
+            "vault_only_bytes": vo_b,
+            "overlap_count": ov_c,
+            "overlap_bytes": ov_b,
+            "new_on_iphone_count": nw_c,
+            "new_on_iphone_bytes": nw_b,
+            "on_computer_count": on_comp_c,
+            "on_computer_bytes": on_comp_b,
+            "on_iphone_count": on_iph_c,
+            "on_iphone_bytes": on_iph_b,
+            "storage_status": status,
+        }
+        totals["vault_only_count"] += vo_c
+        totals["vault_only_bytes"] += vo_b
+        totals["overlap_count"] += ov_c
+        totals["overlap_bytes"] += ov_b
+        totals["new_on_iphone_count"] += nw_c
+        totals["new_on_iphone_bytes"] += nw_b
+        totals["on_computer_count"] += on_comp_c
+        totals["on_computer_bytes"] += on_comp_b
+        totals["on_iphone_count"] += on_iph_c
+        totals["on_iphone_bytes"] += on_iph_b
+        if status == "needs_import":
+            totals["needs_import_chats"] += 1
+        elif status == "safe_to_clear":
+            totals["safe_to_clear_chats"] += 1
+        elif status == "vault_only":
+            totals["vault_only_chats"] += 1
+
+    total_chats = int(conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0] or 0)
+    totals["text_only_chats"] = max(
+        0,
+        total_chats
+        - totals["needs_import_chats"]
+        - totals["safe_to_clear_chats"]
+        - totals["vault_only_chats"],
+    )
+    return latest_backup, breakdown_map, totals
+
+
+def _pick_lid_columns(cols: list[str]) -> tuple[str, str] | None:
+    upper_map = {c.upper(): c for c in cols}
+    lid_col: str | None = None
+    for cand in ("ZLID", "LID", "ZLIDJID", "LID_JID", "ZLIDUSER"):
+        if cand in upper_map:
+            lid_col = upper_map[cand]
+            break
+    if lid_col is None:
+        for cu, orig in upper_map.items():
+            if "LID" in cu and "VALID" not in cu:
+                lid_col = orig
+                break
+    if lid_col is None:
+        for cand in ("ZIDENTIFIER", "IDENTIFIER"):
+            if cand in upper_map:
+                lid_col = upper_map[cand]
+                break
+
+    pn_col: str | None = None
+    for cand in ("ZPNJID", "PNJID", "ZPHONENUMBERJID", "ZWHATSAPPID", "ZUSERJID", "ZPHONENUMBER", "PHONENUMBER", "ZPN", "PN"):
+        if cand in upper_map:
+            pn_col = upper_map[cand]
+            break
+    if pn_col is None:
+        for cu, orig in upper_map.items():
+            if orig != lid_col and ("PNJID" in cu or "PHONE" in cu):
+                pn_col = orig
+                break
+    if pn_col is None:
+        for cand in ("ZPNUSER", "ZJID", "JID"):
+            if cand in upper_map and upper_map[cand] != lid_col:
+                pn_col = upper_map[cand]
+                break
+
+    if lid_col and pn_col and lid_col != pn_col:
+        return lid_col, pn_col
+    return None
+
+
+def _load_lid_map(lid_db_path: Path) -> dict[str, str]:
+    """Load bidirectional <digits>@lid <-> <digits>@s.whatsapp.net mappings read-only."""
+    if not lid_db_path or not lid_db_path.exists():
+        return {}
+    lid_map: dict[str, str] = {}
+    conn = sqlite3.connect(f"file:{lid_db_path}?mode=ro", uri=True)
+    try:
+        all_tables = [
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            if not str(r[0]).startswith(("sqlite_", "Z_"))
+        ]
+        priority = ["ZWAIDENTIFIERMAPPING", "ZWALIDACCOUNT"]
+        ordered = [t for t in priority if t in all_tables] + [t for t in all_tables if t not in priority]
+        for table in ordered:
+            cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
+            picked = _pick_lid_columns(cols)
+            if not picked:
+                continue
+            lid_col, pn_col = picked
+            for raw_lid, raw_pn in conn.execute(
+                f'SELECT "{lid_col}", "{pn_col}" FROM "{table}" WHERE "{lid_col}" IS NOT NULL AND "{pn_col}" IS NOT NULL'
+            ):
+                lid_s = str(raw_lid).strip()
+                pn_s = str(raw_pn).strip()
+                if not lid_s or not pn_s:
+                    continue
+                if "@" in lid_s and not lid_s.endswith("@lid"):
+                    continue
+                if "@" in pn_s and not pn_s.endswith("@s.whatsapp.net"):
+                    continue
+                lid_digits = re.sub(r"\D", "", lid_s.split("@", 1)[0].split(":", 1)[0])
+                pn_digits = re.sub(r"\D", "", pn_s.split("@", 1)[0].split(":", 1)[0])
+                if not lid_digits or not pn_digits:
+                    continue
+                lid_jid = f"{lid_digits}@lid"
+                pn_jid = f"{pn_digits}@s.whatsapp.net"
+                lid_map.setdefault(lid_jid, pn_jid)
+                lid_map.setdefault(pn_jid, lid_jid)
+    except sqlite3.Error:
+        return lid_map
+    finally:
+        conn.close()
+    return lid_map
+
+
+_LID_JID_RE = re.compile(r"^(\d+)(?::\d+)?@lid$")
+_PN_JID_RE = re.compile(r"^(\d+)(?::\d+)?@s\.whatsapp\.net$")
+
+
+def _canonicalize_jid(jid: str | None, lid_to_pn: dict[str, str]) -> str | None:
+    """Resolve a JID (stripping :device suffix on @lid/@s.whatsapp.net) to its canonical PN JID."""
+    if not jid:
+        return None
+    s = str(jid).strip()
+    if not s:
+        return None
+    if "@" in s:
+        local, domain = s.split("@", 1)
+        if ":" in local and domain in ("lid", "s.whatsapp.net"):
+            s = f"{local.split(':', 1)[0]}@{domain}"
+    return lid_to_pn.get(s, s)
+
+
+def _extract_chatstorage_lid_map(chat_conn: sqlite3.Connection) -> dict[str, str]:
+    """Extract unambiguous <digits>@lid -> <digits>@s.whatsapp.net mappings from ChatStorage.sqlite."""
+    tables = {
+        r[0]
+        for r in chat_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    lid_to_pn: dict[str, str] = {}
+    ambiguous: set[str] = set()
+
+    if "ZWACHATSESSION" in tables:
+        cols = _table_columns(chat_conn, "ZWACHATSESSION")
+        if "ZCONTACTJID" in cols and "ZCONTACTIDENTIFIER" in cols:
+            for raw_a, raw_b in chat_conn.execute(
+                "SELECT ZCONTACTJID, ZCONTACTIDENTIFIER FROM ZWACHATSESSION "
+                "WHERE ZCONTACTJID IS NOT NULL AND ZCONTACTIDENTIFIER IS NOT NULL"
+            ):
+                a = str(raw_a).strip()
+                b = str(raw_b).strip()
+                m_lid_a, m_pn_b = _LID_JID_RE.match(a), _PN_JID_RE.match(b)
+                m_lid_b, m_pn_a = _LID_JID_RE.match(b), _PN_JID_RE.match(a)
+                if m_lid_a and m_pn_b:
+                    lid_jid = f"{m_lid_a.group(1)}@lid"
+                    pn_jid = f"{m_pn_b.group(1)}@s.whatsapp.net"
+                elif m_lid_b and m_pn_a:
+                    lid_jid = f"{m_lid_b.group(1)}@lid"
+                    pn_jid = f"{m_pn_a.group(1)}@s.whatsapp.net"
+                else:
+                    continue
+                if lid_jid in lid_to_pn and lid_to_pn[lid_jid] != pn_jid:
+                    ambiguous.add(lid_jid)
+                else:
+                    lid_to_pn[lid_jid] = pn_jid
+            for amb in ambiguous:
+                lid_to_pn.pop(amb, None)
+
+    if "ZWAPROFILEPICTUREITEM" in tables:
+        pic_cols = _table_columns(chat_conn, "ZWAPROFILEPICTUREITEM")
+        if "ZJID" in pic_cols and "ZPATH" in pic_cols:
+            pic_map: dict[str, str] = {}
+            pic_ambiguous: set[str] = set()
+            for raw_jid, raw_path in chat_conn.execute(
+                "SELECT ZJID, ZPATH FROM ZWAPROFILEPICTUREITEM "
+                "WHERE ZJID LIKE '%@lid' AND ZPATH LIKE 'Media/Profile/%'"
+            ):
+                m_lid = _LID_JID_RE.match(str(raw_jid).strip())
+                if not m_lid:
+                    continue
+                lid_digits = m_lid.group(1)
+                lid_jid = f"{lid_digits}@lid"
+                if lid_jid in lid_to_pn or lid_jid in ambiguous:
+                    continue
+                rest = str(raw_path)[len("Media/Profile/"):]
+                m_pic = re.match(r"^(\d{7,15})-", rest)
+                if not m_pic:
+                    continue
+                pn_digits = m_pic.group(1)
+                if pn_digits == lid_digits:
+                    continue
+                pn_jid = f"{pn_digits}@s.whatsapp.net"
+                if lid_jid in pic_map and pic_map[lid_jid] != pn_jid:
+                    pic_ambiguous.add(lid_jid)
+                else:
+                    pic_map[lid_jid] = pn_jid
+            for amb in pic_ambiguous:
+                pic_map.pop(amb, None)
+            for k, v in pic_map.items():
+                lid_to_pn.setdefault(k, v)
+
+    return lid_to_pn
+
+
+def _canonicalize_extra_obj(extra_obj: dict[str, Any], lid_to_pn: dict[str, str]) -> bool:
+    """Canonicalize voter and reactor JIDs inside extra_obj in-place; return True if modified."""
+    changed = False
+    poll = extra_obj.get("poll")
+    if isinstance(poll, dict):
+        for opt in poll.get("options") or []:
+            voters = opt.get("voters")
+            if isinstance(voters, list) and voters:
+                new_voters: list[str] = []
+                seen: set[str] = set()
+                for v in voters:
+                    if not v:
+                        continue
+                    cv = _canonicalize_jid(str(v), lid_to_pn) or str(v)
+                    if cv != v:
+                        changed = True
+                    if cv not in seen:
+                        seen.add(cv)
+                        new_voters.append(cv)
+                    else:
+                        changed = True
+                if new_voters != voters:
+                    opt["voters"] = new_voters
+                    changed = True
+    reactions = extra_obj.get("reactions")
+    if isinstance(reactions, list):
+        for rx in reactions:
+            if isinstance(rx, dict) and rx.get("sender_jid"):
+                orig = str(rx["sender_jid"])
+                canon = _canonicalize_jid(orig, lid_to_pn) or orig
+                if canon != orig:
+                    rx["sender_jid"] = canon
+                    changed = True
+    return changed
+
+
+def _load_addressbook_contacts(addressbook_db_path: Path) -> dict[str, str]:
+    """Load phone-digits and unique 8-digit suffixes -> full name from iOS AddressBook."""
+    if not addressbook_db_path or not addressbook_db_path.exists():
+        return {}
+    result: dict[str, str] = {}
+    suffix_names: dict[str, set[str]] = {}
+    conn = sqlite3.connect(f"file:{addressbook_db_path}?mode=ro", uri=True)
+    try:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "ABPerson" not in tables or "ABMultiValue" not in tables:
+            return {}
+        person_cols = _table_columns(conn, "ABPerson")
+        first_col = "p.First" if "First" in person_cols else "NULL"
+        mid_col = "p.Middle" if "Middle" in person_cols else "NULL"
+        last_col = "p.Last" if "Last" in person_cols else "NULL"
+        org_col = "p.Organization" if "Organization" in person_cols else "NULL"
+        nick_col = "p.Nickname" if "Nickname" in person_cols else "NULL"
+
+        for first, middle, last, org, nick, phone_val in conn.execute(
+            f"""
+            SELECT {first_col}, {mid_col}, {last_col}, {org_col}, {nick_col}, mv.value
+            FROM ABMultiValue mv
+            JOIN ABPerson p ON p.ROWID = mv.record_id
+            WHERE mv.property = 3 AND mv.value IS NOT NULL
+            """
+        ):
+            parts = [_strip_bidi(str(x)) for x in (first, middle, last) if x and _strip_bidi(str(x))]
+            full_name = " ".join(parts)
+            if not full_name:
+                for fallback in (org, nick):
+                    if fallback and _strip_bidi(str(fallback)):
+                        full_name = _strip_bidi(str(fallback))
+                        break
+            if not full_name or _is_phone_like(full_name):
+                continue
+            digits = re.sub(r"\D", "", str(phone_val))
+            if len(digits) < 4:
+                continue
+            result.setdefault(digits, full_name)
+            if len(digits) >= 8:
+                suffix = digits[-8:]
+                suffix_names.setdefault(suffix, set()).add(full_name)
+
+        for suffix, names in suffix_names.items():
+            if len(names) == 1 and suffix not in result:
+                result[suffix] = next(iter(names))
+    except sqlite3.Error:
+        return result
+    finally:
+        conn.close()
+    return result
+
+
+def _lookup_addressbook_name(addressbook_contacts: dict[str, str], jid_or_phone: str | None) -> str | None:
+    if not addressbook_contacts or not jid_or_phone:
+        return None
+    if jid_or_phone.endswith(("@g.us", "@lid")):
+        return None
+    raw = jid_or_phone.split("@", 1)[0] if "@" in jid_or_phone else jid_or_phone
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return None
+    hit = addressbook_contacts.get(digits)
+    if hit:
+        return hit
+    if len(digits) >= 8:
+        return addressbook_contacts.get(digits[-8:])
+    return None
+
+
+def recompute_chat_stats(
+    conn: sqlite3.Connection, chat_jids: list[str] | None = None
+) -> None:
+    """Recompute chats summary columns directly from messages (Structural SSOT)."""
+    if chat_jids is None:
+        targets = [r[0] for r in conn.execute("SELECT chat_jid FROM chats").fetchall()]
+    else:
+        targets = list(dict.fromkeys(chat_jids))
+    if not targets:
+        return
+
+    sys_ph = ",".join("?" for _ in SYSTEM_MSG_TYPES)
+    for jid in targets:
+        row = conn.execute(
+            f"""
+            SELECT
+                MIN(CASE WHEN msg_type NOT IN ({sys_ph}) THEN sent_ts END) AS first_post_ts,
+                MAX(CASE WHEN msg_type NOT IN ({sys_ph}) THEN sent_ts END) AS last_post_ts,
+                MAX(sent_ts) AS last_event_ts,
+                COUNT(*) AS message_count,
+                SUM(CASE WHEN msg_type NOT IN ({sys_ph}) THEN 1 ELSE 0 END) AS post_count,
+                SUM(CASE WHEN media_rel_path IS NOT NULL THEN 1 ELSE 0 END) AS media_count,
+                COALESCE(SUM(CASE WHEN media_rel_path IS NOT NULL THEN COALESCE(media_size, 0) ELSE 0 END), 0) AS media_bytes,
+                SUM(CASE WHEN media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS extracted_media_count,
+                COALESCE(SUM(CASE WHEN media_sha256 IS NOT NULL THEN COALESCE(media_size, 0) ELSE 0 END), 0) AS extracted_media_bytes
+            FROM messages
+            WHERE chat_jid = ?
+            """,
+            (*SYSTEM_MSG_TYPES, *SYSTEM_MSG_TYPES, *SYSTEM_MSG_TYPES, jid),
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE chats SET
+                first_post_ts = ?,
+                last_post_ts = ?,
+                last_event_ts = ?,
+                message_count = ?,
+                post_count = ?,
+                media_count = ?,
+                media_bytes = ?,
+                extracted_media_count = ?,
+                extracted_media_bytes = ?
+            WHERE chat_jid = ?
+            """,
+            (
+                row[0],
+                row[1],
+                row[2],
+                row[3] or 0,
+                row[4] or 0,
+                row[5] or 0,
+                row[6] or 0,
+                row[7] or 0,
+                row[8] or 0,
+                jid,
+            ),
+        )
+
+
+def ingest_from_decrypted_files(
+    vault_dir: Path,
+    source_id: str,
+    label: str,
+    source_uri: str,
+    chat_db_path: Path,
+    manifest_db_path: Path,
+    manifest_plist_path: Path,
+    contacts_db_path: Path | None = None,
+    addressbook_db_path: Path | None = None,
+    lid_db_path: Path | None = None,
+    device_name: str | None = None,
+    device_udid: str | None = None,
+    snapshot_date: str | None = None,
+    earliest_n: int | None = None,
+    account_phone: str | None = None,
+    shared_plist_path: Path | None = None,
+) -> dict[str, Any]:
+    """Ingest chats/messages/contacts/manifest rows read-only into vault.sqlite.
+
+    Supports idempotent multi-backup merging via UNIQUE(chat_jid, stanza_id).
+    Never deletes existing messages or modifies the input databases.
+    """
+    init_vault_db(vault_dir)
+
+    manifest_plist_bytes = manifest_plist_path.read_bytes()
+    m_plist = plistlib.loads(manifest_plist_bytes)
+    is_encrypted = 1 if m_plist.get("IsEncrypted") else 0
+    source_type = "ssh_ios_backup" if source_uri.startswith("ssh://") else "local_ios_backup"
+
+    lid_map = _load_lid_map(lid_db_path) if lid_db_path else {}
+    detected_account = detect_whatsapp_account(
+        chat_db_path,
+        shared_plist_path=shared_plist_path,
+        lid_map=lid_map,
+    )
+    override_jid = _normalize_account_jid(account_phone) if account_phone else None
+    if account_phone and detected_account is not None and override_jid != detected_account:
+        raise AccountMismatchError(
+            f"Provided account phone ({_format_phone_from_jid(override_jid) or account_phone}) "
+            f"does not match detected WhatsApp account ({_format_phone_from_jid(detected_account) or detected_account}).",
+            backup_account_jid=detected_account,
+        )
+    incoming_account = detected_account or override_jid
+    addressbook_contacts = _load_addressbook_contacts(addressbook_db_path) if addressbook_db_path else {}
+
+    # Load manifest index for WhatsApp.shared and AddressBook strictly read-only.
+    mconn = sqlite3.connect(f"file:{manifest_db_path}?mode=ro", uri=True)
+    manifest_map: dict[str, tuple[str, int, bytes]] = {}
+    addressbook_manifest_entry: tuple[str, int, bytes] | None = None
+    try:
+        for file_id, rel_path, blob in mconn.execute(
+            "SELECT fileID, relativePath, file FROM Files "
+            "WHERE domain = ? AND flags = 1",
+            (WA_SHARED_DOMAIN,),
+        ):
+            size = parse_mbfile(blob)["size"]
+            manifest_map[rel_path] = (file_id, size, blob)
+        ab_row = mconn.execute(
+            "SELECT fileID, file FROM Files "
+            "WHERE domain = ? AND relativePath = ? AND flags = 1 LIMIT 1",
+            (HOME_DOMAIN, ADDRESSBOOK_REL_PATH),
+        ).fetchone()
+        if ab_row:
+            ab_fid, ab_blob = ab_row
+            addressbook_manifest_entry = (ab_fid, parse_mbfile(ab_blob)["size"], ab_blob)
+    finally:
+        mconn.close()
+
+    cconn = sqlite3.connect(f"file:{chat_db_path}?mode=ro", uri=True)
+    cconn.row_factory = sqlite3.Row
+    try:
+        session_cols = _table_columns(cconn, "ZWACHATSESSION")
+        msg_cols = _table_columns(cconn, "ZWAMESSAGE")
+        media_cols = _table_columns(cconn, "ZWAMEDIAITEM")
+
+        # Unified canonical lid -> pn map: ChatStorage.sqlite + LID.sqlite (LID.sqlite takes priority).
+        cs_lid_to_pn = _extract_chatstorage_lid_map(cconn)
+        lid_to_pn: dict[str, str] = dict(cs_lid_to_pn)
+        for k, v in lid_map.items():
+            if k.endswith("@lid") and v.endswith("@s.whatsapp.net"):
+                lid_to_pn[k] = v
+        for lid_k, pn_v in cs_lid_to_pn.items():
+            lid_map.setdefault(lid_k, pn_v)
+            lid_map.setdefault(pn_v, lid_k)
+
+        # Select target chats (earliest_n by first human post if requested).
+        sys_ph = ",".join("?" for _ in SYSTEM_MSG_TYPES)
+        if earliest_n is not None:
+            target_sessions = cconn.execute(
+                f"""
+                SELECT c.Z_PK, c.ZCONTACTJID,
+                       {"c.ZPARTNERNAME" if "ZPARTNERNAME" in session_cols else "NULL"} AS partner_name
+                FROM ZWACHATSESSION c
+                JOIN ZWAMESSAGE m ON m.ZCHATSESSION = c.Z_PK
+                WHERE m.ZMESSAGETYPE NOT IN ({sys_ph})
+                  AND c.ZCONTACTJID IS NOT NULL AND c.ZCONTACTJID != ''
+                GROUP BY c.Z_PK
+                ORDER BY MIN(m.ZMESSAGEDATE) ASC
+                LIMIT ?
+                """,
+                (*SYSTEM_MSG_TYPES, earliest_n),
+            ).fetchall()
+        else:
+            target_sessions = cconn.execute(
+                f"""
+                SELECT Z_PK, ZCONTACTJID,
+                       {"ZPARTNERNAME" if "ZPARTNERNAME" in session_cols else "NULL"} AS partner_name
+                FROM ZWACHATSESSION
+                WHERE ZCONTACTJID IS NOT NULL AND ZCONTACTJID != ''
+                ORDER BY Z_PK ASC
+                """
+            ).fetchall()
+
+        target_pks = [int(r["Z_PK"]) for r in target_sessions]
+        pk_to_jid = {int(r["Z_PK"]): str(r["ZCONTACTJID"]) for r in target_sessions}
+
+        # Build contact name/about/avatar map from all available read-only sources.
+        contacts: dict[str, dict[str, str | None]] = {}
+
+        def _pick_avatar_rel(raw_path: str | None) -> str | None:
+            if not raw_path or not raw_path.startswith("Media/Profile/"):
+                return None
+            for cand in (raw_path + ".jpg", raw_path + ".thumb", raw_path):
+                if cand in manifest_map:
+                    return cand
+            return None
+
+        def _linked_phone_jid(jid: str | None) -> str | None:
+            if not jid:
+                return None
+            if jid.endswith("@s.whatsapp.net"):
+                return jid
+            peer = lid_map.get(jid)
+            if peer and peer.endswith("@s.whatsapp.net"):
+                return peer
+            return None
+
+        def touch_contact(
+            jid: str | None,
+            display_name: str | None = None,
+            push_name: str | None = None,
+            phone: str | None = None,
+            about_text: str | None = None,
+            avatar_rel_path: str | None = None,
+        ) -> None:
+            jid = _canonicalize_jid(jid, lid_to_pn)
+            if not jid:
+                return
+            phone_jid = _linked_phone_jid(jid)
+            entry = contacts.setdefault(
+                jid,
+                {
+                    "display_name": None,
+                    "push_name": None,
+                    "phone_number": _format_phone_from_jid(phone_jid or jid),
+                    "about_text": None,
+                    "avatar_rel_path": None,
+                },
+            )
+            if display_name:
+                cleaned = _decode_encoded_name(display_name)
+                if cleaned and not _is_phone_like(cleaned) and not entry["display_name"]:
+                    entry["display_name"] = cleaned
+            if push_name:
+                cleaned_pn = _decode_encoded_name(push_name)
+                if cleaned_pn and not _is_phone_like(cleaned_pn) and not entry["push_name"]:
+                    entry["push_name"] = cleaned_pn
+            if phone and not entry["phone_number"]:
+                cleaned_ph = _strip_bidi(phone)
+                if cleaned_ph:
+                    entry["phone_number"] = cleaned_ph
+            if about_text and not entry["about_text"]:
+                ab = about_text.strip()
+                if ab:
+                    entry["about_text"] = ab
+            if avatar_rel_path and not entry["avatar_rel_path"]:
+                entry["avatar_rel_path"] = avatar_rel_path
+            if not entry["display_name"] and phone_jid:
+                ab_name = _lookup_addressbook_name(addressbook_contacts, phone_jid)
+                if ab_name:
+                    entry["display_name"] = ab_name
+            if not entry["phone_number"] and phone_jid:
+                entry["phone_number"] = _format_phone_from_jid(phone_jid)
+
+        if contacts_db_path and contacts_db_path.exists():
+            c2 = sqlite3.connect(f"file:{contacts_db_path}?mode=ro", uri=True)
+            try:
+                c2_cols = _table_columns(c2, "ZWAADDRESSBOOKCONTACT")
+                if "ZWHATSAPPID" in c2_cols:
+                    full_expr = "ZFULLNAME" if "ZFULLNAME" in c2_cols else "NULL"
+                    lid_expr = "ZLID" if "ZLID" in c2_cols else "NULL"
+                    phone_expr = "ZPHONENUMBER" if "ZPHONENUMBER" in c2_cols else "NULL"
+                    about_expr = "ZABOUTTEXT" if "ZABOUTTEXT" in c2_cols else "NULL"
+                    for full, wa_jid, lid, phone, about in c2.execute(
+                        f"SELECT {full_expr}, ZWHATSAPPID, {lid_expr}, {phone_expr}, {about_expr} "
+                        "FROM ZWAADDRESSBOOKCONTACT"
+                    ):
+                        if wa_jid and lid:
+                            wa_s, lid_s = str(wa_jid), str(lid)
+                            if lid_s.endswith("@lid") and wa_s.endswith("@s.whatsapp.net"):
+                                lid_map.setdefault(lid_s, wa_s)
+                                lid_map.setdefault(wa_s, lid_s)
+                                lid_to_pn.setdefault(lid_s, wa_s)
+                        if wa_jid:
+                            touch_contact(str(wa_jid), display_name=full, phone=phone, about_text=about)
+                        if lid:
+                            touch_contact(str(lid), display_name=full, phone=phone, about_text=about)
+            finally:
+                c2.close()
+
+        tables = {
+            r[0]
+            for r in cconn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "ZWAPROFILEPUSHNAME" in tables:
+            for jid, pname in cconn.execute("SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME"):
+                touch_contact(jid, push_name=pname)
+        if "ZWAGROUPMEMBER" in tables:
+            gm_cols = _table_columns(cconn, "ZWAGROUPMEMBER")
+            name_expr = "ZCONTACTNAME" if "ZCONTACTNAME" in gm_cols else "NULL"
+            for mjid, cname in cconn.execute(
+                f"SELECT ZMEMBERJID, {name_expr} FROM ZWAGROUPMEMBER"
+            ):
+                if cname and not _is_encoded_member_tag(cname):
+                    touch_contact(mjid, display_name=cname)
+                else:
+                    touch_contact(mjid)
+        if "ZWAPROFILEPICTUREITEM" in tables:
+            for pjid, ppath in cconn.execute(
+                "SELECT ZJID, ZPATH FROM ZWAPROFILEPICTUREITEM "
+                "WHERE ZJID NOT LIKE 'om_%' AND ZPATH LIKE 'Media/Profile/%'"
+            ):
+                av_rel = _pick_avatar_rel(ppath)
+                if av_rel:
+                    touch_contact(str(pjid), avatar_rel_path=av_rel)
+        for s in target_sessions:
+            jid = str(s["ZCONTACTJID"])
+            if not jid.endswith("@g.us"):
+                touch_contact(jid, display_name=_clean_text(s["partner_name"]))
+
+        # Propagate names/phones/avatars across linked @lid <-> @s.whatsapp.net pairs.
+        for jid in list(contacts.keys()):
+            peer = lid_map.get(jid)
+            if peer and peer in contacts:
+                src_c = contacts[peer]
+                dst_c = contacts[jid]
+                for field in ("display_name", "push_name", "phone_number", "about_text", "avatar_rel_path"):
+                    if not dst_c[field] and src_c[field]:
+                        dst_c[field] = src_c[field]
+            phone_jid = _linked_phone_jid(jid)
+            if phone_jid and not contacts[jid]["display_name"]:
+                ab_name = _lookup_addressbook_name(addressbook_contacts, phone_jid)
+                if ab_name:
+                    contacts[jid]["display_name"] = ab_name
+            if phone_jid and not contacts[jid]["phone_number"]:
+                contacts[jid]["phone_number"] = _format_phone_from_jid(phone_jid)
+
+        def resolve_name(jid: str | None, fallback_push: str | None = None) -> str | None:
+            if not jid:
+                decoded_fb = _decode_encoded_name(fallback_push)
+                return decoded_fb if (decoded_fb and not _is_phone_like(decoded_fb)) else None
+            c = contacts.get(jid)
+            if c:
+                if c["display_name"]:
+                    return c["display_name"]
+                if c["push_name"]:
+                    return c["push_name"]
+            peer = lid_map.get(jid)
+            if peer:
+                pc = contacts.get(peer)
+                if pc:
+                    if pc["display_name"]:
+                        return pc["display_name"]
+                    if pc["push_name"]:
+                        return pc["push_name"]
+            phone_jid = _linked_phone_jid(jid)
+            if phone_jid:
+                ab_name = _lookup_addressbook_name(addressbook_contacts, phone_jid)
+                if ab_name:
+                    return ab_name
+            if _is_valid_pushname(fallback_push):
+                return _strip_bidi(str(fallback_push))
+            return _format_phone_from_jid(phone_jid or jid) or jid
+
+        # Group metadata (created_ts, creator, owner, group picture) for target chats.
+        group_info_map: dict[str, dict[str, Any]] = {}
+        if target_pks and "ZWAGROUPINFO" in tables:
+            gi_cols = _table_columns(cconn, "ZWAGROUPINFO")
+            ph = ",".join("?" for _ in target_pks)
+            cdate_expr = "ZCREATIONDATE" if "ZCREATIONDATE" in gi_cols else "NULL"
+            creator_expr = "ZCREATORJID" if "ZCREATORJID" in gi_cols else "NULL"
+            owner_expr = "ZOWNERJID" if "ZOWNERJID" in gi_cols else "NULL"
+            pic_expr = "ZPICTUREPATH" if "ZPICTUREPATH" in gi_cols else "NULL"
+            for chat_pk, cdate, creator, owner, pic in cconn.execute(
+                f"SELECT ZCHATSESSION, {cdate_expr}, {creator_expr}, {owner_expr}, {pic_expr} "
+                f"FROM ZWAGROUPINFO WHERE ZCHATSESSION IN ({ph})",
+                target_pks,
+            ):
+                jid = pk_to_jid.get(int(chat_pk))
+                if not jid:
+                    continue
+                av_rel = _pick_avatar_rel(pic)
+                group_info_map[jid] = {
+                    "created_ts": (CORE_DATA_EPOCH + float(cdate)) if cdate is not None else None,
+                    "creator_jid": _canonicalize_jid(_clean_text(creator), lid_to_pn),
+                    "owner_jid": _canonicalize_jid(_clean_text(owner), lid_to_pn),
+                    "avatar_rel_path": av_rel,
+                }
+
+        # Group member rosters for target chats, aggregated by (chat_jid, canonical member_jid).
+        group_member_rows: list[tuple] = []
+        if target_pks and "ZWAGROUPMEMBER" in tables:
+            gm_cols = _table_columns(cconn, "ZWAGROUPMEMBER")
+            if "ZCHATSESSION" in gm_cols:
+                ph = ",".join("?" for _ in target_pks)
+                name_expr = "ZCONTACTNAME" if "ZCONTACTNAME" in gm_cols else "NULL"
+                first_expr = "ZFIRSTNAME" if "ZFIRSTNAME" in gm_cols else "NULL"
+                admin_expr = "ZISADMIN" if "ZISADMIN" in gm_cols else "0"
+                active_expr = "ZISACTIVE" if "ZISACTIVE" in gm_cols else "1"
+                gm_agg: dict[tuple[str, str], dict[str, Any]] = {}
+                for chat_pk, mjid, cname, fname, is_admin, is_active in cconn.execute(
+                    f"SELECT ZCHATSESSION, ZMEMBERJID, {name_expr}, {first_expr}, {admin_expr}, {active_expr} "
+                    f"FROM ZWAGROUPMEMBER WHERE ZCHATSESSION IN ({ph}) AND ZMEMBERJID IS NOT NULL",
+                    target_pks,
+                ):
+                    chat_jid = pk_to_jid.get(int(chat_pk))
+                    if not chat_jid:
+                        continue
+                    mjid_s = _canonicalize_jid(str(mjid), lid_to_pn)
+                    if not mjid_s:
+                        continue
+                    if cname and not _is_encoded_member_tag(cname):
+                        touch_contact(mjid_s, display_name=cname)
+                    else:
+                        touch_contact(mjid_s)
+                    member_tag = (
+                        _decode_encoded_name(fname)
+                        if _is_encoded_member_tag(fname)
+                        else (_decode_encoded_name(cname) if _is_encoded_member_tag(cname) else None)
+                    )
+                    resolved_member = (contacts.get(mjid_s) or {}).get("display_name")
+                    if resolved_member and resolved_member.endswith(("@lid", "@s.whatsapp.net")):
+                        resolved_member = None
+                    active_flag = 1 if is_active else 0
+                    admin_flag = 1 if is_admin else 0
+                    key = (chat_jid, mjid_s)
+                    slot = gm_agg.get(key)
+                    if slot is None:
+                        gm_agg[key] = {
+                            "display_name": resolved_member,
+                            "active_tag": member_tag if active_flag else None,
+                            "fallback_tag": member_tag,
+                            "is_admin": admin_flag,
+                            "is_active": active_flag,
+                        }
+                    else:
+                        slot["is_admin"] = max(slot["is_admin"], admin_flag)
+                        slot["is_active"] = max(slot["is_active"], active_flag)
+                        if not slot["display_name"] and resolved_member:
+                            slot["display_name"] = resolved_member
+                        if active_flag and member_tag:
+                            slot["active_tag"] = member_tag
+                        elif not slot["fallback_tag"] and member_tag:
+                            slot["fallback_tag"] = member_tag
+                for (chat_jid, mjid_s), slot in gm_agg.items():
+                    group_member_rows.append(
+                        (
+                            chat_jid,
+                            mjid_s,
+                            slot["display_name"],
+                            slot["active_tag"] or slot["fallback_tag"],
+                            slot["is_admin"],
+                            slot["is_active"],
+                        )
+                    )
+
+        # Link card metadata per message PK (only for target chats).
+        link_cards: dict[int, tuple[str | None, str | None]] = {}
+        if target_pks and "ZWAMESSAGEDATAITEM" in tables:
+            ph = ",".join("?" for _ in target_pks)
+            for msg_pk, title, summary in cconn.execute(
+                f"""
+                SELECT di.ZMESSAGE, di.ZTITLE, di.ZSUMMARY
+                FROM ZWAMESSAGEDATAITEM di
+                JOIN ZWAMESSAGE m ON m.Z_PK = di.ZMESSAGE
+                WHERE m.ZCHATSESSION IN ({ph})
+                  AND (di.ZTITLE IS NOT NULL OR di.ZSUMMARY IS NOT NULL)
+                """,
+                target_pks,
+            ):
+                if msg_pk not in link_cards:
+                    link_cards[int(msg_pk)] = (_clean_text(title), _clean_text(summary))
+
+        # Write to vault.sqlite.
+        vconn = connect_vault(vault_dir)
+        now_iso = dt.datetime.now(tz=dt.timezone.utc).isoformat()
+        referenced_files: dict[str, tuple[str, int, bytes]] = {}
+        msg_count = 0
+        quote_count = 0
+
+        try:
+            existing_account = get_vault_account_jid(vconn)
+            if existing_account is not None:
+                if incoming_account is None:
+                    raise AccountMismatchError(
+                        f"Could not identify WhatsApp account phone number for incoming backup; "
+                        f"refusing to merge into vault for {_format_phone_from_jid(existing_account) or existing_account}.",
+                        vault_account_jid=existing_account,
+                        backup_account_jid=None,
+                    )
+                if incoming_account != existing_account:
+                    raise AccountMismatchError(
+                        f"Refusing to merge backup for WhatsApp account "
+                        f"{_format_phone_from_jid(incoming_account) or incoming_account} into vault belonging to "
+                        f"{_format_phone_from_jid(existing_account) or existing_account}. "
+                        "Use a separate vault directory per WhatsApp account.",
+                        vault_account_jid=existing_account,
+                        backup_account_jid=incoming_account,
+                    )
+
+            backup_fingerprint = (
+                f"{device_udid}:{snapshot_date}"
+                if (device_udid and snapshot_date)
+                else f"{source_uri}:{snapshot_date or ''}"
+            )
+            vconn.execute(
+                """
+                INSERT INTO sources (
+                    source_id, label, source_type, uri, is_encrypted,
+                    device_name, device_udid, snapshot_date, backup_fingerprint,
+                    account_jid, manifest_plist, ingested_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id) DO UPDATE SET
+                    label = excluded.label,
+                    uri = excluded.uri,
+                    is_encrypted = excluded.is_encrypted,
+                    device_name = COALESCE(excluded.device_name, sources.device_name),
+                    device_udid = COALESCE(excluded.device_udid, sources.device_udid),
+                    snapshot_date = COALESCE(excluded.snapshot_date, sources.snapshot_date),
+                    backup_fingerprint = excluded.backup_fingerprint,
+                    account_jid = COALESCE(excluded.account_jid, sources.account_jid),
+                    manifest_plist = excluded.manifest_plist,
+                    ingested_at = excluded.ingested_at
+                """,
+                (
+                    source_id,
+                    label,
+                    source_type,
+                    source_uri,
+                    is_encrypted,
+                    device_name,
+                    device_udid,
+                    snapshot_date,
+                    backup_fingerprint,
+                    incoming_account,
+                    manifest_plist_bytes,
+                    now_iso,
+                ),
+            )
+            vconn.execute(
+                """
+                INSERT INTO watch_paths (uri, label, added_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(uri) DO UPDATE SET
+                    label = COALESCE(excluded.label, watch_paths.label)
+                """,
+                (source_uri, label, now_iso),
+            )
+
+            # Ensure any DM chat whose chat_jid is a mapped @lid keeps a synced contacts row
+            # so chats.chat_jid never points to a missing contacts entry.
+            for s in target_sessions:
+                jid = str(s["ZCONTACTJID"])
+                if not jid.endswith("@g.us"):
+                    canon_jid = _canonicalize_jid(jid, lid_to_pn) or jid
+                    if canon_jid != jid and canon_jid in contacts and jid not in contacts:
+                        contacts[jid] = dict(contacts[canon_jid])
+
+            # Upsert contacts (with about text & avatar path).
+            vconn.executemany(
+                """
+                INSERT INTO contacts (jid, display_name, push_name, phone_number, about_text, avatar_rel_path)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(jid) DO UPDATE SET
+                    display_name = COALESCE(excluded.display_name, contacts.display_name),
+                    push_name = COALESCE(excluded.push_name, contacts.push_name),
+                    phone_number = COALESCE(excluded.phone_number, contacts.phone_number),
+                    about_text = COALESCE(excluded.about_text, contacts.about_text),
+                    avatar_rel_path = COALESCE(excluded.avatar_rel_path, contacts.avatar_rel_path)
+                """,
+                [
+                    (
+                        j,
+                        c["display_name"],
+                        c["push_name"],
+                        c["phone_number"],
+                        c["about_text"],
+                        c["avatar_rel_path"],
+                    )
+                    for j, c in contacts.items()
+                ],
+            )
+            for c in contacts.values():
+                av = c["avatar_rel_path"]
+                if av and av in manifest_map:
+                    referenced_files[av] = manifest_map[av]
+
+            # Upsert chats (resolving DM phone-only ZPARTNERNAMEs to real names + group info).
+            for s in target_sessions:
+                jid = str(s["ZCONTACTJID"])
+                chat_type = "group" if jid.endswith("@g.us") else "dm"
+                pname = _clean_text(s["partner_name"])
+                if chat_type == "group":
+                    display = (_strip_bidi(pname) if pname else "") or jid
+                    gi = group_info_map.get(jid, {})
+                    created_ts = gi.get("created_ts")
+                    creator_jid = gi.get("creator_jid")
+                    owner_jid = gi.get("owner_jid")
+                    avatar_rel = gi.get("avatar_rel_path")
+                else:
+                    canon_jid = _canonicalize_jid(jid, lid_to_pn) or jid
+                    if pname and not _is_phone_like(pname):
+                        display = _strip_bidi(pname)
+                    else:
+                        resolved = resolve_name(canon_jid)
+                        display = resolved if (resolved and not _is_phone_like(resolved)) else (_strip_bidi(pname) if pname else (resolved or canon_jid))
+                    created_ts = None
+                    creator_jid = None
+                    owner_jid = None
+                    avatar_rel = (contacts.get(canon_jid) or {}).get("avatar_rel_path")
+
+                if avatar_rel and avatar_rel in manifest_map:
+                    referenced_files[avatar_rel] = manifest_map[avatar_rel]
+
+                vconn.execute(
+                    """
+                    INSERT INTO chats (chat_jid, display_name, chat_type, created_ts, creator_jid, owner_jid, avatar_rel_path)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chat_jid) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        created_ts = COALESCE(excluded.created_ts, chats.created_ts),
+                        creator_jid = COALESCE(excluded.creator_jid, chats.creator_jid),
+                        owner_jid = COALESCE(excluded.owner_jid, chats.owner_jid),
+                        avatar_rel_path = COALESCE(excluded.avatar_rel_path, chats.avatar_rel_path)
+                    """,
+                    (jid, display, chat_type, created_ts, creator_jid, owner_jid, avatar_rel),
+                )
+
+            if group_member_rows:
+                vconn.executemany(
+                    """
+                    INSERT INTO group_members (chat_jid, member_jid, display_name, member_tag, is_admin, is_active)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chat_jid, member_jid) DO UPDATE SET
+                        display_name = COALESCE(excluded.display_name, group_members.display_name),
+                        member_tag = COALESCE(excluded.member_tag, group_members.member_tag),
+                        is_admin = excluded.is_admin,
+                        is_active = excluded.is_active
+                    """,
+                    group_member_rows,
+                )
+
+            # Stream messages for target chats.
+            if target_pks:
+                ph = ",".join("?" for _ in target_pks)
+                meta_col = "mi.ZMETADATA" if "ZMETADATA" in media_cols else "NULL"
+                title_col = "mi.ZTITLE" if "ZTITLE" in media_cols else "NULL"
+                vcard_col = "mi.ZVCARDSTRING" if "ZVCARDSTRING" in media_cols else "NULL"
+                vcard_name_col = "mi.ZVCARDNAME" if "ZVCARDNAME" in media_cols else "NULL"
+                lat_col = "mi.ZLATITUDE" if "ZLATITUDE" in media_cols else "NULL"
+                lng_col = "mi.ZLONGITUDE" if "ZLONGITUDE" in media_cols else "NULL"
+                dur_col = "mi.ZMOVIEDURATION" if "ZMOVIEDURATION" in media_cols else "NULL"
+                ge_col = "m.ZGROUPEVENTTYPE" if "ZGROUPEVENTTYPE" in msg_cols else "0"
+                star_col = "m.ZSTARRED" if "ZSTARRED" in msg_cols else "0"
+                gm_join = (
+                    "LEFT JOIN ZWAGROUPMEMBER gm ON m.ZGROUPMEMBER = gm.Z_PK"
+                    if "ZGROUPMEMBER" in msg_cols and "ZWAGROUPMEMBER" in tables
+                    else ""
+                )
+                gm_jid_col = "gm.ZMEMBERJID" if gm_join else "NULL"
+                has_receipt_info = (
+                    "ZWAMESSAGEINFO" in tables
+                    and "ZMESSAGEINFO" in msg_cols
+                    and "ZRECEIPTINFO" in _table_columns(cconn, "ZWAMESSAGEINFO")
+                )
+                msginfo_join = (
+                    "LEFT JOIN ZWAMESSAGEINFO msginfo ON msginfo.Z_PK = m.ZMESSAGEINFO"
+                    if has_receipt_info
+                    else ""
+                )
+                receipt_col = "msginfo.ZRECEIPTINFO" if has_receipt_info else "NULL"
+
+                batch = []
+                for row in cconn.execute(
+                    f"""
+                    SELECT
+                        m.Z_PK AS pk,
+                        m.ZCHATSESSION AS chat_pk,
+                        m.ZSTANZAID AS stanza_id,
+                        m.ZMESSAGEDATE AS msg_date,
+                        m.ZISFROMME AS is_from_me,
+                        m.ZFROMJID AS from_jid,
+                        {gm_jid_col} AS gm_jid,
+                        m.ZMESSAGETYPE AS msg_type,
+                        {ge_col} AS group_event_type,
+                        m.ZTEXT AS text,
+                        {star_col} AS is_starred,
+                        mi.ZMEDIALOCALPATH AS media_local_path,
+                        {title_col} AS media_title,
+                        {vcard_col} AS vcard_string,
+                        {vcard_name_col} AS vcard_name,
+                        {lat_col} AS latitude,
+                        {lng_col} AS longitude,
+                        {dur_col} AS movie_duration,
+                        {meta_col} AS media_metadata,
+                        {receipt_col} AS receipt_info
+                    FROM ZWAMESSAGE m
+                    LEFT JOIN ZWAMEDIAITEM mi ON m.ZMEDIAITEM = mi.Z_PK
+                    {gm_join}
+                    {msginfo_join}
+                    WHERE m.ZCHATSESSION IN ({ph})
+                    ORDER BY m.ZCHATSESSION, m.ZMESSAGEDATE, m.Z_PK
+                    """,
+                    target_pks,
+                ):
+                    chat_jid = pk_to_jid[int(row["chat_pk"])]
+                    is_from_me = 1 if row["is_from_me"] else 0
+                    msg_type = int(row["msg_type"] or 0)
+                    raw_ts = row["msg_date"]
+                    sent_ts = (CORE_DATA_EPOCH + float(raw_ts)) if raw_ts is not None else None
+                    text = _clean_text(row["text"])
+
+                    stanza_id = _clean_text(row["stanza_id"])
+                    if not stanza_id:
+                        digest = hashlib.sha256(
+                            f"{chat_jid}|{sent_ts}|{is_from_me}|{msg_type}|{text or ''}".encode(
+                                "utf-8"
+                            )
+                        ).hexdigest()[:24]
+                        stanza_id = f"syn-{digest}"
+
+                    sender_jid: str | None = None
+                    if not is_from_me:
+                        if chat_jid.endswith("@g.us"):
+                            sender_jid = _clean_text(row["gm_jid"]) or _clean_text(row["from_jid"])
+                            if sender_jid == chat_jid:
+                                sender_jid = _clean_text(row["gm_jid"])
+                        else:
+                            sender_jid = _clean_text(row["from_jid"]) or chat_jid
+                        sender_jid = _canonicalize_jid(sender_jid, lid_to_pn)
+                    sender_name = (
+                        "You"
+                        if is_from_me
+                        else resolve_name(sender_jid)
+                    )
+
+                    q_stanza, q_sender, q_preview = extract_quote_metadata(row["media_metadata"])
+                    q_sender = _canonicalize_jid(q_sender, lid_to_pn)
+                    if q_stanza or q_sender or q_preview:
+                        quote_count += 1
+
+                    # Caption & filename semantics verified from WhatsApp iOS ChatStorage.
+                    caption = _clean_text(row["media_title"]) if msg_type in (1, 2, 8, 11) else None
+                    media_filename = text if msg_type == 8 else None
+
+                    media_rel_path: str | None = None
+                    media_size: int | None = None
+                    media_mime: str | None = None
+                    raw_local = _clean_text(row["media_local_path"])
+                    if raw_local:
+                        candidate = raw_local
+                        hit = manifest_map.get(candidate)
+                        if hit is None:
+                            alt = "Message/" + raw_local.lstrip("/")
+                            hit = manifest_map.get(alt)
+                            if hit is not None:
+                                candidate = alt
+                        if hit is not None:
+                            media_rel_path = candidate
+                            media_size = hit[1]
+                            media_mime = _guess_mime(candidate, _clean_text(row["vcard_string"]), msg_type)
+                            referenced_files[candidate] = hit
+                            if msg_type == 8 and not media_filename:
+                                media_filename = Path(candidate).name
+
+                    dur_val = row["movie_duration"]
+                    media_duration_s = int(dur_val) if dur_val else None
+                    link_title, link_summary = link_cards.get(int(row["pk"]), (None, None))
+
+                    extra_obj: dict[str, Any] | None = None
+                    if msg_type == 4:
+                        vname = _clean_text(row["vcard_name"])
+                        vstr = _clean_text(row["vcard_string"]) or ""
+                        phones = []
+                        for line in vstr.splitlines():
+                            if line.upper().startswith("TEL") and ":" in line:
+                                num = line.split(":", 1)[1].strip()
+                                if num and num not in phones:
+                                    phones.append(num)
+                        if not vname:
+                            m_fn = re.search(r"^FN:(.*)$", vstr, flags=re.MULTILINE)
+                            if m_fn:
+                                vname = m_fn.group(1).strip() or None
+                        if vname or phones:
+                            extra_obj = {"vcard_name": vname or "Contact", "phones": phones}
+                    elif msg_type == 5:
+                        lat = row["latitude"]
+                        lng = row["longitude"]
+                        place = _clean_text(row["vcard_name"]) or _clean_text(row["media_title"])
+                        has_coords = lat not in (None, 0, 0.0) or lng not in (None, 0, 0.0)
+                        if has_coords or place:
+                            extra_obj = {
+                                "lat": float(lat) if lat is not None else None,
+                                "lng": float(lng) if lng is not None else None,
+                                "place": place,
+                            }
+                    elif msg_type == 59:
+                        call_info = extract_call_metadata(row["media_metadata"])
+                        if call_info is not None:
+                            extra_obj = call_info
+                    elif msg_type == 46 and row["receipt_info"]:
+                        poll = extract_poll_metadata(bytes(row["receipt_info"]))
+                        if poll is not None:
+                            extra_obj = {"poll": poll}
+                            if not text and poll.get("question"):
+                                text = poll["question"]
+                    if row["receipt_info"]:
+                        reactions = extract_reactions(bytes(row["receipt_info"]))
+                        if reactions:
+                            if extra_obj is None:
+                                extra_obj = {}
+                            extra_obj["reactions"] = reactions
+                    if extra_obj is not None:
+                        _canonicalize_extra_obj(extra_obj, lid_to_pn)
+                    extra_json = json.dumps(extra_obj, ensure_ascii=False) if extra_obj else None
+
+                    batch.append(
+                        (
+                            chat_jid,
+                            stanza_id,
+                            sent_ts,
+                            is_from_me,
+                            sender_jid,
+                            sender_name,
+                            msg_type,
+                            int(row["group_event_type"] or 0),
+                            text,
+                            caption,
+                            q_stanza,
+                            q_sender,
+                            q_preview,
+                            link_title,
+                            link_summary,
+                            media_rel_path,
+                            media_mime,
+                            media_filename,
+                            media_duration_s,
+                            media_size,
+                            1 if row["is_starred"] else 0,
+                            source_id,
+                            extra_json,
+                        )
+                    )
+                    msg_count += 1
+
+                    if len(batch) >= 2000:
+                        _upsert_messages_batch(vconn, batch)
+                        batch.clear()
+
+                if batch:
+                    _upsert_messages_batch(vconn, batch)
+
+            # Scan existing messages in vault so multi-backup comparison stays exact across merges.
+            for (rel_path,) in vconn.execute(
+                "SELECT DISTINCT media_rel_path FROM messages WHERE media_rel_path IS NOT NULL"
+            ):
+                if rel_path not in referenced_files and rel_path in manifest_map:
+                    referenced_files[rel_path] = manifest_map[rel_path]
+
+            # Save manifest entries for referenced files + LID.sqlite / AddressBook (SSOT for extraction & cleanup status).
+            vconn.execute("DELETE FROM backup_file_index WHERE source_id = ?", (source_id,))
+            bfi_rows = [
+                (source_id, WA_SHARED_DOMAIN, rel, fid, sz, blob)
+                for rel, (fid, sz, blob) in referenced_files.items()
+            ]
+            if LID_REL_PATH in manifest_map and LID_REL_PATH not in referenced_files:
+                fid, sz, blob = manifest_map[LID_REL_PATH]
+                bfi_rows.append((source_id, WA_SHARED_DOMAIN, LID_REL_PATH, fid, sz, blob))
+            if addressbook_manifest_entry is not None:
+                fid, sz, blob = addressbook_manifest_entry
+                bfi_rows.append((source_id, HOME_DOMAIN, ADDRESSBOOK_REL_PATH, fid, sz, blob))
+
+            vconn.executemany(
+                """
+                INSERT INTO backup_file_index (source_id, domain, relative_path, file_id, size, file_blob)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id, domain, relative_path) DO UPDATE SET
+                    file_id = excluded.file_id,
+                    size = excluded.size,
+                    file_blob = excluded.file_blob
+                """,
+                bfi_rows,
+            )
+
+            recompute_chat_stats(vconn, list(pk_to_jid.values()))
+            vconn.commit()
+        finally:
+            vconn.close()
+    finally:
+        cconn.close()
+
+    total_bytes = sum(sz for _, sz, _ in referenced_files.values())
+    return {
+        "chats": len(target_pks),
+        "messages": msg_count,
+        "media_refs": len(referenced_files),
+        "media_bytes": total_bytes,
+        "quotes": quote_count,
+        "account_jid": incoming_account,
+        "account_phone": _format_phone_from_jid(incoming_account),
+    }
+
+
+def _upsert_messages_batch(conn: sqlite3.Connection, batch: list[tuple]) -> None:
+    conn.executemany(
+        """
+        INSERT INTO messages (
+            chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, sender_name,
+            msg_type, group_event_type, text, caption,
+            quoted_stanza_id, quoted_sender_jid, quoted_preview,
+            link_title, link_summary,
+            media_rel_path, media_mime, media_filename, media_duration_s, media_size,
+            is_starred, source_id, extra_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_jid, stanza_id) DO UPDATE SET
+            sent_ts = COALESCE(messages.sent_ts, excluded.sent_ts),
+            sender_jid = COALESCE(messages.sender_jid, excluded.sender_jid),
+            sender_name = COALESCE(excluded.sender_name, messages.sender_name),
+            text = COALESCE(messages.text, excluded.text),
+            caption = COALESCE(messages.caption, excluded.caption),
+            quoted_stanza_id = COALESCE(messages.quoted_stanza_id, excluded.quoted_stanza_id),
+            quoted_sender_jid = COALESCE(messages.quoted_sender_jid, excluded.quoted_sender_jid),
+            quoted_preview = COALESCE(messages.quoted_preview, excluded.quoted_preview),
+            link_title = COALESCE(messages.link_title, excluded.link_title),
+            link_summary = COALESCE(messages.link_summary, excluded.link_summary),
+            media_rel_path = COALESCE(messages.media_rel_path, excluded.media_rel_path),
+            media_mime = COALESCE(messages.media_mime, excluded.media_mime),
+            media_filename = COALESCE(messages.media_filename, excluded.media_filename),
+            media_duration_s = COALESCE(messages.media_duration_s, excluded.media_duration_s),
+            media_size = COALESCE(messages.media_size, excluded.media_size),
+            is_starred = MAX(messages.is_starred, excluded.is_starred),
+            extra_json = COALESCE(excluded.extra_json, messages.extra_json)
+        """,
+        batch,
+    )
+
+
+def apply_contact_enrichment(
+    vconn: sqlite3.Connection,
+    lid_db_path: Path | None = None,
+    addressbook_db_path: Path | None = None,
+) -> int:
+    """Enrich contacts, DM chat names, group members, and message senders from LID + AddressBook."""
+    lid_map = _load_lid_map(lid_db_path) if lid_db_path else {}
+    ab_contacts = _load_addressbook_contacts(addressbook_db_path) if addressbook_db_path else {}
+    if not lid_map and not ab_contacts:
+        return 0
+
+    c_map: dict[str, dict[str, Any]] = {}
+    for row in vconn.execute(
+        "SELECT jid, display_name, push_name, phone_number, about_text, avatar_rel_path, avatar_sha256 FROM contacts"
+    ):
+        c_map[str(row["jid"])] = dict(row)
+
+    def _phone_jid(jid: str) -> str | None:
+        if jid.endswith("@s.whatsapp.net"):
+            return jid
+        peer = lid_map.get(jid)
+        if peer and peer.endswith("@s.whatsapp.net"):
+            return peer
+        return None
+
+    candidate_jids: set[str] = set(c_map.keys())
+    for (cjid,) in vconn.execute("SELECT chat_jid FROM chats WHERE chat_type = 'dm'"):
+        candidate_jids.add(str(cjid))
+    for (mjid,) in vconn.execute("SELECT DISTINCT member_jid FROM group_members"):
+        candidate_jids.add(str(mjid))
+    for (sjid,) in vconn.execute("SELECT DISTINCT sender_jid FROM messages WHERE sender_jid IS NOT NULL"):
+        candidate_jids.add(str(sjid))
+
+    updated = 0
+    for jid in sorted(candidate_jids):
+        if jid.endswith("@g.us"):
+            continue
+        cur = c_map.get(jid, {
+            "jid": jid,
+            "display_name": None,
+            "push_name": None,
+            "phone_number": None,
+            "about_text": None,
+            "avatar_rel_path": None,
+            "avatar_sha256": None,
+        })
+        peer_c = c_map.get(lid_map.get(jid, "")) or {}
+        pjid = _phone_jid(jid)
+        ab_name = _lookup_addressbook_name(ab_contacts, pjid) if pjid else None
+        new_display = cur.get("display_name")
+        if not new_display or _is_phone_like(new_display):
+            peer_disp = peer_c.get("display_name")
+            if peer_disp and not _is_phone_like(peer_disp):
+                new_display = peer_disp
+            elif ab_name:
+                new_display = ab_name
+        new_push = cur.get("push_name") or peer_c.get("push_name")
+        new_phone = cur.get("phone_number") or peer_c.get("phone_number") or (_format_phone_from_jid(pjid) if pjid else None)
+        new_about = cur.get("about_text") or peer_c.get("about_text")
+        new_av_rel = cur.get("avatar_rel_path") or peer_c.get("avatar_rel_path")
+        new_av_sha = cur.get("avatar_sha256") or peer_c.get("avatar_sha256")
+
+        if jid not in c_map:
+            if any((new_display, new_push, new_phone, new_about, new_av_rel, new_av_sha)):
+                vconn.execute(
+                    """
+                    INSERT INTO contacts (jid, display_name, push_name, phone_number, about_text, avatar_rel_path, avatar_sha256)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(jid) DO UPDATE SET
+                        display_name = COALESCE(excluded.display_name, contacts.display_name),
+                        push_name = COALESCE(excluded.push_name, contacts.push_name),
+                        phone_number = COALESCE(excluded.phone_number, contacts.phone_number),
+                        about_text = COALESCE(excluded.about_text, contacts.about_text),
+                        avatar_rel_path = COALESCE(excluded.avatar_rel_path, contacts.avatar_rel_path),
+                        avatar_sha256 = COALESCE(excluded.avatar_sha256, contacts.avatar_sha256)
+                    """,
+                    (jid, new_display, new_push, new_phone, new_about, new_av_rel, new_av_sha),
+                )
+                c_map[jid] = {
+                    "jid": jid,
+                    "display_name": new_display,
+                    "push_name": new_push,
+                    "phone_number": new_phone,
+                    "about_text": new_about,
+                    "avatar_rel_path": new_av_rel,
+                    "avatar_sha256": new_av_sha,
+                }
+                updated += 1
+        elif (
+            new_display != cur.get("display_name")
+            or new_push != cur.get("push_name")
+            or new_phone != cur.get("phone_number")
+            or new_about != cur.get("about_text")
+            or new_av_rel != cur.get("avatar_rel_path")
+            or new_av_sha != cur.get("avatar_sha256")
+        ):
+            vconn.execute(
+                """
+                UPDATE contacts SET
+                    display_name = ?, push_name = ?, phone_number = ?,
+                    about_text = ?, avatar_rel_path = ?, avatar_sha256 = ?
+                WHERE jid = ?
+                """,
+                (new_display, new_push, new_phone, new_about, new_av_rel, new_av_sha, jid),
+            )
+            cur.update({
+                "display_name": new_display,
+                "push_name": new_push,
+                "phone_number": new_phone,
+                "about_text": new_about,
+                "avatar_rel_path": new_av_rel,
+                "avatar_sha256": new_av_sha,
+            })
+            updated += 1
+
+    def _best_name(jid: str) -> str | None:
+        c = c_map.get(jid)
+        if c:
+            if c.get("display_name") and not _is_phone_like(c["display_name"]):
+                return c["display_name"]
+            if c.get("push_name") and _is_valid_pushname(c["push_name"]):
+                return c["push_name"]
+        peer = lid_map.get(jid)
+        if peer and peer in c_map:
+            pc = c_map[peer]
+            if pc.get("display_name") and not _is_phone_like(pc["display_name"]):
+                return pc["display_name"]
+            if pc.get("push_name") and _is_valid_pushname(pc["push_name"]):
+                return pc["push_name"]
+        pjid = _phone_jid(jid)
+        if pjid:
+            ab = _lookup_addressbook_name(ab_contacts, pjid)
+            if ab:
+                return ab
+        return None
+
+    for row in vconn.execute("SELECT chat_jid, display_name FROM chats WHERE chat_type = 'dm'").fetchall():
+        cjid = str(row["chat_jid"])
+        cur_name = row["display_name"]
+        if _is_phone_like(cur_name):
+            bn = _best_name(cjid)
+            if bn and not _is_phone_like(bn):
+                vconn.execute("UPDATE chats SET display_name = ? WHERE chat_jid = ?", (bn, cjid))
+                updated += 1
+
+    for row in vconn.execute("SELECT chat_jid, member_jid, display_name FROM group_members").fetchall():
+        mjid = str(row["member_jid"])
+        cur_name = row["display_name"]
+        bn = _best_name(mjid)
+        if bn and (not cur_name or _is_phone_like(cur_name)):
+            vconn.execute(
+                "UPDATE group_members SET display_name = ? WHERE chat_jid = ? AND member_jid = ?",
+                (bn, row["chat_jid"], mjid),
+            )
+            updated += 1
+
+    for row in vconn.execute(
+        "SELECT DISTINCT sender_jid, sender_name FROM messages WHERE is_from_me = 0 AND sender_jid IS NOT NULL"
+    ).fetchall():
+        sjid = str(row["sender_jid"])
+        cur_name = row["sender_name"]
+        bn = _best_name(sjid)
+        if bn and (not cur_name or _is_phone_like(cur_name)):
+            cur = vconn.execute(
+                "UPDATE messages SET sender_name = ? WHERE sender_jid = ? AND is_from_me = 0 AND (sender_name IS NULL OR sender_name = ?)",
+                (bn, sjid, cur_name),
+            )
+            updated += cur.rowcount
+
+    return updated
+
+
+def _canonicalize_existing_vault_lids(
+    vconn: sqlite3.Connection, lid_to_pn: dict[str, str]
+) -> dict[str, int]:
+    """Merge mapped @lid identities into canonical <phone>@s.whatsapp.net rows across vault tables."""
+    contacts_merged = 0
+    group_members_merged = 0
+    messages_sender_canonicalized = 0
+    extra_json_canonicalized = 0
+
+    if not lid_to_pn:
+        return {
+            "lid_map_size": 0,
+            "contacts_merged": 0,
+            "group_members_merged": 0,
+            "messages_sender_canonicalized": 0,
+            "extra_json_canonicalized": 0,
+        }
+
+    def _non_raw_display(val: str | None) -> str | None:
+        if not val:
+            return None
+        s = _strip_bidi(str(val))
+        if not s or _is_phone_like(s):
+            return None
+        return s
+
+    def _non_raw_push(val: str | None) -> str | None:
+        if not val:
+            return None
+        s = _strip_bidi(str(val))
+        if not s or _is_phone_like(s) or _is_protobuf_b64_blob(s):
+            return None
+        return s
+
+    def _non_empty(val: str | None) -> str | None:
+        if not val:
+            return None
+        s = str(val).strip()
+        return s or None
+
+    chat_jids = {r[0] for r in vconn.execute("SELECT chat_jid FROM chats").fetchall()}
+    existing_contacts: dict[str, dict[str, Any]] = {
+        str(r["jid"]): dict(r)
+        for r in vconn.execute(
+            "SELECT jid, display_name, push_name, phone_number, about_text, avatar_rel_path, avatar_sha256 "
+            "FROM contacts"
+        ).fetchall()
+    }
+
+    # 1. Merge mapped @lid contacts -> pn_jid
+    for lid_jid, lid_row in list(existing_contacts.items()):
+        if not lid_jid.endswith("@lid"):
+            continue
+        pn_jid = _canonicalize_jid(lid_jid, lid_to_pn)
+        if not pn_jid or pn_jid == lid_jid:
+            continue
+
+        pn_row = existing_contacts.get(pn_jid)
+        merged = {
+            "jid": pn_jid,
+            "display_name": (
+                _non_raw_display(pn_row.get("display_name") if pn_row else None)
+                or _non_raw_display(lid_row.get("display_name"))
+            ),
+            "push_name": (
+                _non_raw_push(pn_row.get("push_name") if pn_row else None)
+                or _non_raw_push(lid_row.get("push_name"))
+            ),
+            "phone_number": (
+                _non_empty(pn_row.get("phone_number") if pn_row else None)
+                or _non_empty(lid_row.get("phone_number"))
+                or _format_phone_from_jid(pn_jid)
+            ),
+            "about_text": (
+                _non_empty(pn_row.get("about_text") if pn_row else None)
+                or _non_empty(lid_row.get("about_text"))
+            ),
+            "avatar_rel_path": (
+                _non_empty(pn_row.get("avatar_rel_path") if pn_row else None)
+                or _non_empty(lid_row.get("avatar_rel_path"))
+            ),
+            "avatar_sha256": (
+                _non_empty(pn_row.get("avatar_sha256") if pn_row else None)
+                or _non_empty(lid_row.get("avatar_sha256"))
+            ),
+        }
+        vconn.execute(
+            """
+            INSERT INTO contacts (jid, display_name, push_name, phone_number, about_text, avatar_rel_path, avatar_sha256)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(jid) DO UPDATE SET
+                display_name = excluded.display_name,
+                push_name = excluded.push_name,
+                phone_number = excluded.phone_number,
+                about_text = excluded.about_text,
+                avatar_rel_path = excluded.avatar_rel_path,
+                avatar_sha256 = excluded.avatar_sha256
+            """,
+            (
+                pn_jid,
+                merged["display_name"],
+                merged["push_name"],
+                merged["phone_number"],
+                merged["about_text"],
+                merged["avatar_rel_path"],
+                merged["avatar_sha256"],
+            ),
+        )
+        existing_contacts[pn_jid] = merged
+        if lid_jid in chat_jids:
+            # Keep DM chat's contact row synced so chats.chat_jid never orphans.
+            vconn.execute(
+                """
+                UPDATE contacts
+                SET display_name = ?, push_name = ?, phone_number = ?,
+                    about_text = ?, avatar_rel_path = ?, avatar_sha256 = ?
+                WHERE jid = ?
+                """,
+                (
+                    merged["display_name"],
+                    merged["push_name"],
+                    merged["phone_number"],
+                    merged["about_text"],
+                    merged["avatar_rel_path"],
+                    merged["avatar_sha256"],
+                    lid_jid,
+                ),
+            )
+            chat_row = vconn.execute(
+                "SELECT display_name, avatar_rel_path, avatar_sha256 FROM chats WHERE chat_jid = ?",
+                (lid_jid,),
+            ).fetchone()
+            if chat_row:
+                new_chat_dn = chat_row["display_name"]
+                if _is_phone_like(new_chat_dn):
+                    best = merged["display_name"] or merged["push_name"]
+                    if best and not _is_phone_like(best):
+                        new_chat_dn = best
+                vconn.execute(
+                    """
+                    UPDATE chats
+                    SET display_name = ?,
+                        avatar_rel_path = COALESCE(avatar_rel_path, ?),
+                        avatar_sha256 = COALESCE(avatar_sha256, ?)
+                    WHERE chat_jid = ?
+                    """,
+                    (
+                        new_chat_dn,
+                        merged["avatar_rel_path"],
+                        merged["avatar_sha256"],
+                        lid_jid,
+                    ),
+                )
+        else:
+            vconn.execute("DELETE FROM contacts WHERE jid = ?", (lid_jid,))
+            existing_contacts.pop(lid_jid, None)
+        contacts_merged += 1
+
+    # 2. Merge mapped @lid group_members -> (chat_jid, pn_jid)
+    lid_gm_rows = vconn.execute(
+        """
+        SELECT chat_jid, member_jid, display_name, member_tag, is_admin, is_active
+        FROM group_members
+        WHERE member_jid LIKE '%@lid'
+        """
+    ).fetchall()
+    for gm in lid_gm_rows:
+        chat_jid = str(gm["chat_jid"])
+        lid_jid = str(gm["member_jid"])
+        pn_jid = _canonicalize_jid(lid_jid, lid_to_pn)
+        if not pn_jid or pn_jid == lid_jid:
+            continue
+
+        lid_active = int(gm["is_active"] or 0)
+        lid_admin = int(gm["is_admin"] or 0)
+        lid_tag = gm["member_tag"]
+        lid_dn = _non_raw_display(gm["display_name"])
+        pn_contact_dn = _non_raw_display((existing_contacts.get(pn_jid) or {}).get("display_name"))
+
+        pn_gm = vconn.execute(
+            """
+            SELECT display_name, member_tag, is_admin, is_active
+            FROM group_members
+            WHERE chat_jid = ? AND member_jid = ?
+            """,
+            (chat_jid, pn_jid),
+        ).fetchone()
+        if pn_gm is None:
+            merged_dn = pn_contact_dn or lid_dn
+            vconn.execute(
+                """
+                UPDATE group_members
+                SET member_jid = ?, display_name = ?
+                WHERE chat_jid = ? AND member_jid = ?
+                """,
+                (pn_jid, merged_dn, chat_jid, lid_jid),
+            )
+        else:
+            pn_active = int(pn_gm["is_active"] or 0)
+            pn_admin = int(pn_gm["is_admin"] or 0)
+            pn_tag = pn_gm["member_tag"]
+            pn_dn = _non_raw_display(pn_gm["display_name"])
+            if lid_active and not pn_active and lid_tag:
+                merged_tag = lid_tag
+            elif pn_active and not lid_active and pn_tag:
+                merged_tag = pn_tag
+            else:
+                merged_tag = pn_tag or lid_tag
+            merged_dn = pn_contact_dn or pn_dn or lid_dn
+            vconn.execute(
+                """
+                UPDATE group_members
+                SET display_name = ?, member_tag = ?, is_admin = ?, is_active = ?
+                WHERE chat_jid = ? AND member_jid = ?
+                """,
+                (
+                    merged_dn,
+                    merged_tag,
+                    max(pn_admin, lid_admin),
+                    max(pn_active, lid_active),
+                    chat_jid,
+                    pn_jid,
+                ),
+            )
+            vconn.execute(
+                "DELETE FROM group_members WHERE chat_jid = ? AND member_jid = ?",
+                (chat_jid, lid_jid),
+            )
+        group_members_merged += 1
+
+    # 3. Canonicalize chats.creator_jid and chats.owner_jid
+    for crow in vconn.execute(
+        "SELECT chat_jid, creator_jid, owner_jid FROM chats "
+        "WHERE creator_jid LIKE '%@lid' OR owner_jid LIKE '%@lid'"
+    ).fetchall():
+        new_creator = _canonicalize_jid(crow["creator_jid"], lid_to_pn)
+        new_owner = _canonicalize_jid(crow["owner_jid"], lid_to_pn)
+        if new_creator != crow["creator_jid"] or new_owner != crow["owner_jid"]:
+            vconn.execute(
+                "UPDATE chats SET creator_jid = ?, owner_jid = ? WHERE chat_jid = ?",
+                (new_creator, new_owner, crow["chat_jid"]),
+            )
+
+    # 4. Single-pass scan & PK update for messages (sender_jid, sender_name, quoted_sender_jid, extra_json)
+    msg_updates: list[tuple[str | None, str | None, str | None, str | None, int]] = []
+    for mrow in vconn.execute(
+        """
+        SELECT id, sender_jid, sender_name, quoted_sender_jid, extra_json
+        FROM messages
+        WHERE sender_jid LIKE '%@lid'
+           OR quoted_sender_jid LIKE '%@lid'
+           OR extra_json LIKE '%@lid%'
+        """
+    ):
+        old_sender = mrow["sender_jid"]
+        old_sname = mrow["sender_name"]
+        old_qsender = mrow["quoted_sender_jid"]
+        old_extra = mrow["extra_json"]
+
+        new_sender = _canonicalize_jid(old_sender, lid_to_pn) if old_sender else None
+        new_sname = old_sname
+        if old_sender and new_sender and new_sender != old_sender:
+            messages_sender_canonicalized += 1
+            if old_sname and (old_sname == old_sender or str(old_sname).strip().endswith("@lid")):
+                c_entry = existing_contacts.get(new_sender) or {}
+                new_sname = (
+                    _non_raw_display(c_entry.get("display_name"))
+                    or _non_raw_push(c_entry.get("push_name"))
+                )
+
+        new_qsender = _canonicalize_jid(old_qsender, lid_to_pn) if old_qsender else None
+
+        new_extra = old_extra
+        if old_extra and "@lid" in old_extra:
+            try:
+                extra_obj = json.loads(old_extra)
+            except json.JSONDecodeError:
+                extra_obj = None
+            if isinstance(extra_obj, dict) and _canonicalize_extra_obj(extra_obj, lid_to_pn):
+                new_extra = json.dumps(extra_obj, ensure_ascii=False)
+                extra_json_canonicalized += 1
+
+        if (
+            new_sender != old_sender
+            or new_sname != old_sname
+            or new_qsender != old_qsender
+            or new_extra != old_extra
+        ):
+            msg_updates.append((new_sender, new_sname, new_qsender, new_extra, int(mrow["id"])))
+
+        if len(msg_updates) >= 5000:
+            vconn.executemany(
+                """
+                UPDATE messages
+                SET sender_jid = ?, sender_name = ?, quoted_sender_jid = ?, extra_json = ?
+                WHERE id = ?
+                """,
+                msg_updates,
+            )
+            msg_updates.clear()
+
+    if msg_updates:
+        vconn.executemany(
+            """
+            UPDATE messages
+            SET sender_jid = ?, sender_name = ?, quoted_sender_jid = ?, extra_json = ?
+            WHERE id = ?
+            """,
+            msg_updates,
+        )
+
+    return {
+        "lid_map_size": len(lid_to_pn),
+        "contacts_merged": contacts_merged,
+        "group_members_merged": group_members_merged,
+        "messages_sender_canonicalized": messages_sender_canonicalized,
+        "extra_json_canonicalized": extra_json_canonicalized,
+    }
+
+
+def refresh_vault_metadata_from_chatstorage(
+    vault_dir: Path,
+    chat_db_path: Path,
+    lid_db_path: Path | None = None,
+) -> dict[str, int]:
+    """Non-destructively canonicalize @lid identities and refresh member_tag, push_names, polls, and reactions.
+
+    Preserves all media_blobs, media_sha256, sources, backup_file_index, and resolved AddressBook/LID names.
+    """
+    init_vault_db(vault_dir)
+    cconn = sqlite3.connect(f"file:{chat_db_path}?mode=ro", uri=True)
+    cconn.row_factory = sqlite3.Row
+    vconn = connect_vault(vault_dir)
+
+    canon_stats = {
+        "lid_map_size": 0,
+        "contacts_merged": 0,
+        "group_members_merged": 0,
+        "messages_sender_canonicalized": 0,
+        "extra_json_canonicalized": 0,
+    }
+    member_tags_updated = 0
+    contacts_cleaned = 0
+    group_members_cleaned = 0
+    push_names_updated = 0
+    push_names_cleaned = 0
+    chats_cleaned = 0
+    messages_sender_names_cleaned = 0
+    polls_updated = 0
+    reactions_updated = 0
+    poll_texts_updated = 0
+
+    try:
+        tables = {
+            r[0]
+            for r in cconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        msg_cols = _table_columns(cconn, "ZWAMESSAGE") if "ZWAMESSAGE" in tables else set()
+
+        # 0. Unified canonical identity resolution (@lid -> @s.whatsapp.net)
+        lid_to_pn = _extract_chatstorage_lid_map(cconn)
+        if lid_db_path:
+            for k, v in _load_lid_map(lid_db_path).items():
+                if k.endswith("@lid") and v.endswith("@s.whatsapp.net"):
+                    lid_to_pn[k] = v
+        canon_stats = _canonicalize_existing_vault_lids(vconn, lid_to_pn)
+
+        # 1. Per-group member tags & leaked-tag cleanup
+        member_tags: dict[tuple[str, str], str] = {}
+        member_tag_is_active: dict[tuple[str, str], int] = {}
+        leaked_tags: dict[str, set[str]] = {}
+        if "ZWAGROUPMEMBER" in tables and "ZWACHATSESSION" in tables:
+            gm_cols = _table_columns(cconn, "ZWAGROUPMEMBER")
+            if "ZCHATSESSION" in gm_cols and "ZMEMBERJID" in gm_cols:
+                name_expr = "gm.ZCONTACTNAME" if "ZCONTACTNAME" in gm_cols else "NULL"
+                first_expr = "gm.ZFIRSTNAME" if "ZFIRSTNAME" in gm_cols else "NULL"
+                active_expr = "gm.ZISACTIVE" if "ZISACTIVE" in gm_cols else "1"
+                for chat_jid, mjid, cname, fname, is_active in cconn.execute(
+                    f"""
+                    SELECT cs.ZCONTACTJID AS chat_jid, gm.ZMEMBERJID AS member_jid,
+                           {name_expr} AS cname, {first_expr} AS fname, {active_expr} AS is_active
+                    FROM ZWAGROUPMEMBER gm
+                    JOIN ZWACHATSESSION cs ON cs.Z_PK = gm.ZCHATSESSION
+                    WHERE cs.ZCONTACTJID IS NOT NULL AND gm.ZMEMBERJID IS NOT NULL
+                    """
+                ):
+                    c_jid = str(chat_jid)
+                    m_jid = _canonicalize_jid(str(mjid), lid_to_pn) or str(mjid)
+                    active_flag = 1 if is_active else 0
+                    fname_enc = _is_encoded_member_tag(fname)
+                    cname_enc = _is_encoded_member_tag(cname)
+                    tag = (
+                        _decode_encoded_name(fname)
+                        if fname_enc
+                        else (_decode_encoded_name(cname) if cname_enc else None)
+                    )
+                    if tag:
+                        prev_active = member_tag_is_active.get((c_jid, m_jid), -1)
+                        if active_flag >= prev_active:
+                            member_tags[(c_jid, m_jid)] = tag
+                            member_tag_is_active[(c_jid, m_jid)] = active_flag
+                        leaked_tags.setdefault(m_jid, set()).add(tag)
+                    if fname_enc and fname:
+                        leaked_tags.setdefault(m_jid, set()).add(_strip_bidi(str(fname)))
+                    if cname_enc and cname:
+                        leaked_tags.setdefault(m_jid, set()).add(_strip_bidi(str(cname)))
+
+        for (c_jid, m_jid), tag in member_tags.items():
+            cur = vconn.execute(
+                """
+                UPDATE group_members
+                SET member_tag = ?
+                WHERE chat_jid = ? AND member_jid = ? AND COALESCE(member_tag, '') != ?
+                """,
+                (tag, c_jid, m_jid, tag),
+            )
+            member_tags_updated += cur.rowcount
+
+        for m_jid, tags in leaked_tags.items():
+            crow = vconn.execute(
+                "SELECT display_name FROM contacts WHERE jid = ?",
+                (m_jid,),
+            ).fetchone()
+            if crow and crow["display_name"] and crow["display_name"] in tags:
+                vconn.execute(
+                    "UPDATE contacts SET display_name = NULL WHERE jid = ?",
+                    (m_jid,),
+                )
+                contacts_cleaned += 1
+
+        for gm_row in vconn.execute(
+            """
+            SELECT gm.chat_jid, gm.member_jid, gm.display_name,
+                   c.display_name AS c_display_name, c.push_name AS c_push_name
+            FROM group_members gm
+            LEFT JOIN contacts c ON c.jid = gm.member_jid
+            """
+        ).fetchall():
+            m_jid = str(gm_row["member_jid"])
+            gm_dn = gm_row["display_name"]
+            c_dn = gm_row["c_display_name"]
+            c_pn = gm_row["c_push_name"]
+            m_leaked = leaked_tags.get(m_jid, set())
+            is_bad = bool(
+                gm_dn
+                and (
+                    gm_dn in m_leaked
+                    or gm_dn.endswith(("@lid", "@s.whatsapp.net"))
+                    or (not c_dn and c_pn and gm_dn == c_pn)
+                )
+            )
+            if is_bad:
+                replacement = (
+                    c_dn
+                    if (
+                        c_dn
+                        and c_dn not in m_leaked
+                        and not c_dn.endswith(("@lid", "@s.whatsapp.net"))
+                    )
+                    else None
+                )
+                vconn.execute(
+                    "UPDATE group_members SET display_name = ? WHERE chat_jid = ? AND member_jid = ?",
+                    (replacement, gm_row["chat_jid"], m_jid),
+                )
+                group_members_cleaned += 1
+
+        # 2. Push names SSOT from ZWAPROFILEPUSHNAME & cleanup of ZWAMESSAGE.ZPUSHNAME blobs
+        profile_push_map: dict[str, str] = {}
+        direct_push_jids: set[str] = set()
+        clean_profile_push_values: set[str] = set()
+        if "ZWAPROFILEPUSHNAME" in tables:
+            for jid, pname in cconn.execute("SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME"):
+                if not jid or not pname:
+                    continue
+                cleaned_pn = _decode_encoded_name(str(pname))
+                if cleaned_pn and not _is_phone_like(cleaned_pn):
+                    raw_jid = str(jid).strip()
+                    canon_jid = _canonicalize_jid(raw_jid, lid_to_pn) or raw_jid
+                    if raw_jid == canon_jid:
+                        profile_push_map[canon_jid] = cleaned_pn
+                        direct_push_jids.add(canon_jid)
+                    elif canon_jid not in direct_push_jids:
+                        profile_push_map.setdefault(canon_jid, cleaned_pn)
+                    clean_profile_push_values.add(cleaned_pn)
+
+        msg_push_names: set[str] = set()
+        if "ZWAMESSAGE" in tables and "ZPUSHNAME" in msg_cols:
+            for (raw_pn,) in cconn.execute(
+                "SELECT DISTINCT ZPUSHNAME FROM ZWAMESSAGE WHERE ZPUSHNAME IS NOT NULL AND ZPUSHNAME != ''"
+            ):
+                s = _strip_bidi(str(raw_pn))
+                if s:
+                    msg_push_names.add(s)
+
+        msg_zpush_junk: set[str] = msg_push_names - clean_profile_push_values
+
+        def _is_zpush_junk(val: str | None) -> bool:
+            if not val:
+                return False
+            s = _strip_bidi(str(val))
+            if not s or s in clean_profile_push_values:
+                return False
+            if s.endswith("@lid") or _is_protobuf_b64_blob(s):
+                return True
+            return (
+                s in msg_zpush_junk
+                and " " not in s
+                and bool(re.match(r"^[A-Za-z0-9+/=_-]{4,}$", s))
+                and not re.match(r"^[A-Z][a-z]+$", s)
+                and not re.match(r"^[a-z0-9]+$", s)
+            )
+
+        for jid, clean_pn in profile_push_map.items():
+            cur = vconn.execute(
+                """
+                UPDATE contacts
+                SET push_name = ?
+                WHERE jid = ? AND COALESCE(push_name, '') != ?
+                """,
+                (clean_pn, jid, clean_pn),
+            )
+            push_names_updated += cur.rowcount
+
+        for crow in vconn.execute(
+            "SELECT jid, push_name FROM contacts WHERE push_name IS NOT NULL AND push_name != ''"
+        ).fetchall():
+            jid = str(crow["jid"])
+            cur_pn = str(crow["push_name"]).strip()
+            if _is_zpush_junk(cur_pn):
+                vconn.execute(
+                    "UPDATE contacts SET push_name = NULL WHERE jid = ?",
+                    (jid,),
+                )
+                push_names_cleaned += 1
+
+        # 2b. Clean poisoned chats.display_name (DM) & messages.sender_name using canonical contacts
+        contacts_by_jid: dict[str, dict[str, str | None]] = {}
+        for crow in vconn.execute(
+            "SELECT jid, display_name, push_name, phone_number FROM contacts"
+        ).fetchall():
+            dn = _strip_bidi(str(crow["display_name"])) if crow["display_name"] else None
+            if dn and (_is_zpush_junk(dn) or dn.endswith(("@lid", "@s.whatsapp.net"))):
+                dn = None
+            pn = _strip_bidi(str(crow["push_name"])) if crow["push_name"] else None
+            if pn and (_is_zpush_junk(pn) or pn.endswith(("@lid", "@s.whatsapp.net"))):
+                pn = None
+            ph = _strip_bidi(str(crow["phone_number"])) if crow["phone_number"] else None
+            contacts_by_jid[str(crow["jid"])] = {
+                "display_name": dn or None,
+                "push_name": pn or None,
+                "phone_number": ph or None,
+            }
+
+        for drow in vconn.execute(
+            "SELECT chat_jid, display_name FROM chats WHERE chat_type = 'dm'"
+        ).fetchall():
+            cur_dn = str(drow["display_name"]).strip() if drow["display_name"] else ""
+            if not _is_zpush_junk(cur_dn):
+                continue
+            chat_jid = str(drow["chat_jid"])
+            canon_jid = _canonicalize_jid(chat_jid, lid_to_pn) or chat_jid
+            c_entry = contacts_by_jid.get(canon_jid) or contacts_by_jid.get(chat_jid) or {}
+            new_dn = (
+                c_entry.get("display_name")
+                or c_entry.get("push_name")
+                or c_entry.get("phone_number")
+                or _format_phone_from_jid(canon_jid)
+                or _format_phone_from_jid(chat_jid)
+                or canon_jid
+            )
+            if new_dn != cur_dn:
+                vconn.execute(
+                    "UPDATE chats SET display_name = ? WHERE chat_jid = ?",
+                    (new_dn, chat_jid),
+                )
+                chats_cleaned += 1
+
+        msg_name_updates: list[tuple[str | None, int]] = []
+        for mrow in vconn.execute(
+            "SELECT id, sender_jid, sender_name, is_from_me FROM messages "
+            "WHERE sender_name IS NOT NULL AND sender_name != ''"
+        ):
+            sn = str(mrow["sender_name"]).strip()
+            if not _is_zpush_junk(sn):
+                continue
+            if mrow["is_from_me"]:
+                new_sn: str | None = "You"
+            else:
+                sjid = str(mrow["sender_jid"]) if mrow["sender_jid"] else None
+                if sjid:
+                    sjid = _canonicalize_jid(sjid, lid_to_pn) or sjid
+                c_entry = contacts_by_jid.get(sjid) if sjid else None
+                new_sn = (
+                    (c_entry.get("display_name") or c_entry.get("push_name"))
+                    if c_entry
+                    else None
+                )
+            msg_name_updates.append((new_sn, int(mrow["id"])))
+            messages_sender_names_cleaned += 1
+            if len(msg_name_updates) >= 5000:
+                vconn.executemany(
+                    "UPDATE messages SET sender_name = ? WHERE id = ?",
+                    msg_name_updates,
+                )
+                msg_name_updates.clear()
+        if msg_name_updates:
+            vconn.executemany(
+                "UPDATE messages SET sender_name = ? WHERE id = ?",
+                msg_name_updates,
+            )
+
+        # 3. Polls & reactions from ZWAMESSAGEINFO.ZRECEIPTINFO
+        has_receipt_info = (
+            "ZWAMESSAGE" in tables
+            and "ZWACHATSESSION" in tables
+            and "ZWAMESSAGEINFO" in tables
+            and "ZMESSAGEINFO" in msg_cols
+            and "ZRECEIPTINFO" in _table_columns(cconn, "ZWAMESSAGEINFO")
+        )
+        if has_receipt_info:
+            for row in cconn.execute(
+                """
+                SELECT cs.ZCONTACTJID AS chat_jid,
+                       m.ZSTANZAID AS stanza_id,
+                       m.ZMESSAGETYPE AS msg_type,
+                       mi.ZRECEIPTINFO AS receipt_info
+                FROM ZWAMESSAGE m
+                JOIN ZWACHATSESSION cs ON cs.Z_PK = m.ZCHATSESSION
+                JOIN ZWAMESSAGEINFO mi ON mi.Z_PK = m.ZMESSAGEINFO
+                WHERE mi.ZRECEIPTINFO IS NOT NULL
+                  AND m.ZSTANZAID IS NOT NULL
+                  AND cs.ZCONTACTJID IS NOT NULL
+                """
+            ):
+                chat_jid = str(row["chat_jid"])
+                stanza_id = str(row["stanza_id"])
+                msg_type = int(row["msg_type"] or 0)
+                receipt_blob = bytes(row["receipt_info"])
+                poll = extract_poll_metadata(receipt_blob) if msg_type == 46 else None
+                reactions = extract_reactions(receipt_blob)
+                if poll is None and not reactions:
+                    continue
+
+                tmp_extra: dict[str, Any] = {}
+                if poll is not None:
+                    tmp_extra["poll"] = poll
+                if reactions:
+                    tmp_extra["reactions"] = reactions
+                _canonicalize_extra_obj(tmp_extra, lid_to_pn)
+                poll = tmp_extra.get("poll")
+                reactions = tmp_extra.get("reactions") or []
+
+                vrow = vconn.execute(
+                    "SELECT id, text, extra_json FROM messages WHERE chat_jid = ? AND stanza_id = ?",
+                    (chat_jid, stanza_id),
+                ).fetchone()
+                if not vrow:
+                    continue
+
+                extra_obj: dict[str, Any] = {}
+                if vrow["extra_json"]:
+                    try:
+                        parsed = json.loads(vrow["extra_json"])
+                        if isinstance(parsed, dict):
+                            extra_obj = parsed
+                    except json.JSONDecodeError:
+                        extra_obj = {}
+
+                if poll is not None and extra_obj.get("poll") != poll:
+                    extra_obj["poll"] = poll
+                    polls_updated += 1
+                if reactions and extra_obj.get("reactions") != reactions:
+                    extra_obj["reactions"] = reactions
+                    reactions_updated += 1
+
+                new_extra_json = json.dumps(extra_obj, ensure_ascii=False)
+                need_text_update = bool(
+                    poll is not None
+                    and poll.get("question")
+                    and not (vrow["text"] or "").strip()
+                )
+                if need_text_update:
+                    vconn.execute(
+                        "UPDATE messages SET extra_json = ?, text = ? WHERE id = ?",
+                        (new_extra_json, poll["question"], vrow["id"]),
+                    )
+                    poll_texts_updated += 1
+                elif new_extra_json != vrow["extra_json"]:
+                    vconn.execute(
+                        "UPDATE messages SET extra_json = ? WHERE id = ?",
+                        (new_extra_json, vrow["id"]),
+                    )
+
+        # 4. Rebuild FTS if poll texts were updated
+        if poll_texts_updated > 0:
+            vconn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+
+        vconn.commit()
+    finally:
+        vconn.close()
+        cconn.close()
+
+    return {
+        **canon_stats,
+        "member_tags_updated": member_tags_updated,
+        "contacts_cleaned": contacts_cleaned,
+        "group_members_cleaned": group_members_cleaned,
+        "push_names_updated": push_names_updated,
+        "push_names_cleaned": push_names_cleaned,
+        "chats_cleaned": chats_cleaned,
+        "messages_sender_names_cleaned": messages_sender_names_cleaned,
+        "polls_updated": polls_updated,
+        "reactions_updated": reactions_updated,
+        "poll_texts_updated": poll_texts_updated,
+    }
+
+
+def seed_from_existing_vault(source_vault_dir: Path, target_vault_dir: Path) -> dict[str, int]:
+    """Copy extracted media blobs from an older vault into a rebuilt vault."""
+    init_vault_db(target_vault_dir)
+    sconn = connect_vault(source_vault_dir, readonly=True)
+    vconn = connect_vault(target_vault_dir)
+    files_copied = 0
+    blobs_inserted = 0
+    messages_updated = 0
+    chat_avatars = 0
+    contact_avatars = 0
+    try:
+        src_acct = get_vault_account_jid(sconn)
+        dst_acct = get_vault_account_jid(vconn)
+        if src_acct is not None and dst_acct is not None and src_acct != dst_acct:
+            raise AccountMismatchError(
+                f"Refusing to seed from vault belonging to {_format_phone_from_jid(src_acct) or src_acct} "
+                f"into vault belonging to {_format_phone_from_jid(dst_acct) or dst_acct}.",
+                vault_account_jid=dst_acct,
+                backup_account_jid=src_acct,
+            )
+
+        available_shas: set[str] = {
+            r[0] for r in vconn.execute("SELECT sha256 FROM media_blobs").fetchall()
+        }
+        target_media_root = target_vault_dir / "media"
+        source_media_root = source_vault_dir / "media"
+        for row in sconn.execute(
+            "SELECT sha256, ext, mime, size, rel_disk_path, source_id FROM media_blobs"
+        ):
+            sha = str(row["sha256"])
+            rel_disk = str(row["rel_disk_path"])
+            src_file = source_media_root / rel_disk
+            dst_file = target_media_root / rel_disk
+            if not src_file.is_file() and not dst_file.is_file():
+                continue
+            if not dst_file.exists():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                chmod_private(dst_file.parent, is_dir=True)
+                shutil.copy2(src_file, dst_file)
+                chmod_private(dst_file)
+                files_copied += 1
+            cur = vconn.execute(
+                """
+                INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path, source_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sha256) DO NOTHING
+                """,
+                (sha, row["ext"], row["mime"], row["size"], rel_disk, row["source_id"]),
+            )
+            blobs_inserted += cur.rowcount
+            available_shas.add(sha)
+
+        for row in sconn.execute(
+            "SELECT chat_jid, stanza_id, media_sha256, media_size FROM messages WHERE media_sha256 IS NOT NULL"
+        ):
+            sha = str(row["media_sha256"])
+            if sha not in available_shas:
+                continue
+            cur = vconn.execute(
+                """
+                UPDATE messages
+                SET media_sha256 = ?, media_size = COALESCE(media_size, ?)
+                WHERE chat_jid = ? AND stanza_id = ? AND media_sha256 IS NULL
+                """,
+                (sha, row["media_size"], row["chat_jid"], row["stanza_id"]),
+            )
+            messages_updated += cur.rowcount
+
+        for row in sconn.execute(
+            "SELECT chat_jid, avatar_sha256 FROM chats WHERE avatar_sha256 IS NOT NULL"
+        ):
+            sha = str(row["avatar_sha256"])
+            if sha not in available_shas:
+                continue
+            cur = vconn.execute(
+                "UPDATE chats SET avatar_sha256 = ? WHERE chat_jid = ? AND avatar_sha256 IS NULL",
+                (sha, row["chat_jid"]),
+            )
+            chat_avatars += cur.rowcount
+
+        for row in sconn.execute(
+            "SELECT jid, avatar_sha256 FROM contacts WHERE avatar_sha256 IS NOT NULL"
+        ):
+            sha = str(row["avatar_sha256"])
+            if sha not in available_shas:
+                continue
+            cur = vconn.execute(
+                "UPDATE contacts SET avatar_sha256 = ? WHERE jid = ? AND avatar_sha256 IS NULL",
+                (sha, row["jid"]),
+            )
+            contact_avatars += cur.rowcount
+
+        recompute_chat_stats(vconn)
+        vconn.commit()
+    finally:
+        sconn.close()
+        vconn.close()
+
+    return {
+        "blobs": blobs_inserted,
+        "files_copied": files_copied,
+        "messages": messages_updated,
+        "chat_avatars": chat_avatars,
+        "contact_avatars": contact_avatars,
+    }
+
+
+_BATCH_MAX_FILES = 200
+_BATCH_MAX_BYTES = 128 * 1024 * 1024
+_COMMIT_MAX_FILES = 50
+_COMMIT_MAX_BYTES = 25 * 1024 * 1024
+_COMMIT_MAX_SECS = 2.0
+
+
+def _write_backup_stream(
+    src: BinaryIO,
+    dst: Any,
+    *,
+    is_enc: bool,
+    file_blob: bytes,
+    expected_size: int | None,
+    class_keys: dict[int, bytes] | None,
+    magic_prefix: bytes | None = None,
+) -> None:
+    """Decrypt or copy a single backup file stream into ``dst``."""
+    if is_enc:
+        enc_key = parse_mbfile(file_blob)["encryption_key"]
+        if not enc_key:
+            raise ValueError("Missing EncryptionKey in manifest blob")
+        assert class_keys is not None
+        file_key = unwrap_file_key(enc_key, class_keys)
+        decrypt_stream(
+            src,
+            dst,
+            key=file_key,
+            expected_size=expected_size,
+            magic_prefix=magic_prefix,
+        )
+    else:
+        while True:
+            chunk = src.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            dst.write(chunk)
+
+
+def _chunk_import_items(
+    items: list[dict[str, Any]],
+    max_files: int = _BATCH_MAX_FILES,
+    max_bytes: int = _BATCH_MAX_BYTES,
+) -> list[list[dict[str, Any]]]:
+    """Group media items into transport batches capped by file count and byte size."""
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_bytes = 0
+    for it in items:
+        sz = int(it["size"] or 0)
+        if cur and (len(cur) >= max_files or cur_bytes + sz > max_bytes):
+            batches.append(cur)
+            cur = []
+            cur_bytes = 0
+        cur.append(it)
+        cur_bytes += sz
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def ingest_from_backup_uri(
+    vault_dir: Path,
+    source_uri: str,
+    password: str | None = None,
+    label: str | None = None,
+    auto_import_media: bool = False,
+    importer: "ImportManager | None" = None,
+) -> dict[str, Any]:
+    """Open an iOS backup (local or ssh://), decrypt metadata DBs in RAM/temp, and ingest."""
+    class_keys: dict[int, bytes] | None = None
+    try:
+        with open_transport(source_uri) as transport:
+            try:
+                manifest_bytes = transport.fetch_bytes("Manifest.plist")
+            except RuntimeError as exc:
+                raise FileNotFoundError(f"Manifest.plist not found at {source_uri}: {exc}") from exc
+            if not manifest_bytes:
+                raise ValueError("Manifest.plist is empty.")
+            manifest = plistlib.loads(manifest_bytes)
+            if not isinstance(manifest, dict):
+                raise ValueError("Invalid Manifest.plist format.")
+
+            info: dict[str, Any] = {}
+            try:
+                info_bytes = transport.fetch_bytes("Info.plist")
+                loaded_info = plistlib.loads(info_bytes)
+                if isinstance(loaded_info, dict):
+                    info = loaded_info
+            except Exception:
+                info = {}
+
+            raw_dev = info.get("Device Name")
+            device_name = str(raw_dev).strip() if raw_dev else None
+            snapshot_date: str | None = format_backup_timestamp(info.get("Last Backup Date"))
+            lockdown = manifest.get("Lockdown")
+            raw_udid = info.get("Unique Identifier") or (
+                lockdown.get("UniqueDeviceID") if isinstance(lockdown, dict) else None
+            )
+            udid = str(raw_udid).strip() if raw_udid else None
+
+            if udid and snapshot_date:
+                source_id = f"{udid[:12].lower()}-{snapshot_date}"
+            else:
+                source_id = f"src-{hashlib.sha256(source_uri.encode('utf-8')).hexdigest()[:10]}"
+
+            clean_label = label.strip() if label else ""
+            if clean_label:
+                final_label = clean_label
+            elif device_name and snapshot_date:
+                final_label = f"{device_name} ({snapshot_date})"
+            elif device_name:
+                final_label = device_name
+            else:
+                final_label = Path(source_uri.rstrip("/")).name or "iPhone Backup"
+
+            is_enc = bool(manifest.get("IsEncrypted"))
+            if is_enc:
+                if not password:
+                    raise ValueError("Backup password is required for encrypted backups.")
+                bag_blob = manifest.get("BackupKeyBag")
+                if not bag_blob:
+                    raise ValueError("Encrypted backup is missing BackupKeyBag in Manifest.plist.")
+                bag = KeyBag.parse(bag_blob)
+                try:
+                    class_keys = bag.unlock(password)
+                finally:
+                    del password
+            else:
+                del password
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_root = Path(tmpdir)
+                chmod_private(tmp_root, is_dir=True)
+
+                manifest_plist_path = tmp_root / "Manifest.plist"
+                manifest_plist_path.write_bytes(manifest_bytes)
+                chmod_private(manifest_plist_path)
+
+                manifest_db_path = tmp_root / "Manifest.db"
+                with manifest_db_path.open("wb") as m_out:
+                    chmod_private(manifest_db_path)
+                    try:
+                        stream_ctx = transport.open_stream("Manifest.db")
+                    except RuntimeError as exc:
+                        raise FileNotFoundError(f"Manifest.db not found at {source_uri}: {exc}") from exc
+                    with stream_ctx as m_src:
+                        if is_enc:
+                            mkey_raw = manifest.get("ManifestKey")
+                            if not mkey_raw:
+                                raise ValueError("Encrypted backup is missing ManifestKey in Manifest.plist.")
+                            assert class_keys is not None
+                            mkey = unwrap_file_key(mkey_raw, class_keys)
+                            decrypt_stream(
+                                m_src,
+                                m_out,
+                                key=mkey,
+                                strip_pkcs7=True,
+                                magic_prefix=SQLITE_MAGIC,
+                            )
+                        else:
+                            shutil.copyfileobj(m_src, m_out, 4 * 1024 * 1024)
+
+                wanted_specs = (
+                    ("chat", WA_SHARED_DOMAIN, "ChatStorage.sqlite", "ChatStorage.sqlite", True),
+                    ("contacts", WA_SHARED_DOMAIN, "ContactsV2.sqlite", "ContactsV2.sqlite", True),
+                    ("lid", WA_SHARED_DOMAIN, LID_REL_PATH, "LID.sqlite", True),
+                    ("addressbook", HOME_DOMAIN, ADDRESSBOOK_REL_PATH, "AddressBook.sqlitedb", True),
+                    ("shared_plist", WA_SHARED_DOMAIN, WA_SHARED_PLIST_REL, "WhatsApp.shared.plist", False),
+                )
+                found_by_bpath: dict[str, tuple[str, str, int, bytes, bool]] = {}
+                mconn = sqlite3.connect(f"file:{manifest_db_path}?mode=ro", uri=True)
+                try:
+                    for key_name, domain, rel_path, out_name, is_sqlite in wanted_specs:
+                        row = mconn.execute(
+                            "SELECT fileID, file FROM Files "
+                            "WHERE domain = ? AND relativePath = ? AND flags = 1 LIMIT 1",
+                            (domain, rel_path),
+                        ).fetchone()
+                        if row:
+                            fid, fblob = str(row[0]), bytes(row[1])
+                            size = int(parse_mbfile(fblob)["size"])
+                            found_by_bpath[_backup_rel_path(fid)] = (
+                                key_name,
+                                out_name,
+                                size,
+                                fblob,
+                                is_sqlite,
+                            )
+                finally:
+                    mconn.close()
+
+                if not any(v[0] == "chat" for v in found_by_bpath.values()):
+                    raise FileNotFoundError("ChatStorage.sqlite not found in backup Manifest.db.")
+
+                extracted: dict[str, Path] = {}
+                for b_rel, src, err in transport.iter_files(list(found_by_bpath.keys())):
+                    key_name, out_name, size, fblob, is_sqlite = found_by_bpath[b_rel]
+                    if err is not None or src is None:
+                        if key_name == "chat":
+                            raise FileNotFoundError(f"ChatStorage.sqlite missing from backup: {err or 'unavailable'}")
+                        continue
+                    out_path = tmp_root / out_name
+                    with out_path.open("wb") as out_fh:
+                        chmod_private(out_path)
+                        _write_backup_stream(
+                            src,
+                            out_fh,
+                            is_enc=is_enc,
+                            file_blob=fblob,
+                            expected_size=size,
+                            class_keys=class_keys,
+                            magic_prefix=SQLITE_MAGIC if is_sqlite else None,
+                        )
+                    extracted[key_name] = out_path
+
+                if "chat" not in extracted:
+                    raise FileNotFoundError("ChatStorage.sqlite could not be extracted from backup.")
+
+                stats = ingest_from_decrypted_files(
+                    vault_dir=vault_dir,
+                    source_id=source_id,
+                    label=final_label,
+                    source_uri=source_uri,
+                    chat_db_path=extracted["chat"],
+                    manifest_db_path=manifest_db_path,
+                    manifest_plist_path=manifest_plist_path,
+                    contacts_db_path=extracted.get("contacts"),
+                    addressbook_db_path=extracted.get("addressbook"),
+                    lid_db_path=extracted.get("lid"),
+                    device_name=device_name,
+                    device_udid=udid,
+                    snapshot_date=snapshot_date,
+                    shared_plist_path=extracted.get("shared_plist"),
+                )
+
+        res: dict[str, Any] = {
+            "source_id": source_id,
+            "label": final_label,
+            "device_name": device_name,
+            "device_udid": udid,
+            "snapshot_date": snapshot_date,
+            "stats": stats,
+        }
+        if auto_import_media and importer is not None:
+            keys_to_pass = class_keys
+            job_res = importer.start(
+                source_id=source_id,
+                scope="all",
+                pre_unlocked_keys=keys_to_pass,
+            )
+            class_keys = None
+            res["import_job"] = job_res
+        return res
+    finally:
+        if class_keys is not None:
+            class_keys.clear()
+
+
+class ImportManager:
+    """One-time encrypted backup media importer.
+
+    Passwords are used strictly inside start() to unwrap KeyBag class keys for a
+    single import job, and those keys are cleared in the worker's finally block.
+    """
+
+    def __init__(self, vault_dir: Path) -> None:
+        self.vault_dir = vault_dir
+        self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = {
+            "running": False,
+            "done_files": 0,
+            "total_files": 0,
+            "done_bytes": 0,
+            "total_bytes": 0,
+            "files_per_sec": 0.0,
+            "bytes_per_sec": 0.0,
+            "current_file": None,
+            "errors": [],
+            "message": "Idle",
+        }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def start(
+        self,
+        source_id: str,
+        password: str | None = None,
+        scope: str = "all",
+        chat_jid: str | None = None,
+        chat_jids: list[str] | None = None,
+        pre_unlocked_keys: dict[int, bytes] | None = None,
+    ) -> dict[str, Any]:
+        class_keys: dict[int, bytes] | None = pre_unlocked_keys
+        handed_to_thread = False
+        try:
+            if scope not in ("all", "chats", "chat"):
+                raise ValueError(f"Invalid scope: {scope}")
+            target_jids: list[str] = []
+            if scope == "chat":
+                if not chat_jid:
+                    raise ValueError("chat_jid is required when scope='chat'.")
+                target_jids = [chat_jid]
+            elif scope == "chats":
+                if not isinstance(chat_jids, list) or not chat_jids:
+                    raise ValueError("chat_jids is required when scope='chats'.")
+                target_jids = list(dict.fromkeys(str(j) for j in chat_jids if j))
+                if not target_jids:
+                    raise ValueError("chat_jids is required when scope='chats'.")
+
+            with self._lock:
+                if self._state["running"]:
+                    raise RuntimeError("An import job is already running.")
+
+            conn = connect_vault(self.vault_dir, readonly=True)
+            try:
+                src_row = conn.execute(
+                    "SELECT source_id, uri, is_encrypted, manifest_plist FROM sources WHERE source_id = ?",
+                    (source_id,),
+                ).fetchone()
+                if not src_row:
+                    raise LookupError(f"Source '{source_id}' not found.")
+
+                is_encrypted = bool(src_row["is_encrypted"])
+                source_uri = str(src_row["uri"])
+                manifest_blob = bytes(src_row["manifest_plist"]) if src_row["manifest_plist"] else None
+
+                if is_encrypted and class_keys is None:
+                    if not password:
+                        raise ValueError("Backup password is required to decrypt this source.")
+                    if not manifest_blob:
+                        raise ValueError("Source is missing Manifest.plist.")
+                    manifest = plistlib.loads(manifest_blob)
+                    bag = KeyBag.parse(manifest["BackupKeyBag"])
+                    try:
+                        class_keys = bag.unlock(password)  # Raises WrongPasswordError on bad password.
+                    finally:
+                        del password
+                else:
+                    del password
+
+                where = [
+                    "m.source_id = ?",
+                    "m.media_sha256 IS NULL",
+                    "m.media_rel_path IS NOT NULL",
+                ]
+                params: list[Any] = [source_id]
+                if target_jids:
+                    ph = ",".join("?" for _ in target_jids)
+                    where.append(f"m.chat_jid IN ({ph})")
+                    params.extend(target_jids)
+
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT
+                        m.source_id,
+                        m.media_rel_path,
+                        m.media_mime,
+                        bfi.file_id,
+                        bfi.size,
+                        bfi.file_blob
+                    FROM messages m
+                    JOIN chats c ON c.chat_jid = m.chat_jid
+                    JOIN backup_file_index bfi
+                        ON bfi.source_id = m.source_id
+                       AND bfi.domain = ?
+                       AND bfi.relative_path = m.media_rel_path
+                    WHERE {' AND '.join(where)}
+                    ORDER BY bfi.size ASC
+                    """,
+                    (WA_SHARED_DOMAIN, *params),
+                ).fetchall()
+
+                affected_jids = [
+                    r[0]
+                    for r in conn.execute(
+                        f"""
+                        SELECT DISTINCT m.chat_jid
+                        FROM messages m
+                        JOIN chats c ON c.chat_jid = m.chat_jid
+                        WHERE {' AND '.join(where)}
+                        """,
+                        params,
+                    ).fetchall()
+                ]
+
+                # Also include pending chat & member avatars for the selected scope.
+                av_where_chat = ["c.avatar_sha256 IS NULL", "c.avatar_rel_path IS NOT NULL"]
+                av_params_chat: list[Any] = [source_id, WA_SHARED_DOMAIN]
+                if target_jids:
+                    ph = ",".join("?" for _ in target_jids)
+                    av_where_chat.append(f"c.chat_jid IN ({ph})")
+                    av_params_chat.extend(target_jids)
+
+                avatar_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT
+                        bfi.source_id,
+                        c.avatar_rel_path AS media_rel_path,
+                        'image/jpeg' AS media_mime,
+                        bfi.file_id,
+                        bfi.size,
+                        bfi.file_blob,
+                        1 AS is_avatar
+                    FROM chats c
+                    JOIN backup_file_index bfi
+                        ON bfi.source_id = ?
+                       AND bfi.domain = ?
+                       AND bfi.relative_path = c.avatar_rel_path
+                    WHERE {' AND '.join(av_where_chat)}
+                    """,
+                    av_params_chat,
+                ).fetchall()
+
+                seen_rels = {r["media_rel_path"] for r in rows}
+                items = [dict(r) for r in rows]
+                for ar in avatar_rows:
+                    if ar["media_rel_path"] not in seen_rels:
+                        seen_rels.add(ar["media_rel_path"])
+                        items.append(dict(ar))
+            finally:
+                conn.close()
+
+            if not items:
+                return {
+                    "started": False,
+                    "message": "All media for this selection is already imported.",
+                    "total_files": 0,
+                    "total_bytes": 0,
+                }
+
+            total_bytes = sum(int(it["size"] or 0) for it in items)
+            self._cancel_event.clear()
+            with self._lock:
+                self._state = {
+                    "running": True,
+                    "done_files": 0,
+                    "total_files": len(items),
+                    "done_bytes": 0,
+                    "total_bytes": total_bytes,
+                    "files_per_sec": 0.0,
+                    "bytes_per_sec": 0.0,
+                    "current_file": None,
+                    "errors": [],
+                    "message": f"Importing {len(items):,} media files...",
+                }
+
+            self._thread = threading.Thread(
+                target=self._run,
+                args=(source_id, source_uri, is_encrypted, class_keys, items, affected_jids),
+                daemon=True,
+            )
+            self._thread.start()
+            handed_to_thread = True
+            return {
+                "started": True,
+                "total_files": len(items),
+                "total_bytes": total_bytes,
+            }
+        finally:
+            if not handed_to_thread and class_keys is not None:
+                class_keys.clear()
+
+    def _enrich_from_backup(
+        self,
+        vconn: sqlite3.Connection,
+        transport: Any,
+        source_id: str,
+        is_enc: bool,
+        class_keys: dict[int, bytes] | None,
+    ) -> None:
+        targets = (
+            (WA_SHARED_DOMAIN, LID_REL_PATH, "LID.sqlite"),
+            (HOME_DOMAIN, ADDRESSBOOK_REL_PATH, "AddressBook.sqlitedb"),
+        )
+        rows: dict[str, tuple[str, int, bytes]] = {}
+        for domain, rel_path, out_name in targets:
+            row = vconn.execute(
+                "SELECT file_id, size, file_blob FROM backup_file_index "
+                "WHERE source_id = ? AND domain = ? AND relative_path = ?",
+                (source_id, domain, rel_path),
+            ).fetchone()
+            if row:
+                rows[out_name] = (str(row["file_id"]), int(row["size"] or 0), bytes(row["file_blob"]))
+        if not rows:
+            return
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            chmod_private(tmp_root, is_dir=True)
+            extracted: dict[str, Path] = {}
+            by_bpath = {_backup_rel_path(fid): (out_name, size, fblob) for out_name, (fid, size, fblob) in rows.items()}
+            for b_rel, src, err in transport.iter_files(list(by_bpath.keys()), cancel_event=self._cancel_event):
+                out_name, size, fblob = by_bpath[b_rel]
+                if err is not None or src is None:
+                    raise FileNotFoundError(f"Failed to extract {out_name}: {err or 'missing'}")
+                out_path = tmp_root / out_name
+                with out_path.open("wb") as out_fh:
+                    chmod_private(out_path)
+                    _write_backup_stream(
+                        src,
+                        out_fh,
+                        is_enc=is_enc,
+                        file_blob=fblob,
+                        expected_size=size,
+                        class_keys=class_keys,
+                    )
+                extracted[out_name] = out_path
+
+            apply_contact_enrichment(
+                vconn,
+                lid_db_path=extracted.get("LID.sqlite"),
+                addressbook_db_path=extracted.get("AddressBook.sqlitedb"),
+            )
+
+    def _run(
+        self,
+        source_id: str,
+        uri: str,
+        is_enc: bool,
+        class_keys: dict[int, bytes] | None,
+        items: list[dict[str, Any]],
+        affected_jids: list[str],
+    ) -> None:
+        media_root = self.vault_dir / "media"
+        media_root.mkdir(parents=True, exist_ok=True)
+        chmod_private(media_root, is_dir=True)
+
+        touched_chats: set[str] = set(affected_jids)
+        done_files = 0
+        done_bytes = 0
+        errors: list[str] = []
+        start_t = time.monotonic()
+        last_commit_t = start_t
+        since_commit_files = 0
+        since_commit_bytes = 0
+
+        try:
+            with open_transport(uri) as transport:
+                vconn = connect_vault(self.vault_dir)
+                try:
+                    # Enrich contact names first so names appear immediately while media imports.
+                    try:
+                        self._enrich_from_backup(vconn, transport, source_id, is_enc, class_keys)
+                        vconn.commit()
+                    except Exception as exc:
+                        errors.append(f"contact enrichment: {exc}")
+
+                    for batch in _chunk_import_items(items):
+                        if self._cancel_event.is_set():
+                            break
+                        rel_by_backup_path = {_backup_rel_path(it["file_id"]): it for it in batch}
+                        for b_rel, src, stream_err in transport.iter_files(
+                            list(rel_by_backup_path.keys()),
+                            cancel_event=self._cancel_event,
+                        ):
+                            if self._cancel_event.is_set():
+                                break
+                            it = rel_by_backup_path[b_rel]
+                            rel = it["media_rel_path"]
+                            size = int(it["size"] or 0)
+                            with self._lock:
+                                self._state["current_file"] = Path(rel).name
+                            tmp_path = media_root / f".tmp_{os.getpid()}_{done_files}"
+                            try:
+                                if stream_err is not None or src is None:
+                                    raise OSError(stream_err or "Missing backup file stream")
+
+                                hasher = hashlib.sha256()
+
+                                class _HashingWriter:
+                                    def __init__(self, fh):
+                                        self._fh = fh
+
+                                    def write(self, data: bytes) -> int:
+                                        hasher.update(data)
+                                        return self._fh.write(data)
+
+                                with tmp_path.open("wb") as raw_out:
+                                    chmod_private(tmp_path)
+                                    writer = _HashingWriter(raw_out)
+                                    _write_backup_stream(
+                                        src,
+                                        writer,
+                                        is_enc=is_enc,
+                                        file_blob=it["file_blob"],
+                                        expected_size=size,
+                                        class_keys=class_keys,
+                                    )
+
+                                sha = hasher.hexdigest()
+                                ext = Path(rel).suffix.lower() or ".bin"
+                                shard_dir = media_root / sha[:2]
+                                shard_dir.mkdir(parents=True, exist_ok=True)
+                                chmod_private(shard_dir, is_dir=True)
+                                rel_disk = f"{sha[:2]}/{sha}{ext}"
+                                final_path = media_root / rel_disk
+                                if final_path.exists():
+                                    tmp_path.unlink(missing_ok=True)
+                                else:
+                                    os.replace(tmp_path, final_path)
+                                    chmod_private(final_path)
+
+                                mime = it["media_mime"] or _guess_mime(rel, None, 0)
+                                actual_size = final_path.stat().st_size
+                                vconn.execute(
+                                    """
+                                    INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path, source_id)
+                                    VALUES (?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT(sha256) DO NOTHING
+                                    """,
+                                    (sha, ext, mime, actual_size, rel_disk, source_id),
+                                )
+                                vconn.execute(
+                                    """
+                                    UPDATE messages
+                                    SET media_sha256 = ?, media_size = COALESCE(media_size, ?)
+                                    WHERE source_id = ? AND media_rel_path = ?
+                                    """,
+                                    (sha, actual_size, source_id, rel),
+                                )
+                                if rel.startswith("Media/Profile/"):
+                                    vconn.execute(
+                                        "UPDATE chats SET avatar_sha256 = ? WHERE avatar_rel_path = ?",
+                                        (sha, rel),
+                                    )
+                                    vconn.execute(
+                                        "UPDATE contacts SET avatar_sha256 = ? WHERE avatar_rel_path = ?",
+                                        (sha, rel),
+                                    )
+                                done_files += 1
+                                done_bytes += size
+                                since_commit_files += 1
+                                since_commit_bytes += size
+                                now = time.monotonic()
+                                if done_files % 500 == 0:
+                                    recompute_chat_stats(vconn, list(touched_chats))
+                                    vconn.commit()
+                                    last_commit_t = now
+                                    since_commit_files = 0
+                                    since_commit_bytes = 0
+                                elif (
+                                    since_commit_files >= _COMMIT_MAX_FILES
+                                    or since_commit_bytes >= _COMMIT_MAX_BYTES
+                                    or (now - last_commit_t) >= _COMMIT_MAX_SECS
+                                ):
+                                    vconn.commit()
+                                    last_commit_t = now
+                                    since_commit_files = 0
+                                    since_commit_bytes = 0
+                            except Exception as exc:
+                                tmp_path.unlink(missing_ok=True)
+                                errors.append(f"{Path(rel).name}: {exc}")
+                            finally:
+                                elapsed = max(1e-6, time.monotonic() - start_t)
+                                with self._lock:
+                                    self._state["done_files"] = done_files
+                                    self._state["done_bytes"] = done_bytes
+                                    self._state["files_per_sec"] = round(done_files / elapsed, 2)
+                                    self._state["bytes_per_sec"] = round(done_bytes / elapsed, 1)
+                                    self._state["errors"] = errors[-20:]
+
+                    if since_commit_files > 0:
+                        vconn.commit()
+
+                    recompute_chat_stats(vconn, list(touched_chats))
+                    vconn.commit()
+                finally:
+                    vconn.close()
+        except Exception as exc:
+            errors.append(str(exc))
+        finally:
+            if class_keys is not None:
+                class_keys.clear()
+            status_msg = (
+                "Cancelled"
+                if self._cancel_event.is_set()
+                else f"Done: {done_files:,} imported"
+                + (f", {len(errors)} error(s)" if errors else "")
+            )
+            with self._lock:
+                self._state["running"] = False
+                self._state["current_file"] = None
+                self._state["errors"] = errors[-20:]
+                self._state["message"] = status_msg
+
+
+def _normalize_watch_uri(uri: str) -> str:
+    if uri.startswith("ssh://"):
+        return uri.rstrip("/")
+    try:
+        return str(Path(uri).expanduser().resolve())
+    except OSError:
+        return uri.rstrip("/")
+
+
+def _extract_backup_info_fields(
+    manifest_bytes: bytes | None,
+    info_bytes: bytes | None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "is_encrypted": None,
+        "device_name": None,
+        "device_udid": None,
+        "snapshot_date": None,
+    }
+    manifest: dict[str, Any] = {}
+    if manifest_bytes:
+        try:
+            loaded = plistlib.loads(manifest_bytes)
+            if isinstance(loaded, dict):
+                manifest = loaded
+                meta["is_encrypted"] = bool(manifest.get("IsEncrypted"))
+        except Exception:
+            pass
+    info: dict[str, Any] = {}
+    if info_bytes:
+        try:
+            loaded_info = plistlib.loads(info_bytes)
+            if isinstance(loaded_info, dict):
+                info = loaded_info
+        except Exception:
+            pass
+    raw_dev = info.get("Device Name")
+    if raw_dev:
+        meta["device_name"] = str(raw_dev).strip() or None
+    lockdown = manifest.get("Lockdown")
+    raw_udid = info.get("Unique Identifier") or (
+        lockdown.get("UniqueDeviceID") if isinstance(lockdown, dict) else None
+    )
+    if raw_udid:
+        meta["device_udid"] = str(raw_udid).strip() or None
+    meta["snapshot_date"] = format_backup_timestamp(info.get("Last Backup Date"))
+    return meta
+
+
+def _inspect_local_backup_dir(bdir: Path) -> dict[str, Any]:
+    meta = read_backup_metadata(bdir)
+    out: dict[str, Any] = {
+        "is_encrypted": meta.get("is_encrypted"),
+        "device_name": meta.get("device_name"),
+        "device_udid": None,
+        "snapshot_date": meta.get("last_backup_date"),
+        "error": meta.get("error"),
+    }
+    manifest_p = bdir / "Manifest.plist"
+    info_p = bdir / "Info.plist"
+    try:
+        m_bytes = manifest_p.read_bytes() if manifest_p.is_file() else None
+        i_bytes = info_p.read_bytes() if info_p.is_file() else None
+        parsed = _extract_backup_info_fields(m_bytes, i_bytes)
+        for k in ("is_encrypted", "device_name", "device_udid", "snapshot_date"):
+            if parsed.get(k) is not None and out.get(k) is None:
+                out[k] = parsed[k]
+    except PermissionError:
+        out["error"] = "Permission denied"
+    except Exception as exc:
+        out["error"] = out.get("error") or str(exc)
+    return out
+
+
+def _inspect_ssh_backup_uri(uri: str) -> dict[str, Any]:
+    parsed = urlparse(uri)
+    host = parsed.netloc
+    remote_dir = unquote(parsed.path).rstrip("/")
+    if not host or not remote_dir:
+        return {"error": f"Invalid SSH backup URI: {uri!r}"}
+    m_path = shlex.quote(f"{remote_dir}/Manifest.plist")
+    i_path = shlex.quote(f"{remote_dir}/Info.plist")
+    base_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host]
+    try:
+        m_res = subprocess.run(
+            [*base_cmd, f"cat -- {m_path}"],
+            capture_output=True,
+            timeout=8,
+        )
+    except Exception as exc:
+        return {"error": str(exc)}
+    if m_res.returncode != 0 or not m_res.stdout:
+        err = m_res.stderr.decode("utf-8", errors="replace").strip() if m_res.stderr else ""
+        return {"error": err or f"Unreachable ({m_res.returncode})"}
+
+    i_bytes: bytes | None = None
+    try:
+        i_res = subprocess.run(
+            [*base_cmd, f"cat -- {i_path}"],
+            capture_output=True,
+            timeout=8,
+        )
+        if i_res.returncode == 0 and i_res.stdout:
+            i_bytes = i_res.stdout
+    except Exception:
+        pass
+    return _extract_backup_info_fields(m_res.stdout, i_bytes)
+
+
+def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
+    """Scan local MobileSync backups and watched paths, classifying status vs vault sources."""
+    db_path = vault_dir / "vault.sqlite"
+    sources_rows: list[dict[str, Any]] = []
+    watch_rows: list[dict[str, Any]] = []
+
+    if db_path.is_file():
+        conn = connect_vault(vault_dir, readonly=True)
+        try:
+            sources_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at FROM sources"
+                ).fetchall()
+            ]
+            watch_rows = [
+                dict(r)
+                for r in conn.execute("SELECT uri, label FROM watch_paths").fetchall()
+            ]
+        except sqlite3.OperationalError:
+            conn.close()
+            init_vault_db(vault_dir)
+            conn = connect_vault(vault_dir, readonly=True)
+            sources_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at FROM sources"
+                ).fetchall()
+            ]
+            watch_rows = [
+                dict(r)
+                for r in conn.execute("SELECT uri, label FROM watch_paths").fetchall()
+            ]
+        finally:
+            conn.close()
+
+    candidates: dict[str, dict[str, Any]] = {}
+
+    def _add_local_backup(bdir: Path, custom_label: str | None = None) -> None:
+        norm = _normalize_watch_uri(str(bdir))
+        if norm in candidates:
+            if custom_label and not candidates[norm].get("label"):
+                candidates[norm]["label"] = custom_label
+            return
+        meta = _inspect_local_backup_dir(bdir)
+        dev_name = meta.get("device_name")
+        snap_date = meta.get("snapshot_date")
+        fallback_lbl = f"{dev_name} ({snap_date})" if (dev_name and snap_date) else (dev_name or bdir.name)
+        candidates[norm] = {
+            "uri": norm,
+            "label": custom_label or fallback_lbl,
+            "device_name": dev_name,
+            "device_udid": meta.get("device_udid"),
+            "snapshot_date": snap_date,
+            "is_encrypted": meta.get("is_encrypted"),
+            "error": meta.get("error"),
+        }
+
+    for item in discover_local_backups():
+        p = Path(item["path"])
+        has_manifest = (p / "Manifest.plist").is_file()
+        if item.get("error") and not has_manifest:
+            continue
+        if not has_manifest and "is_encrypted" not in item:
+            continue
+        _add_local_backup(p)
+
+    for wp in watch_rows:
+        wp_uri = str(wp["uri"])
+        wp_label = wp.get("label")
+        if wp_uri.startswith("ssh://"):
+            norm = _normalize_watch_uri(wp_uri)
+            if norm in candidates:
+                continue
+            meta = _inspect_ssh_backup_uri(wp_uri)
+            dev_name = meta.get("device_name")
+            snap_date = meta.get("snapshot_date")
+            fallback_lbl = f"{dev_name} ({snap_date})" if (dev_name and snap_date) else (dev_name or Path(norm).name)
+            candidates[norm] = {
+                "uri": norm,
+                "label": wp_label or fallback_lbl,
+                "device_name": dev_name,
+                "device_udid": meta.get("device_udid"),
+                "snapshot_date": snap_date,
+                "is_encrypted": meta.get("is_encrypted"),
+                "error": meta.get("error"),
+            }
+            continue
+
+        p = Path(wp_uri).expanduser()
+        if not p.exists() or not p.is_dir():
+            norm = _normalize_watch_uri(wp_uri)
+            if norm not in candidates:
+                candidates[norm] = {
+                    "uri": norm,
+                    "label": wp_label or p.name,
+                    "device_name": None,
+                    "device_udid": None,
+                    "snapshot_date": None,
+                    "is_encrypted": None,
+                    "error": "Path unavailable",
+                }
+            continue
+
+        if (p / "Manifest.plist").is_file():
+            _add_local_backup(p, custom_label=wp_label)
+        else:
+            try:
+                children = sorted(p.iterdir(), key=lambda c: c.name.lower())
+            except PermissionError:
+                norm = _normalize_watch_uri(wp_uri)
+                if norm not in candidates:
+                    candidates[norm] = {
+                        "uri": norm,
+                        "label": wp_label or p.name,
+                        "device_name": None,
+                        "device_udid": None,
+                        "snapshot_date": None,
+                        "is_encrypted": None,
+                        "error": "Permission denied",
+                    }
+                continue
+            for child in children:
+                if child.is_dir() and (child / "Manifest.plist").is_file():
+                    _add_local_backup(child)
+
+    norm_sources = [
+        {
+            "source_id": s["source_id"],
+            "norm_uri": _normalize_watch_uri(str(s["uri"])),
+            "device_udid": s.get("device_udid"),
+            "snapshot_date": s.get("snapshot_date"),
+            "backup_fingerprint": s.get("backup_fingerprint"),
+        }
+        for s in sources_rows
+    ]
+
+    backups: list[dict[str, Any]] = []
+    unimported_count = 0
+    for cand in candidates.values():
+        err = cand.pop("error", None)
+        if err:
+            entry = {**cand, "status": "offline", "source_id": None, "error": err}
+            backups.append(entry)
+            continue
+
+        udid = cand.get("device_udid")
+        snap_date = cand.get("snapshot_date")
+        norm = cand["uri"]
+        fp = f"{udid}:{snap_date}" if (udid and snap_date) else f"{norm}:{snap_date or ''}"
+
+        matched_imported = None
+        for s in norm_sources:
+            if (
+                (udid and snap_date and s["device_udid"] == udid and s["snapshot_date"] == snap_date)
+                or (s["norm_uri"] == norm and s["snapshot_date"] == snap_date)
+                or (fp and s["backup_fingerprint"] == fp)
+            ):
+                matched_imported = s["source_id"]
+                break
+
+        if matched_imported is not None:
+            status = "imported"
+            matched_sid = matched_imported
+        else:
+            matched_updated = None
+            for s in norm_sources:
+                if (udid and s["device_udid"] == udid and snap_date != s["snapshot_date"]) or (
+                    s["norm_uri"] == norm and snap_date != s["snapshot_date"]
+                ):
+                    matched_updated = s["source_id"]
+                    break
+            if matched_updated is not None:
+                status = "updated_backup"
+                matched_sid = matched_updated
+                unimported_count += 1
+            else:
+                status = "new_backup"
+                matched_sid = None
+                unimported_count += 1
+
+        backups.append({**cand, "status": status, "source_id": matched_sid})
+
+    return {
+        "backups": backups,
+        "unimported_count": unimported_count,
+        "checked_at": dt.datetime.now(tz=dt.timezone.utc).isoformat(),
+    }

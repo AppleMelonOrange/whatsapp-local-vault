@@ -1,0 +1,1997 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+"""Local Safari-first HTTP server (127.0.0.1) for WhatsApp Vault."""
+
+from __future__ import annotations
+
+import datetime as dt
+import ipaddress
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from wa_vault.crypto import (
+    WrongPasswordError,
+    chmod_private,
+    discover_local_backups,
+    read_backup_metadata,
+)
+from wa_vault.ingest import (
+    WA_SHARED_DOMAIN,
+    AccountMismatchError,
+    ImportManager,
+    _is_protobuf_b64_blob,
+    check_watched_backups,
+    format_phone_from_jid,
+    get_vault_account_jid,
+    ingest_from_backup_uri,
+    query_storage_breakdown,
+)
+from wa_vault.locations import (
+    LocationRegistry,
+    MoveConflictError,
+    VaultMoveManager,
+    canonical_path,
+    inspect_location,
+    location_id_for_path,
+    summarize_accounts,
+)
+from wa_vault.schema import connect_vault
+
+def _resolve_web_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "wa_vault" / "web"
+        if bundled.exists():
+            return bundled
+    return Path(__file__).resolve().parent / "web"
+
+
+def find_ffmpeg() -> str | None:
+    """Locate ffmpeg from env override, PyInstaller bundle paths, PATH, or Homebrew."""
+    env_override = os.environ.get("WA_VAULT_FFMPEG", "").strip()
+    if env_override:
+        p = Path(env_override).expanduser()
+        if p.is_file():
+            return str(p)
+        resolved = shutil.which(env_override)
+        if resolved:
+            return resolved
+
+    bundle_candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundle_candidates.append(Path(meipass) / "bin" / "ffmpeg")
+    exe = Path(sys.executable).resolve()
+    bundle_candidates.append(exe.parent / "ffmpeg")
+    bundle_candidates.append(exe.parent.parent / "Resources" / "bin" / "ffmpeg")
+    for candidate in bundle_candidates:
+        if candidate.is_file():
+            return str(candidate)
+
+    which_ffmpeg = shutil.which("ffmpeg")
+    if which_ffmpeg:
+        return which_ffmpeg
+
+    for fixed in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if Path(fixed).is_file():
+            return fixed
+    return None
+
+
+_IFCONFIG_INET_RE = re.compile(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\b")
+_RFC1918_NETWORKS = (
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+)
+
+
+def _ip_sort_key(ip_str: str) -> tuple[int, tuple[int, ...]]:
+    addr = ipaddress.IPv4Address(ip_str)
+    tier = 0 if any(addr in net for net in _RFC1918_NETWORKS) else 1
+    return (tier, tuple(int(part) for part in ip_str.split(".")))
+
+
+def _valid_lan_or_vpn_ipv4(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    return not (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+    )
+
+
+def discover_network_ips() -> list[str]:
+    """Discover non-loopback, non-link-local IPv4 addresses (LAN + VPN/utun) via stdlib."""
+    found: set[str] = set()
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if _valid_lan_or_vpn_ipv4(ip):
+                found.add(ip)
+    except OSError:
+        pass
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("10.255.255.255", 1))
+            ip = sock.getsockname()[0]
+            if _valid_lan_or_vpn_ipv4(ip):
+                found.add(ip)
+    except OSError:
+        pass
+
+    if os.name == "posix":
+        ifconfig_bin = shutil.which("ifconfig") or (
+            "/sbin/ifconfig" if Path("/sbin/ifconfig").is_file() else None
+        )
+        if ifconfig_bin:
+            try:
+                res = subprocess.run(
+                    [ifconfig_bin],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if res.returncode == 0:
+                    for match in _IFCONFIG_INET_RE.finditer(res.stdout):
+                        ip = match.group(1)
+                        if _valid_lan_or_vpn_ipv4(ip):
+                            found.add(ip)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    return sorted(found, key=_ip_sort_key)
+
+
+WEB_DIR = _resolve_web_dir()
+SECONDS_PER_MONTH = 30.4375 * 86400
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_URL_RE = re.compile(r'https?://[^\s<>"]+')
+_EMPTY_STORAGE = {
+    "vault_only_count": 0,
+    "vault_only_bytes": 0,
+    "overlap_count": 0,
+    "overlap_bytes": 0,
+    "new_on_iphone_count": 0,
+    "new_on_iphone_bytes": 0,
+    "on_computer_count": 0,
+    "on_computer_bytes": 0,
+    "on_iphone_count": 0,
+    "on_iphone_bytes": 0,
+    "safe_to_clear_chats": 0,
+    "needs_import_chats": 0,
+    "vault_only_chats": 0,
+    "text_only_chats": 0,
+}
+_IDLE_IMPORT_STATUS = {
+    "running": False,
+    "done_files": 0,
+    "total_files": 0,
+    "done_bytes": 0,
+    "total_bytes": 0,
+    "files_per_sec": 0.0,
+    "bytes_per_sec": 0.0,
+    "current_file": None,
+    "errors": [],
+    "message": "Idle",
+}
+_LINKS_WHERE = (
+    "(link_title IS NOT NULL OR text LIKE '%http://%' OR text LIKE '%https://%' "
+    "OR caption LIKE '%http://%' OR caption LIKE '%https://%')"
+)
+# Structural SSOT: only files actually present in Vault or Backup count in Media/Docs galleries (matching WhatsApp).
+_HAS_MEDIA_FILE = "(media_sha256 IS NOT NULL OR media_rel_path IS NOT NULL)"
+
+
+def _attach_storage_breakdown(
+    chat: dict[str, Any], breakdown_map: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    b = breakdown_map.get(chat["chat_jid"])
+    if b:
+        chat.update(b)
+    else:
+        chat.update(
+            {
+                "vault_only_count": 0,
+                "vault_only_bytes": 0,
+                "overlap_count": 0,
+                "overlap_bytes": 0,
+                "new_on_iphone_count": 0,
+                "new_on_iphone_bytes": 0,
+                "on_computer_count": 0,
+                "on_computer_bytes": 0,
+                "on_iphone_count": 0,
+                "on_iphone_bytes": 0,
+                "storage_status": "text_only",
+            }
+        )
+    return chat
+
+
+def _resolve_person_name(
+    display_name: str | None,
+    push_name: str | None,
+    phone_number: str | None,
+    jid: str | None,
+) -> str:
+    """Resolve a human-readable person name, never returning raw @lid/@s.whatsapp.net JIDs or protobuf blobs."""
+    def _clean(val: str | None) -> str | None:
+        if not val:
+            return None
+        s = str(val).strip()
+        if (
+            not s
+            or s.endswith(("@lid", "@s.whatsapp.net", "@g.us"))
+            or _is_protobuf_b64_blob(s)
+        ):
+            return None
+        return s
+
+    dn = _clean(display_name)
+    if dn:
+        return dn
+    pn = _clean(push_name)
+    if pn:
+        return pn if pn.startswith("~") else f"~{pn}"
+    ph = _clean(phone_number)
+    if ph:
+        return ph
+    if jid:
+        formatted = format_phone_from_jid(str(jid))
+        if formatted:
+            return formatted
+    return "WhatsApp Member"
+
+
+def _resolve_message_sender_name(row: dict[str, Any]) -> str:
+    """Resolve a message's sender_name, always preferring joined contacts over m.sender_name."""
+    if row.get("is_from_me"):
+        return "You"
+    if row.get("sc_jid") is not None:
+        return _resolve_person_name(
+            row.get("sc_display_name"),
+            row.get("sc_push_name"),
+            row.get("sc_phone_number"),
+            row.get("sender_jid"),
+        )
+    raw_sn = row.get("sender_name")
+    if raw_sn:
+        s = str(raw_sn).strip()
+        if (
+            s
+            and not s.endswith(("@lid", "@s.whatsapp.net", "@g.us"))
+            and not _is_protobuf_b64_blob(s)
+        ):
+            return s
+    return _resolve_person_name(None, None, None, row.get("sender_jid"))
+
+
+def _format_last_message_preview(row: dict[str, Any], chat_type: str) -> str:
+    msg_type = int(row.get("msg_type") or 0)
+    text = (row.get("text") or "").strip().replace("\n", " ")
+    caption = (row.get("caption") or "").strip().replace("\n", " ")
+    filename = row.get("media_filename") or ""
+    if msg_type == 46:
+        body = f"📊 {text}" if text else "📊 Poll"
+    elif text:
+        body = text
+    elif msg_type == 1:
+        body = f"Photo: {caption}" if caption else "Photo"
+    elif msg_type == 2:
+        body = f"Video: {caption}" if caption else "Video"
+    elif msg_type == 11:
+        body = f"GIF: {caption}" if caption else "GIF"
+    elif msg_type == 3:
+        body = "Voice message"
+    elif msg_type == 4:
+        body = "Contact"
+    elif msg_type == 5:
+        body = "Location"
+    elif msg_type == 8:
+        body = f"Document: {filename}" if filename else "Document"
+    elif msg_type == 14:
+        body = "Message deleted"
+    elif msg_type == 15:
+        body = "Sticker"
+    elif msg_type == 38:
+        body = "View-once photo"
+    elif msg_type == 59:
+        body = "Call"
+    elif msg_type == 66:
+        body = "Poll"
+    else:
+        body = caption
+    if not body:
+        return ""
+    if len(body) > 100:
+        body = body[:97] + "..."
+    if row.get("is_from_me"):
+        return f"You: {body}"
+    if chat_type == "group" and (
+        row.get("sender_name") or row.get("sc_jid") is not None or row.get("sender_jid")
+    ):
+        sn = _resolve_message_sender_name(row)
+        return f"{sn}: {body}"
+    return body
+
+
+def _fts_escape_query(raw: str) -> str:
+    tokens = [t.strip() for t in raw.split() if t.strip()]
+    if not tokens:
+        return ""
+    return " ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)
+
+
+def _format_bytes(num_bytes: int) -> str:
+    val = float(num_bytes or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _format_date(ts: float | None) -> str:
+    if ts is None:
+        return "-"
+    try:
+        return dt.datetime.fromtimestamp(float(ts), tz=dt.timezone.utc).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return "-"
+
+
+class VaultApp:
+    """Shared in-process state for HTTP handlers."""
+
+    def __init__(
+        self,
+        vault_dir: Path | None = None,
+        *,
+        registry_path: Path | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.registry = LocationRegistry(
+            registry_path=registry_path,
+            initial_locations=[vault_dir] if vault_dir is not None else None,
+            active_location=vault_dir,
+        )
+        self._importers: dict[str, ImportManager] = {}
+        self.mover = VaultMoveManager()
+        self._transcode_lock = threading.Lock()
+
+    @property
+    def vault_dir(self) -> Path | None:
+        return self.registry.active_path()
+
+    def get_importer(self, vault_dir: Path | None = None) -> ImportManager | None:
+        target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target is None:
+            return None
+        key = str(target)
+        with self._lock:
+            imp = self._importers.get(key)
+            if imp is None:
+                imp = ImportManager(target)
+                self._importers[key] = imp
+            return imp
+
+    @property
+    def importer(self) -> ImportManager | None:
+        return self.get_importer(self.vault_dir)
+
+    def resolve_vault_dir(self, vault_id: str | None = None) -> Path | None:
+        if vault_id:
+            found = self.registry.resolve_id(vault_id)
+            if found is None:
+                raise LookupError(f"Unknown vault location id: {vault_id}")
+            return found
+        return self.vault_dir
+
+    def is_vault_busy(self, path: Path) -> bool:
+        key = str(canonical_path(path))
+        with self._lock:
+            imp = self._importers.get(key)
+        return bool(imp is not None and imp.status().get("running"))
+
+    def list_inspected_locations(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        active = self.registry.active_path()
+        locs = [inspect_location(p, active_path=active) for p in self.registry.list_paths()]
+        return locs, summarize_accounts(locs)
+
+    def cancel_all(self) -> None:
+        self.mover.cancel()
+        with self._lock:
+            importers = list(self._importers.values())
+        for imp in importers:
+            imp.cancel()
+
+    def ensure_m4a_compat(
+        self, sha256: str, src_path: Path, vault_dir: Path | None = None
+    ) -> Path | None:
+        """Transcode Ogg Opus voice notes to cached M4A for native Safari playback."""
+        target_vault = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target_vault is None:
+            return None
+        cache_dir = target_vault / "media_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        chmod_private(cache_dir, is_dir=True)
+        out_path = cache_dir / f"{sha256}.m4a"
+        if out_path.exists() and out_path.stat().st_size > 0:
+            return out_path
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            return None
+        with self._transcode_lock:
+            if out_path.exists() and out_path.stat().st_size > 0:
+                return out_path
+            tmp = cache_dir / f".tmp_{sha256}.m4a"
+            res = subprocess.run(
+                [ffmpeg, "-y", "-loglevel", "error", "-i", str(src_path), "-c:a", "aac", "-b:a", "64k", str(tmp)],
+                capture_output=True,
+            )
+            if res.returncode != 0 or not tmp.exists():
+                tmp.unlink(missing_ok=True)
+                return None
+            chmod_private(tmp)
+            tmp.replace(out_path)
+            return out_path
+
+
+def _make_handler(app: VaultApp):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            # Never log request bodies (passwords) or noisy static polling.
+            return
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            body = self.rfile.read(length)
+            return json.loads(body.decode("utf-8"))
+
+        def _serve_file_with_range(
+            self, path: Path, mime: str, download_name: str | None = None
+        ) -> None:
+            if not path.exists():
+                self._send_json({"error": "File not found"}, 404)
+                return
+            total = path.stat().st_size
+            range_hdr = self.headers.get("Range")
+            start = 0
+            end = total - 1
+            status = 200
+
+            if range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr[6:].split(",", 1)[0].strip()
+                if "-" in spec:
+                    s_str, e_str = spec.split("-", 1)
+                    try:
+                        if s_str == "" and e_str:
+                            suffix = int(e_str)
+                            start = max(0, total - suffix)
+                        else:
+                            start = int(s_str) if s_str else 0
+                            end = int(e_str) if e_str else total - 1
+                        if start >= total or start > end:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{total}")
+                            self.end_headers()
+                            return
+                        end = min(end, total - 1)
+                        status = 206
+                    except ValueError:
+                        pass
+
+            length = max(0, end - start + 1) if total > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            if download_name:
+                safe_name = download_name.replace('"', "")
+                self.send_header("Content-Disposition", f'inline; filename="{safe_name}"')
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.end_headers()
+
+            if length == 0:
+                return
+            with path.open("rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except BrokenPipeError:
+                        break
+                    remaining -= len(chunk)
+
+        def _resolve_vdir(self, qs: dict[str, list[str]]) -> tuple[Path | None, bool]:
+            vault_id = (
+                qs.get("vault", [""])[0] or self.headers.get("X-Vault-Id") or ""
+            ).strip() or None
+            try:
+                return app.resolve_vault_dir(vault_id), True
+            except LookupError as exc:
+                self._send_json({"error": str(exc)}, 404)
+                return None, False
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+
+            if path == "/api/locations":
+                return self._handle_locations()
+            if path == "/api/network":
+                return self._handle_network()
+            if path == "/api/locations/move/status":
+                return self._send_json(app.mover.status())
+            if path == "/api/status":
+                return self._handle_status(qs)
+            if path == "/api/sources":
+                return self._handle_sources(qs)
+            if path == "/api/backups/check":
+                return self._handle_backups_check(qs)
+            if path == "/api/fs/list":
+                return self._handle_fs_list(qs)
+            if path == "/api/import/status":
+                return self._handle_import_status(qs)
+            if path == "/api/chats":
+                return self._handle_list_chats(qs)
+            if path.startswith("/api/chats/") and path.endswith("/info"):
+                jid = unquote(path[len("/api/chats/") : -len("/info")])
+                return self._handle_chat_info(jid, qs)
+            if path.startswith("/api/chats/") and path.endswith("/media"):
+                jid = unquote(path[len("/api/chats/") : -len("/media")])
+                return self._handle_chat_media(jid, qs)
+            if path.startswith("/api/chats/") and path.endswith("/starred"):
+                jid = unquote(path[len("/api/chats/") : -len("/starred")])
+                return self._handle_chat_starred(jid, qs)
+            if path.startswith("/api/chats/") and path.endswith("/messages"):
+                jid = unquote(path[len("/api/chats/") : -len("/messages")])
+                return self._handle_get_messages(jid, qs)
+            if path == "/api/search":
+                return self._handle_search(qs)
+            if path == "/api/export/cleanup-checklist":
+                return self._handle_export_checklist(qs)
+            if path.startswith("/media/"):
+                sha = path[len("/media/") :].split(".", 1)[0]
+                return self._handle_media(sha, qs)
+
+            # Static web UI assets.
+            rel = "index.html" if path in ("/", "") else path.lstrip("/")
+            if ".." in rel:
+                return self._send_json({"error": "Forbidden"}, 403)
+            target = (WEB_DIR / rel).resolve()
+            if not str(target).startswith(str(WEB_DIR.resolve())) or not target.is_file():
+                target = WEB_DIR / "index.html"
+            static_mimes = {
+                ".html": "text/html",
+                ".css": "text/css",
+                ".js": "application/javascript",
+                ".json": "application/json",
+                ".svg": "image/svg+xml",
+                ".png": "image/png",
+            }
+            if target.name == "manifest.json":
+                mime = "application/manifest+json"
+            else:
+                mime = static_mimes.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0]
+            raw = target.read_bytes()
+            self.send_response(200)
+            needs_utf8 = (mime or "").startswith(("text/", "application/javascript", "application/json", "application/manifest+json"))
+            self.send_header("Content-Type", f"{mime or 'application/octet-stream'}" + ("; charset=utf-8" if needs_utf8 else ""))
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+
+            if path == "/api/locations/add":
+                return self._handle_locations_add()
+            if path == "/api/locations/select":
+                return self._handle_locations_select()
+            if path == "/api/locations/remove":
+                return self._handle_locations_remove()
+            if path == "/api/locations/move":
+                return self._handle_locations_move()
+            if path == "/api/locations/move/cancel":
+                app.mover.cancel()
+                return self._send_json({"ok": True})
+            if path == "/api/fs/mkdir":
+                return self._handle_fs_mkdir()
+            if path == "/api/import":
+                return self._handle_import_start(qs)
+            if path == "/api/sources/add":
+                return self._handle_sources_add(qs)
+            if path == "/api/import/cancel":
+                return self._handle_import_cancel(qs)
+            return self._send_json({"error": "Not found"}, 404)
+
+        def _resolve_registered_target(self, body: dict[str, Any]) -> tuple[Path | None, bool]:
+            raw_id = (body.get("id") or "").strip()
+            raw_path = (body.get("path") or "").strip()
+            if raw_id:
+                target = app.registry.resolve_id(raw_id)
+                if target is None:
+                    self._send_json({"error": f"Unknown location id: {raw_id}"}, 404)
+                    return None, False
+                return target, True
+            if raw_path:
+                target = canonical_path(raw_path)
+                if target not in app.registry.list_paths():
+                    self._send_json({"error": f"Location is not registered: {target}"}, 404)
+                    return None, False
+                return target, True
+            self._send_json({"error": "id or path is required."}, 400)
+            return None, False
+
+        def _handle_network(self) -> None:
+            addr = self.server.server_address
+            host = str(addr[0])
+            port = int(addr[1])
+            self._send_json(
+                {
+                    "bind_host": host,
+                    "port": port,
+                    "network_enabled": host in ("0.0.0.0", "::", ""),
+                    "local_url": f"http://127.0.0.1:{port}",
+                    "lan_urls": [f"http://{ip}:{port}" for ip in discover_network_ips()],
+                    "ffmpeg_available": bool(find_ffmpeg()),
+                }
+            )
+
+        def _handle_locations(self) -> None:
+            locs, accts = app.list_inspected_locations()
+            active = app.registry.active_path()
+            self._send_json(
+                {
+                    "active_location": str(active) if active is not None else None,
+                    "active_location_id": location_id_for_path(active) if active is not None else None,
+                    "locations": locs,
+                    "accounts": accts,
+                    "move": app.mover.status(),
+                }
+            )
+
+        def _handle_locations_add(self) -> None:
+            body = self._read_json()
+            raw_path = (body.get("path") or "").strip()
+            if not raw_path:
+                return self._send_json({"error": "path is required."}, 400)
+            create_if_missing = bool(body.get("create_if_missing", True))
+            set_active = bool(body.get("set_active", True))
+            target = canonical_path(raw_path)
+            if target.exists() and not target.is_dir():
+                return self._send_json({"error": f"Path exists and is not a directory: {target}"}, 400)
+            if not target.exists():
+                if not create_if_missing:
+                    return self._send_json({"error": f"Directory does not exist: {target}"}, 400)
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                    chmod_private(target, is_dir=True)
+                except OSError as exc:
+                    return self._send_json({"error": str(exc)}, 400)
+            added = app.registry.add(target, set_active=set_active)
+            locs, accts = app.list_inspected_locations()
+            active = app.registry.active_path()
+            loc_id = location_id_for_path(added)
+            loc_info = next((l for l in locs if l["id"] == loc_id), inspect_location(added, active_path=active))
+            self._send_json(
+                {
+                    "ok": True,
+                    "location": loc_info,
+                    "locations": locs,
+                    "accounts": accts,
+                }
+            )
+
+        def _handle_locations_select(self) -> None:
+            body = self._read_json()
+            target, ok = self._resolve_registered_target(body)
+            if not ok or target is None:
+                return
+            selected = app.registry.select(target)
+            locs, _ = app.list_inspected_locations()
+            loc_id = location_id_for_path(selected)
+            loc_info = next((l for l in locs if l["id"] == loc_id), inspect_location(selected, active_path=selected))
+            self._send_json(
+                {
+                    "ok": True,
+                    "active_location": str(selected),
+                    "location": loc_info,
+                }
+            )
+
+        def _handle_locations_remove(self) -> None:
+            body = self._read_json()
+            target, ok = self._resolve_registered_target(body)
+            if not ok or target is None:
+                return
+            if app.is_vault_busy(target) or app.mover.is_busy(target):
+                return self._send_json({"error": "Location is currently busy with an active job."}, 409)
+            new_active = app.registry.remove(target)
+            locs, accts = app.list_inspected_locations()
+            self._send_json(
+                {
+                    "ok": True,
+                    "active_location": str(new_active) if new_active is not None else None,
+                    "locations": locs,
+                    "accounts": accts,
+                }
+            )
+
+        def _handle_locations_move(self) -> None:
+            body = self._read_json()
+            src_id = (body.get("source_id") or "").strip()
+            src_path = (body.get("source_path") or "").strip()
+            dest_raw = (body.get("dest_path") or "").strip()
+            if not dest_raw:
+                return self._send_json({"error": "dest_path is required."}, 400)
+            if src_id:
+                source_dir = app.registry.resolve_id(src_id)
+                if source_dir is None:
+                    return self._send_json({"error": f"Unknown source_id: {src_id}"}, 404)
+            elif src_path:
+                source_dir = canonical_path(src_path)
+            else:
+                source_dir = app.vault_dir
+                if source_dir is None:
+                    return self._send_json({"error": "No active vault location to move."}, 400)
+
+            merge = bool(body.get("merge", False))
+            remove_source = bool(body.get("remove_source", True))
+            force_copy = bool(body.get("force_copy", False))
+            try:
+                move_status = app.mover.start(
+                    source_dir,
+                    Path(dest_raw),
+                    registry=app.registry,
+                    merge=merge,
+                    remove_source=remove_source,
+                    check_busy_fn=app.is_vault_busy,
+                    force_copy=force_copy,
+                )
+            except MoveConflictError as exc:
+                payload = {"error": str(exc), **exc.payload}
+                return self._send_json(payload, 409)
+            except (ValueError, PermissionError) as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            self._send_json({"ok": True, "move": move_status})
+
+        def _handle_fs_mkdir(self) -> None:
+            body = self._read_json()
+            parent_raw = (body.get("parent") or "").strip()
+            name_raw = body.get("name")
+            if not parent_raw:
+                return self._send_json({"error": "parent is required."}, 400)
+            if not isinstance(name_raw, str):
+                return self._send_json({"error": "name is required."}, 400)
+            name = name_raw.strip()
+            if (
+                not name
+                or name in (".", "..")
+                or "/" in name_raw
+                or "\\" in name_raw
+                or "\x00" in name_raw
+                or ".." in name_raw
+            ):
+                return self._send_json({"error": "Invalid directory name."}, 400)
+            parent = canonical_path(parent_raw)
+            if not parent.is_dir():
+                return self._send_json({"error": f"Parent directory not found: {parent}"}, 400)
+            new_dir = parent / name
+            try:
+                new_dir.mkdir(parents=False, exist_ok=True)
+                chmod_private(new_dir, is_dir=True)
+            except OSError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            self._send_json({"ok": True, "path": str(new_dir)})
+
+        def _handle_status(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            locs, accts = app.list_inspected_locations()
+            active = app.registry.active_path()
+            active_id = location_id_for_path(active) if active is not None else None
+            imp = app.get_importer(vdir)
+            imp_status = imp.status() if imp is not None else dict(_IDLE_IMPORT_STATUS)
+            move_status = app.mover.status()
+
+            if vdir is None or not vdir.is_dir() or not (vdir / "vault.sqlite").is_file():
+                return self._send_json(
+                    {
+                        "ok": True,
+                        "needs_location": vdir is None,
+                        "vault_online": bool(vdir is not None and vdir.is_dir()),
+                        "vault_has_data": False,
+                        "vault_dir": str(vdir) if vdir is not None else None,
+                        "active_location_id": active_id,
+                        "locations_count": len(locs),
+                        "accounts_count": len(accts),
+                        "account_jid": None,
+                        "account_phone": None,
+                        "chats": 0,
+                        "messages": 0,
+                        "storage": dict(_EMPTY_STORAGE),
+                        "latest_backup": None,
+                        "import": imp_status,
+                        "move": move_status,
+                    }
+                )
+
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                totals = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS chats,
+                        COALESCE(SUM(message_count), 0) AS messages
+                    FROM chats
+                    """
+                ).fetchone()
+                sources_count = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
+                latest_backup, _, vault_totals = query_storage_breakdown(conn)
+                acct_jid = get_vault_account_jid(conn)
+            finally:
+                conn.close()
+
+            chat_count = int(totals["chats"] or 0)
+            self._send_json(
+                {
+                    "ok": True,
+                    "needs_location": False,
+                    "vault_online": True,
+                    "vault_has_data": (chat_count > 0 or sources_count > 0),
+                    "vault_dir": str(vdir),
+                    "active_location_id": active_id,
+                    "locations_count": len(locs),
+                    "accounts_count": len(accts),
+                    "account_jid": acct_jid,
+                    "account_phone": format_phone_from_jid(acct_jid),
+                    "chats": chat_count,
+                    "messages": totals["messages"],
+                    "storage": vault_totals,
+                    "latest_backup": latest_backup,
+                    "import": imp_status,
+                    "move": move_status,
+                }
+            )
+
+        def _handle_backups_check(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json(
+                    {
+                        "backups": [],
+                        "unimported_count": 0,
+                        "checked_at": dt.datetime.now(tz=dt.timezone.utc).isoformat(),
+                    }
+                )
+            self._send_json(check_watched_backups(vdir))
+
+        def _handle_import_status(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            imp = app.get_importer(vdir)
+            self._send_json(imp.status() if imp is not None else dict(_IDLE_IMPORT_STATUS))
+
+        def _handle_import_cancel(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            imp = app.get_importer(vdir)
+            if imp is not None:
+                imp.cancel()
+            self._send_json({"ok": True})
+
+        def _handle_sources(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json(
+                    {
+                        "vault_account_phone": None,
+                        "sources": [],
+                        "discovered_local": discover_local_backups(),
+                        "needs_location": vdir is None,
+                    }
+                )
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                vault_acct_jid = get_vault_account_jid(conn)
+                src_rows = conn.execute(
+                    """
+                    SELECT source_id, label, source_type, uri, is_encrypted,
+                           device_name, device_udid, snapshot_date, account_jid, ingested_at
+                    FROM sources
+                    ORDER BY ingested_at DESC
+                    """
+                ).fetchall()
+                msg_counts = dict(
+                    conn.execute(
+                        "SELECT source_id, COUNT(*) FROM messages WHERE source_id IS NOT NULL GROUP BY source_id"
+                    ).fetchall()
+                )
+                idx_counts = dict(
+                    conn.execute(
+                        "SELECT source_id, COUNT(*) FROM backup_file_index GROUP BY source_id"
+                    ).fetchall()
+                )
+
+                sources = []
+                for r in src_rows:
+                    d = dict(r)
+                    sid = d["source_id"]
+                    d["account_phone"] = format_phone_from_jid(d.get("account_jid"))
+                    d["is_encrypted"] = bool(d["is_encrypted"])
+                    d["message_count"] = int(msg_counts.get(sid, 0))
+                    d["indexed_files"] = int(idx_counts.get(sid, 0))
+
+                    # Fast non-correlated JOIN matching ImportManager's exact pending file set (SSOT).
+                    pend_row = conn.execute(
+                        """
+                        SELECT COUNT(*), COALESCE(SUM(b.size), 0)
+                        FROM backup_file_index b
+                        JOIN (
+                            SELECT DISTINCT media_rel_path AS rel
+                            FROM messages
+                            WHERE source_id = ? AND media_rel_path IS NOT NULL AND media_sha256 IS NULL
+                            UNION
+                            SELECT DISTINCT avatar_rel_path AS rel
+                            FROM chats
+                            WHERE avatar_rel_path IS NOT NULL AND avatar_sha256 IS NULL
+                        ) p ON p.rel = b.relative_path
+                        WHERE b.source_id = ? AND b.domain = ?
+                        """,
+                        (sid, sid, WA_SHARED_DOMAIN),
+                    ).fetchone()
+                    d["pending_media_files"] = int(pend_row[0] or 0)
+                    d["pending_media_bytes"] = int(pend_row[1] or 0)
+                    sources.append(d)
+            finally:
+                conn.close()
+
+            self._send_json(
+                {
+                    "vault_account_phone": format_phone_from_jid(vault_acct_jid),
+                    "sources": sources,
+                    "discovered_local": discover_local_backups(),
+                }
+            )
+
+        def _handle_fs_list(self, qs: dict[str, list[str]]) -> None:
+            raw_path = (qs.get("path", [""])[0] or "").strip()
+            target = Path(raw_path).expanduser().resolve() if raw_path else Path.home().resolve()
+            if not target.is_dir():
+                return self._send_json({"error": f"Directory not found: {target}"}, 400)
+
+            mobilesync_dir = (
+                Path.home() / "Library" / "Application Support" / "MobileSync" / "Backup"
+            ).resolve()
+            quick_candidates = [
+                ("MobileSync Backups", Path.home() / "Library" / "Application Support" / "MobileSync" / "Backup"),
+                ("Mounted Volumes", Path("/Volumes")),
+                ("Home", Path.home()),
+            ]
+            quick_roots = [
+                {"label": lbl, "path": str(p.resolve())}
+                for lbl, p in quick_candidates
+                if p.is_dir()
+            ]
+
+            in_mobilesync = target == mobilesync_dir or mobilesync_dir in target.parents
+            is_backup = (target / "Manifest.plist").is_file() and (target / "Manifest.db").is_file()
+
+            entries: list[dict[str, Any]] = []
+            try:
+                children = sorted(target.iterdir(), key=lambda p: p.name.lower())
+            except PermissionError:
+                return self._send_json({"error": f"Permission denied: {target}"}, 403)
+
+            for child in children:
+                if not child.is_dir():
+                    continue
+                if child.name.startswith(".") and not in_mobilesync:
+                    continue
+                child_is_backup = (
+                    (child / "Manifest.plist").is_file() and (child / "Manifest.db").is_file()
+                )
+                entry: dict[str, Any] = {
+                    "name": child.name,
+                    "path": str(child),
+                    "is_backup": child_is_backup,
+                }
+                if child_is_backup:
+                    meta = read_backup_metadata(child)
+                    for k in ("device_name", "is_encrypted", "last_backup_date"):
+                        if k in meta:
+                            entry[k] = meta[k]
+                entries.append(entry)
+
+            parent_str = str(target.parent) if target.parent != target else None
+            self._send_json(
+                {
+                    "path": str(target),
+                    "parent": parent_str,
+                    "is_backup": is_backup,
+                    "quick_roots": quick_roots,
+                    "entries": entries,
+                }
+            )
+
+        def _handle_sources_add(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No active vault location selected."}, 400)
+            if app.mover.is_busy(vdir):
+                return self._send_json({"error": "Vault location is currently being moved."}, 409)
+            body = self._read_json()
+            uri = (body.get("uri") or "").strip()
+            label = body.get("label")
+            password = body.get("password")
+            auto_import_media = bool(body.get("auto_import_media", False))
+            if not uri:
+                return self._send_json({"error": "uri is required."}, 400)
+            imp = app.get_importer(vdir) if auto_import_media else None
+            try:
+                res = ingest_from_backup_uri(
+                    vdir,
+                    source_uri=uri,
+                    password=password,
+                    label=label,
+                    auto_import_media=auto_import_media,
+                    importer=imp,
+                )
+            except WrongPasswordError as exc:
+                return self._send_json({"error": str(exc)}, 401)
+            except AccountMismatchError as exc:
+                matching_location = None
+                if exc.backup_account_jid:
+                    cur_id = location_id_for_path(vdir)
+                    locs, _ = app.list_inspected_locations()
+                    for loc in locs:
+                        if loc.get("account_jid") == exc.backup_account_jid and loc.get("id") != cur_id:
+                            matching_location = loc
+                            break
+                return self._send_json(
+                    {
+                        "error": str(exc),
+                        "code": "account_mismatch",
+                        "backup_account_jid": exc.backup_account_jid,
+                        "backup_account_phone": format_phone_from_jid(exc.backup_account_jid),
+                        "vault_account_jid": exc.vault_account_jid,
+                        "vault_account_phone": format_phone_from_jid(exc.vault_account_jid),
+                        "matching_location": matching_location,
+                    },
+                    409,
+                )
+            except (FileNotFoundError, ValueError, RuntimeError) as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            finally:
+                del password
+            self._send_json(res)
+
+        def _handle_import_start(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No active vault location selected."}, 400)
+            if app.mover.is_busy(vdir):
+                return self._send_json({"error": "Vault location is currently being moved."}, 409)
+            imp = app.get_importer(vdir)
+            assert imp is not None
+            body = self._read_json()
+            source_id = body.get("source_id") or ""
+            password = body.get("password")
+            scope = body.get("scope") or "all"
+            chat_jid = body.get("chat_jid")
+            chat_jids = body.get("chat_jids")
+            if not source_id:
+                return self._send_json({"error": "source_id is required."}, 400)
+            try:
+                res = imp.start(
+                    source_id=source_id,
+                    password=password,
+                    scope=scope,
+                    chat_jid=chat_jid,
+                    chat_jids=chat_jids,
+                )
+            except WrongPasswordError as exc:
+                return self._send_json({"error": str(exc)}, 401)
+            except LookupError as exc:
+                return self._send_json({"error": str(exc)}, 404)
+            except RuntimeError as exc:
+                return self._send_json({"error": str(exc)}, 409)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            finally:
+                del password
+            self._send_json(res)
+
+        def _handle_list_chats(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json(
+                    {
+                        "chats": [],
+                        "total": 0,
+                        "needs_location": vdir is None,
+                        "latest_backup": None,
+                        "storage": dict(_EMPTY_STORAGE),
+                    }
+                )
+            q = (qs.get("q", [""])[0] or "").strip().lower()
+            storage_status_filter = (qs.get("storage_status", [""])[0] or "").strip()
+            type_filter = (qs.get("type", [""])[0] or "").strip()
+            has_media = qs.get("has_media", [""])[0] == "1"
+            inactive_raw = (qs.get("inactive_months", [""])[0] or "").strip()
+            sort = (qs.get("sort", ["last_post_desc"])[0] or "last_post_desc").strip()
+
+            cutoff_ts: float | None = None
+            if inactive_raw:
+                try:
+                    months = float(inactive_raw)
+                    if months > 0:
+                        cutoff_ts = time.time() - months * SECONDS_PER_MONTH
+                except ValueError:
+                    pass
+
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM chats")]
+                latest_backup, breakdown_map, vault_totals = query_storage_breakdown(conn)
+                last_msg_map = {
+                    str(r["chat_jid"]): dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT m.chat_jid, m.is_from_me, m.sender_jid, m.sender_name, m.msg_type, m.text, m.caption, m.media_filename,
+                               sc.jid AS sc_jid, sc.display_name AS sc_display_name, sc.push_name AS sc_push_name, sc.phone_number AS sc_phone_number
+                        FROM messages m
+                        JOIN (
+                            SELECT chat_jid, MAX(id) AS max_id
+                            FROM messages
+                            WHERE msg_type NOT IN (6, 10)
+                            GROUP BY chat_jid
+                        ) lm ON lm.max_id = m.id
+                        LEFT JOIN contacts sc
+                            ON m.sender_jid IS NOT NULL
+                           AND sc.jid = m.sender_jid
+                        """
+                    ).fetchall()
+                }
+            finally:
+                conn.close()
+
+            out = []
+            for r in rows:
+                _attach_storage_breakdown(r, breakdown_map)
+                lm = last_msg_map.get(r["chat_jid"])
+                r["last_message_preview"] = _format_last_message_preview(lm, r["chat_type"]) if lm else ""
+                if q and q not in (r["display_name"] or "").lower() and q not in (r["chat_jid"] or "").lower():
+                    continue
+                if storage_status_filter and r["storage_status"] != storage_status_filter:
+                    continue
+                if type_filter and r["chat_type"] != type_filter:
+                    continue
+                if has_media and (r["on_computer_count"] + r["new_on_iphone_count"]) == 0 and int(r["media_count"] or 0) == 0:
+                    continue
+                if cutoff_ts is not None and r["last_post_ts"] is not None and float(r["last_post_ts"]) >= cutoff_ts:
+                    continue
+                out.append(r)
+
+            status_rank_map = {
+                "safe_to_clear": 0,
+                "needs_import": 1,
+                "vault_only": 2,
+                "text_only": 3,
+            }
+            base_sort_keys = {
+                "name": lambda x: (x["display_name"] or "").lower(),
+                "type": lambda x: (x["chat_type"] or "", (x["display_name"] or "").lower()),
+                "last_post": lambda x: (x["last_post_ts"] or 0.0, x["chat_jid"]),
+                "on_computer": lambda x: (
+                    x["on_computer_bytes"],
+                    x["on_computer_count"],
+                    (x["display_name"] or "").lower(),
+                ),
+                "overlap": lambda x: (
+                    x["overlap_bytes"],
+                    x["overlap_count"],
+                    (x["display_name"] or "").lower(),
+                ),
+                "new_backup": lambda x: (
+                    x["new_on_iphone_bytes"],
+                    x["new_on_iphone_count"],
+                    (x["display_name"] or "").lower(),
+                ),
+                "vault_only": lambda x: (
+                    x["vault_only_bytes"],
+                    x["vault_only_count"],
+                    (x["display_name"] or "").lower(),
+                ),
+                "status": lambda x: (
+                    status_rank_map.get(x["storage_status"], 99),
+                    x["overlap_bytes"],
+                    (x["display_name"] or "").lower(),
+                ),
+                "posts": lambda x: (x["post_count"] or 0, x["on_computer_bytes"]),
+            }
+            sort_aliases = {"new_iphone": "new_backup", "media": "on_computer"}
+            if sort.endswith("_asc"):
+                sort_col, reverse = sort[:-4], False
+            elif sort.endswith("_desc"):
+                sort_col, reverse = sort[:-5], True
+            else:
+                sort_col, reverse = sort, True
+            sort_col = sort_aliases.get(sort_col, sort_col)
+            key_fn = base_sort_keys.get(sort_col)
+            if key_fn is None:
+                key_fn, reverse = base_sort_keys["last_post"], True
+            out.sort(key=key_fn, reverse=reverse)
+            self._send_json(
+                {
+                    "chats": out,
+                    "total": len(out),
+                    "latest_backup": latest_backup,
+                    "storage": vault_totals,
+                }
+            )
+
+        def _handle_chat_info(self, chat_jid: str, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                chat_row = conn.execute("SELECT * FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone()
+                if not chat_row:
+                    return self._send_json({"error": "Chat not found."}, 404)
+                chat = dict(chat_row)
+                latest_backup, breakdown_map, _ = query_storage_breakdown(conn)
+                _attach_storage_breakdown(chat, breakdown_map)
+
+                latest_sid = latest_backup["source_id"] if latest_backup else None
+                counts_row = conn.execute(
+                    f"""
+                    SELECT
+                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS media,
+                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS media_vault,
+                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS media_backup,
+                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS media_not_downloaded,
+                        SUM(CASE WHEN (m.link_title IS NOT NULL OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.caption LIKE '%http://%' OR m.caption LIKE '%https://%') THEN 1 ELSE 0 END) AS links,
+                        SUM(CASE WHEN m.msg_type = 8 AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS docs,
+                        SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS docs_vault,
+                        SUM(CASE WHEN m.msg_type = 8 AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS docs_backup,
+                        SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS docs_not_downloaded,
+                        SUM(CASE WHEN m.is_starred = 1 THEN 1 ELSE 0 END) AS starred
+                    FROM messages m
+                    LEFT JOIN backup_file_index bfi
+                        ON bfi.source_id = ?
+                       AND bfi.domain = ?
+                       AND bfi.relative_path = m.media_rel_path
+                    WHERE m.chat_jid = ?
+                    """,
+                    (latest_sid, WA_SHARED_DOMAIN, chat_jid),
+                ).fetchone()
+                counts = {
+                    "media": int(counts_row["media"] or 0),
+                    "media_vault": int(counts_row["media_vault"] or 0),
+                    "media_backup": int(counts_row["media_backup"] or 0),
+                    "media_not_downloaded": int(counts_row["media_not_downloaded"] or 0),
+                    "links": int(counts_row["links"] or 0),
+                    "docs": int(counts_row["docs"] or 0),
+                    "docs_vault": int(counts_row["docs_vault"] or 0),
+                    "docs_backup": int(counts_row["docs_backup"] or 0),
+                    "docs_not_downloaded": int(counts_row["docs_not_downloaded"] or 0),
+                    "starred": int(counts_row["starred"] or 0),
+                }
+                media_preview = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, stanza_id, msg_type, sent_ts, media_sha256, media_mime, media_duration_s
+                        FROM messages
+                        WHERE chat_jid = ?
+                          AND msg_type IN (1, 2, 11)
+                          AND media_sha256 IS NOT NULL
+                        ORDER BY sent_ts DESC, id DESC
+                        LIMIT 6
+                        """,
+                        (chat_jid,),
+                    ).fetchall()
+                ]
+
+                def lookup_name(jid: str | None) -> str | None:
+                    if not jid:
+                        return None
+                    r = conn.execute(
+                        "SELECT display_name, push_name, phone_number FROM contacts WHERE jid = ?",
+                        (jid,),
+                    ).fetchone()
+                    if r:
+                        return _resolve_person_name(
+                            r["display_name"], r["push_name"], r["phone_number"], jid
+                        )
+                    return _resolve_person_name(None, None, None, jid)
+
+                chat["creator_name"] = lookup_name(chat.get("creator_jid"))
+                chat["owner_name"] = lookup_name(chat.get("owner_jid"))
+
+                payload: dict[str, Any] = {
+                    "chat": chat,
+                    "latest_backup": latest_backup,
+                    "counts": counts,
+                    "media_preview": media_preview,
+                }
+                if chat["chat_type"] == "group":
+                    msg_counts = dict(
+                        conn.execute(
+                            "SELECT sender_jid, COUNT(*) FROM messages "
+                            "WHERE chat_jid = ? AND sender_jid IS NOT NULL GROUP BY sender_jid",
+                            (chat_jid,),
+                        ).fetchall()
+                    )
+                    dm_jids = {r[0] for r in conn.execute("SELECT chat_jid FROM chats WHERE chat_type = 'dm'")}
+                    members = []
+                    for mr in conn.execute(
+                        """
+                        SELECT gm.member_jid, gm.display_name AS gm_name, gm.member_tag,
+                               gm.is_admin, gm.is_active,
+                               c.display_name AS c_name, c.push_name, c.phone_number,
+                               c.about_text, c.avatar_sha256
+                        FROM group_members gm
+                        LEFT JOIN contacts c ON c.jid = gm.member_jid
+                        WHERE gm.chat_jid = ?
+                        """,
+                        (chat_jid,),
+                    ).fetchall():
+                        mjid = mr["member_jid"]
+                        c_name = mr["c_name"]
+                        gm_name = mr["gm_name"]
+                        if gm_name and mr["push_name"] and gm_name == mr["push_name"]:
+                            gm_name = None
+                        primary_name = (
+                            c_name
+                            if (c_name and not str(c_name).strip().endswith(("@lid", "@s.whatsapp.net")))
+                            else gm_name
+                        )
+                        resolved_display = _resolve_person_name(
+                            primary_name, mr["push_name"], mr["phone_number"], mjid
+                        )
+                        members.append(
+                            {
+                                "member_jid": mjid,
+                                "display_name": resolved_display,
+                                "member_tag": mr["member_tag"],
+                                "is_lid": str(mjid).endswith("@lid"),
+                                "push_name": mr["push_name"],
+                                "phone_number": mr["phone_number"],
+                                "about_text": mr["about_text"],
+                                "avatar_sha256": mr["avatar_sha256"],
+                                "is_admin": bool(mr["is_admin"]),
+                                "is_active": bool(mr["is_active"]),
+                                "message_count": int(msg_counts.get(mjid, 0)),
+                                "has_dm": mjid in dm_jids,
+                            }
+                        )
+                    members.sort(
+                        key=lambda m: (not m["is_admin"], not m["is_active"], -m["message_count"], (m["display_name"] or "").lower())
+                    )
+                    payload["members"] = members
+                else:
+                    crow = conn.execute("SELECT * FROM contacts WHERE jid = ?", (chat_jid,)).fetchone()
+                    payload["contact"] = dict(crow) if crow else {
+                        "jid": chat_jid,
+                        "display_name": chat["display_name"],
+                        "push_name": None,
+                        "phone_number": None,
+                        "about_text": None,
+                        "avatar_sha256": chat.get("avatar_sha256"),
+                    }
+                    payload["shared_groups"] = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT c.chat_jid, c.display_name, c.post_count, c.avatar_sha256, gm.is_admin, gm.is_active
+                            FROM group_members gm
+                            JOIN chats c ON c.chat_jid = gm.chat_jid
+                            WHERE gm.member_jid = ?
+                            ORDER BY c.last_post_ts DESC
+                            """,
+                            (chat_jid,),
+                        ).fetchall()
+                    ]
+            finally:
+                conn.close()
+            self._send_json(payload)
+
+        def _handle_chat_media(self, chat_jid: str, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            tab = (qs.get("tab", ["media"])[0] or "media").strip()
+            if tab not in ("media", "links", "docs"):
+                return self._send_json({"error": f"Invalid tab: {tab}"}, 400)
+            limit = min(500, max(1, int(qs.get("limit", ["120"])[0])))
+            offset = max(0, int(qs.get("offset", ["0"])[0]))
+
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                if not conn.execute("SELECT 1 FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone():
+                    return self._send_json({"error": "Chat not found."}, 404)
+
+                if tab == "media":
+                    where = f"msg_type IN (1, 2, 11) AND {_HAS_MEDIA_FILE}"
+                    cols = "id, stanza_id, msg_type, sent_ts, sender_name, is_from_me, caption, media_sha256, media_mime, media_size, media_duration_s"
+                elif tab == "docs":
+                    where = f"msg_type = 8 AND {_HAS_MEDIA_FILE}"
+                    cols = "id, stanza_id, msg_type, sent_ts, sender_name, is_from_me, caption, media_filename, media_sha256, media_mime, media_size"
+                else:
+                    where = _LINKS_WHERE
+                    cols = "id, stanza_id, sent_ts, sender_name, is_from_me, link_title, link_summary, text, caption"
+
+                total = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND {where}",
+                        (chat_jid,),
+                    ).fetchone()[0]
+                    or 0
+                )
+                rows = conn.execute(
+                    f"""
+                    SELECT {cols}
+                    FROM messages
+                    WHERE chat_jid = ? AND {where}
+                    ORDER BY sent_ts DESC, id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (chat_jid, limit, offset),
+                ).fetchall()
+            finally:
+                conn.close()
+
+            items = []
+            for r in rows:
+                d = dict(r)
+                if tab == "links":
+                    caption_val = d.pop("caption", None)
+                    m = _URL_RE.search(d.get("text") or "") or _URL_RE.search(caption_val or "")
+                    d["url"] = m.group(0) if m else None
+                items.append(d)
+
+            self._send_json(
+                {
+                    "tab": tab,
+                    "items": items,
+                    "total": total,
+                    "has_more": (offset + len(items)) < total,
+                }
+            )
+
+        def _handle_chat_starred(self, chat_jid: str, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            limit = min(500, max(1, int(qs.get("limit", ["120"])[0])))
+            offset = max(0, int(qs.get("offset", ["0"])[0]))
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                if not conn.execute("SELECT 1 FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone():
+                    return self._send_json({"error": "Chat not found."}, 404)
+                total = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND is_starred = 1",
+                        (chat_jid,),
+                    ).fetchone()[0]
+                    or 0
+                )
+                rows = conn.execute(
+                    """
+                    SELECT id, stanza_id, sent_ts, sender_name, is_from_me, msg_type,
+                           text, caption, media_filename, media_sha256, media_mime
+                    FROM messages
+                    WHERE chat_jid = ? AND is_starred = 1
+                    ORDER BY sent_ts DESC, id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (chat_jid, limit, offset),
+                ).fetchall()
+            finally:
+                conn.close()
+            items = [dict(r) for r in rows]
+            self._send_json(
+                {
+                    "items": items,
+                    "total": total,
+                    "has_more": (offset + len(items)) < total,
+                }
+            )
+
+        def _handle_get_messages(self, chat_jid: str, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            limit = min(300, max(1, int(qs.get("limit", ["80"])[0])))
+            before_id = qs.get("before_id", [None])[0]
+            after_id = qs.get("after_id", [None])[0]
+            around_stanza = qs.get("around_stanza_id", [None])[0]
+            q = (qs.get("q", [""])[0] or "").strip()
+
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                chat_row = conn.execute("SELECT * FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone()
+                if not chat_row:
+                    return self._send_json({"error": "Chat not found."}, 404)
+                chat = dict(chat_row)
+                _, breakdown_map, _ = query_storage_breakdown(conn)
+                _attach_storage_breakdown(chat, breakdown_map)
+
+                base_select = """
+                    SELECT
+                        m.*,
+                        sc.jid AS sc_jid,
+                        sc.display_name AS sc_display_name,
+                        sc.push_name AS sc_push_name,
+                        sc.phone_number AS sc_phone_number,
+                        q.id AS quoted_row_id,
+                        q.sender_name AS quoted_resolved_sender,
+                        q.is_from_me AS quoted_is_from_me,
+                        q.text AS quoted_text,
+                        q.caption AS quoted_caption,
+                        q.msg_type AS quoted_msg_type,
+                        q.media_sha256 AS quoted_media_sha256,
+                        q.media_filename AS quoted_media_filename,
+                        qc.display_name AS quoted_contact_name,
+                        qc.push_name AS quoted_contact_push_name,
+                        qc.phone_number AS quoted_contact_phone
+                    FROM messages m
+                    LEFT JOIN contacts sc
+                        ON m.sender_jid IS NOT NULL
+                       AND sc.jid = m.sender_jid
+                    LEFT JOIN messages q
+                        ON m.quoted_stanza_id IS NOT NULL
+                       AND q.chat_jid = m.chat_jid
+                       AND q.stanza_id = m.quoted_stanza_id
+                    LEFT JOIN contacts qc
+                        ON m.quoted_sender_jid IS NOT NULL
+                       AND qc.jid = m.quoted_sender_jid
+                """
+
+                has_more_before = False
+                has_more_after = False
+                if q:
+                    fts_q = _fts_escape_query(q)
+                    rows = conn.execute(
+                        base_select
+                        + " JOIN messages_fts f ON f.rowid = m.id "
+                        + " WHERE m.chat_jid = ? AND messages_fts MATCH ? "
+                        + " ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
+                        (chat_jid, fts_q, limit),
+                    ).fetchall()
+                    rows = list(reversed(rows))
+                elif around_stanza:
+                    pivot = conn.execute(
+                        "SELECT id FROM messages WHERE chat_jid = ? AND stanza_id = ?",
+                        (chat_jid, around_stanza),
+                    ).fetchone()
+                    if not pivot:
+                        return self._send_json({"error": "Quoted message not found in chat."}, 404)
+                    pid = int(pivot["id"])
+                    half = max(10, limit // 2)
+                    before_rows = conn.execute(
+                        base_select + " WHERE m.chat_jid = ? AND m.id <= ? ORDER BY m.id DESC LIMIT ?",
+                        (chat_jid, pid, half + 1),
+                    ).fetchall()
+                    after_rows = conn.execute(
+                        base_select + " WHERE m.chat_jid = ? AND m.id > ? ORDER BY m.id ASC LIMIT ?",
+                        (chat_jid, pid, half + 1),
+                    ).fetchall()
+                    has_more_before = len(before_rows) > half
+                    has_more_after = len(after_rows) > half
+                    rows = list(reversed(before_rows[:half])) + after_rows[:half]
+                elif before_id:
+                    rows = conn.execute(
+                        base_select + " WHERE m.chat_jid = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?",
+                        (chat_jid, int(before_id), limit + 1),
+                    ).fetchall()
+                    has_more_before = len(rows) > limit
+                    rows = list(reversed(rows[:limit]))
+                    has_more_after = True
+                elif after_id:
+                    rows = conn.execute(
+                        base_select + " WHERE m.chat_jid = ? AND m.id > ? ORDER BY m.id ASC LIMIT ?",
+                        (chat_jid, int(after_id), limit + 1),
+                    ).fetchall()
+                    has_more_after = len(rows) > limit
+                    rows = rows[:limit]
+                    has_more_before = True
+                else:
+                    rows = conn.execute(
+                        base_select + " WHERE m.chat_jid = ? ORDER BY m.id DESC LIMIT ?",
+                        (chat_jid, limit + 1),
+                    ).fetchall()
+                    has_more_before = len(rows) > limit
+                    rows = list(reversed(rows[:limit]))
+
+                parsed_extras: list[dict[str, Any] | None] = []
+                extra_jids: set[str] = set()
+                for r in rows:
+                    raw_extra = r["extra_json"]
+                    extra = json.loads(raw_extra) if raw_extra else None
+                    parsed_extras.append(extra)
+                    if isinstance(extra, dict):
+                        for rx in extra.get("reactions") or []:
+                            if not rx.get("from_me") and rx.get("sender_jid"):
+                                extra_jids.add(str(rx["sender_jid"]))
+                        poll_obj = extra.get("poll")
+                        if isinstance(poll_obj, dict):
+                            for opt in poll_obj.get("options") or []:
+                                for vj in opt.get("voters") or []:
+                                    if vj:
+                                        extra_jids.add(str(vj))
+
+                extra_contacts: dict[str, tuple[str | None, str | None, str | None]] = {}
+                if extra_jids:
+                    ph = ",".join("?" for _ in extra_jids)
+                    for cr in conn.execute(
+                        f"SELECT jid, display_name, push_name, phone_number FROM contacts WHERE jid IN ({ph})",
+                        sorted(extra_jids),
+                    ).fetchall():
+                        extra_contacts[str(cr["jid"])] = (
+                            cr["display_name"],
+                            cr["push_name"],
+                            cr["phone_number"],
+                        )
+            finally:
+                conn.close()
+
+            def _resolve_extra_jid(jid: str | None) -> str:
+                if not jid:
+                    return "WhatsApp Member"
+                dn, pn, ph = extra_contacts.get(jid, (None, None, None))
+                return _resolve_person_name(dn, pn, ph, jid)
+
+            msgs = []
+            for r, extra in zip(rows, parsed_extras):
+                d = dict(r)
+                d["sender_name"] = _resolve_message_sender_name(d)
+
+                if d.get("quoted_stanza_id") or d.get("quoted_sender_jid") or d.get("quoted_preview"):
+                    if d.get("quoted_is_from_me"):
+                        q_sender = "You"
+                    else:
+                        q_raw = d.get("quoted_resolved_sender")
+                        q_clean_raw = (
+                            q_raw
+                            if (
+                                q_raw
+                                and not str(q_raw).strip().endswith(("@lid", "@s.whatsapp.net"))
+                                and not _is_protobuf_b64_blob(str(q_raw).strip())
+                            )
+                            else None
+                        )
+                        q_has_contact = any(
+                            d.get(k)
+                            for k in ("quoted_contact_name", "quoted_contact_push_name", "quoted_contact_phone")
+                        )
+                        q_primary = d.get("quoted_contact_name") or (None if q_has_contact else q_clean_raw)
+                        q_sender = _resolve_person_name(
+                            q_primary,
+                            d.get("quoted_contact_push_name"),
+                            d.get("quoted_contact_phone"),
+                            d.get("quoted_sender_jid"),
+                        )
+                    q_text = (
+                        d.get("quoted_preview")
+                        or d.get("quoted_text")
+                        or d.get("quoted_caption")
+                        or d.get("quoted_media_filename")
+                    )
+                    d["quote"] = {
+                        "stanza_id": d.get("quoted_stanza_id"),
+                        "sender_name": q_sender,
+                        "preview": q_text,
+                        "exists": d.get("quoted_row_id") is not None,
+                        "msg_type": d.get("quoted_msg_type"),
+                        "media_sha256": d.get("quoted_media_sha256"),
+                    }
+                else:
+                    d["quote"] = None
+                for k in (
+                    "sc_jid",
+                    "sc_display_name",
+                    "sc_push_name",
+                    "sc_phone_number",
+                    "quoted_row_id",
+                    "quoted_resolved_sender",
+                    "quoted_is_from_me",
+                    "quoted_text",
+                    "quoted_caption",
+                    "quoted_msg_type",
+                    "quoted_media_sha256",
+                    "quoted_media_filename",
+                    "quoted_contact_name",
+                    "quoted_contact_push_name",
+                    "quoted_contact_phone",
+                ):
+                    d.pop(k, None)
+                d.pop("extra_json", None)
+                if isinstance(extra, dict):
+                    reactions = extra.get("reactions")
+                    if isinstance(reactions, list):
+                        groups_map: dict[str, dict[str, Any]] = {}
+                        for rx in reactions:
+                            sname = "You" if rx.get("from_me") else _resolve_extra_jid(rx.get("sender_jid"))
+                            rx["sender_name"] = sname
+                            emoji = rx.get("emoji") or ""
+                            if emoji:
+                                grp = groups_map.setdefault(
+                                    emoji,
+                                    {
+                                        "emoji": emoji,
+                                        "count": 0,
+                                        "senders": [],
+                                        "reacted_by_me": False,
+                                    },
+                                )
+                                grp["count"] += 1
+                                if sname not in grp["senders"]:
+                                    grp["senders"].append(sname)
+                                if rx.get("from_me"):
+                                    grp["reacted_by_me"] = True
+                        extra["reaction_groups"] = list(groups_map.values())
+                    poll_obj = extra.get("poll")
+                    if isinstance(poll_obj, dict):
+                        for opt in poll_obj.get("options") or []:
+                            voter_names = ["You"] if opt.get("voted_by_me") else []
+                            for vj in opt.get("voters") or []:
+                                voter_names.append(_resolve_extra_jid(vj))
+                            opt["voter_names"] = voter_names
+                d["extra"] = extra
+                msgs.append(d)
+
+            self._send_json(
+                {
+                    "chat": chat,
+                    "messages": msgs,
+                    "has_more_before": has_more_before,
+                    "has_more_after": has_more_after,
+                }
+            )
+
+        def _handle_search(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json({"results": []})
+            raw_q = (qs.get("q", [""])[0] or "").strip()
+            limit = min(100, max(1, int(qs.get("limit", ["40"])[0])))
+            fts_q = _fts_escape_query(raw_q)
+            if not fts_q:
+                return self._send_json({"results": []})
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        m.id,
+                        m.chat_jid,
+                        c.display_name AS chat_name,
+                        m.stanza_id,
+                        m.sent_ts,
+                        m.sender_jid,
+                        m.sender_name,
+                        m.is_from_me,
+                        m.text,
+                        m.caption,
+                        m.media_filename,
+                        sc.jid AS sc_jid,
+                        sc.display_name AS sc_display_name,
+                        sc.push_name AS sc_push_name,
+                        sc.phone_number AS sc_phone_number
+                    FROM messages_fts f
+                    JOIN messages m ON m.id = f.rowid
+                    JOIN chats c ON c.chat_jid = m.chat_jid
+                    LEFT JOIN contacts sc
+                        ON m.sender_jid IS NOT NULL
+                       AND sc.jid = m.sender_jid
+                    WHERE messages_fts MATCH ?
+                    ORDER BY m.sent_ts DESC
+                    LIMIT ?
+                    """,
+                    (fts_q, limit),
+                ).fetchall()
+            finally:
+                conn.close()
+            results = []
+            for r in rows:
+                d = dict(r)
+                d["sender_name"] = _resolve_message_sender_name(d)
+                for k in ("sender_jid", "sc_jid", "sc_display_name", "sc_push_name", "sc_phone_number"):
+                    d.pop(k, None)
+                results.append(d)
+            self._send_json({"results": results})
+
+        def _handle_export_checklist(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            inactive_raw = (qs.get("inactive_months", [""])[0] or "").strip()
+            cutoff_ts: float | None = None
+            if inactive_raw:
+                try:
+                    months = float(inactive_raw)
+                    if months > 0:
+                        cutoff_ts = time.time() - months * SECONDS_PER_MONTH
+                except ValueError:
+                    pass
+
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                all_rows = [dict(r) for r in conn.execute("SELECT * FROM chats")]
+                latest_backup, breakdown_map, _ = query_storage_breakdown(conn)
+            finally:
+                conn.close()
+
+            rows = []
+            for r in all_rows:
+                _attach_storage_breakdown(r, breakdown_map)
+                if r["storage_status"] != "safe_to_clear":
+                    continue
+                if cutoff_ts is not None and r["last_post_ts"] is not None and float(r["last_post_ts"]) >= cutoff_ts:
+                    continue
+                rows.append(r)
+
+            rows.sort(key=lambda x: (-x["overlap_bytes"], -x["overlap_count"], x["chat_jid"]))
+            snap_label = (
+                latest_backup.get("snapshot_date") or (latest_backup.get("ingested_at") or "")[:10]
+                if latest_backup
+                else "none"
+            )
+            total_reclaimable = sum(r["overlap_bytes"] for r in rows)
+            total_gb = total_reclaimable / (1024 ** 3)
+            lines = ["# WhatsApp iPhone Cleanup Checklist", ""]
+            lines.append(
+                f"Latest backup snapshot: **{snap_label}** · "
+                f"Safe-to-clear chats: **{len(rows)}** "
+                f"(reclaimable on iPhone: **{total_gb:.2f} GB** / **{_format_bytes(total_reclaimable)}**)"
+            )
+            lines.append("")
+            for r in rows:
+                lines.append(
+                    f"- [ ] **{r['display_name']}** ({r['chat_type']}, last post {_format_date(r['last_post_ts'])}, "
+                    f"safe to clear: **{r['overlap_count']}** file(s), **{_format_bytes(r['overlap_bytes'])}**)"
+                )
+            raw = "\n".join(lines).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="whatsapp-cleanup-checklist.md"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _handle_media(self, sha256: str, qs: dict[str, list[str]]) -> None:
+            if not _SHA256_RE.match(sha256):
+                return self._send_json({"error": "Invalid media hash"}, 400)
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                blob = conn.execute(
+                    "SELECT sha256, ext, mime, rel_disk_path FROM media_blobs WHERE sha256 = ?",
+                    (sha256,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if not blob:
+                return self._send_json({"error": "Media not extracted"}, 404)
+            file_path = vdir / "media" / blob["rel_disk_path"]
+            mime = blob["mime"] or "application/octet-stream"
+            compat = qs.get("compat", [""])[0]
+            if compat == "m4a" and (blob["ext"] in (".opus", ".ogg") or "ogg" in mime):
+                m4a = app.ensure_m4a_compat(sha256, file_path, vault_dir=vdir)
+                if m4a:
+                    file_path = m4a
+                    mime = "audio/mp4"
+            return self._serve_file_with_range(file_path, mime)
+
+    return Handler
+
+
+def create_server(
+    vault_dir: Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    registry_path: Path | None = None,
+) -> ThreadingHTTPServer:
+    """Create the local HTTP server bound strictly to host:port."""
+    app = VaultApp(vault_dir, registry_path=registry_path)
+    handler = _make_handler(app)
+    server = ThreadingHTTPServer((host, port), handler)
+    server.vault_app = app  # type: ignore[attr-defined]
+    return server
+
+
+def serve(
+    vault_dir: Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    registry_path: Path | None = None,
+) -> None:
+    server = create_server(vault_dir, host=host, port=port, registry_path=registry_path)
+    active = server.vault_app.vault_dir  # type: ignore[attr-defined]
+    print(f"WhatsApp Vault Alpha serving at http://{host}:{port} (vault: {active})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.vault_app.cancel_all()  # type: ignore[attr-defined]
+        server.server_close()
