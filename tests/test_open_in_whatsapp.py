@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import unittest
-from pathlib import Path
 
 from wa_vault.server import WEB_DIR
 
 
-def _run_derive_in_node(cases: list[dict]) -> list[dict]:
+def _run_derive_in_node(cases: list[dict | None]) -> list[dict | None]:
     node = shutil.which("node")
     if not node:
         raise unittest.SkipTest("node executable not available")
@@ -35,100 +35,107 @@ class OpenInWhatsAppTests(unittest.TestCase):
         cases = [
             {
                 "chat_jid": "6598765432@s.whatsapp.net",
-                "display_name": "Alice",
                 "phone_number": None,
             },
             {
                 "chat_jid": "120363012345678901@g.us",
-                "display_name": "Family Group",
                 "phone_number": "+65 9123 4567",
             },
             {
                 "chat_jid": "9988776655@lid",
-                "display_name": "Unmapped Contact",
                 "phone_number": None,
             },
             {
                 "chat_jid": "9988776655@lid",
-                "display_name": "Mapped LID Contact",
                 "phone_number": "+65 9123 4567",
             },
             {
                 "chat_jid": "12345;alert(1)@s.whatsapp.net",
-                "display_name": 'Weird "Name" <script>',
                 "phone_number": "not-a-phone",
             },
             {
                 "chat_jid": "9988776655@lid",
-                "display_name": "Too Short",
                 "phone_number": "1234",
             },
             {
                 "chat_jid": "javascript:alert(1)@s.whatsapp.net",
-                "display_name": "",
                 "phone_number": "<script>alert(1)</script>",
             },
+            {
+                "chat_jid": "",
+                "phone_number": "",
+            },
+            None,
         ]
         results = _run_derive_in_node(cases)
 
         self.assertEqual(
             results[0],
             {
-                "mode": "direct",
                 "digits": "6598765432",
-                "displayName": "Alice",
                 "web": "https://web.whatsapp.com/send?phone=6598765432",
                 "app": "whatsapp://send?phone=6598765432",
             },
         )
-        self.assertEqual(
-            results[1],
-            {
-                "mode": "search",
-                "digits": "",
-                "displayName": "Family Group",
-                "web": "https://web.whatsapp.com/",
-                "app": "whatsapp://",
-            },
-        )
-        self.assertEqual(
-            results[2],
-            {
-                "mode": "search",
-                "digits": "",
-                "displayName": "Unmapped Contact",
-                "web": "https://web.whatsapp.com/",
-                "app": "whatsapp://",
-            },
-        )
+        self.assertIsNone(results[1])
+        self.assertIsNone(results[2])
         self.assertEqual(
             results[3],
             {
-                "mode": "direct",
                 "digits": "6591234567",
-                "displayName": "Mapped LID Contact",
                 "web": "https://web.whatsapp.com/send?phone=6591234567",
                 "app": "whatsapp://send?phone=6591234567",
             },
         )
         for bad in results[4:]:
-            self.assertEqual(bad["mode"], "search")
-            self.assertEqual(bad["digits"], "")
-            self.assertEqual(bad["web"], "https://web.whatsapp.com/")
-            self.assertEqual(bad["app"], "whatsapp://")
+            self.assertIsNone(bad)
 
     def test_web_assets_syntax_and_shared_renderer_wiring(self) -> None:
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
 
         self.assertIn('id="conv-wa-actions"', html)
-        self.assertIn('data-wa-actions', js)
-        self.assertGreaterEqual(js.count("renderWhatsAppActions("), 3)
+        conv_actions_match = re.search(
+            r'<div class="conv-actions">(.*?)</div>', html, re.DOTALL
+        )
+        self.assertIsNotNone(conv_actions_match)
+        self.assertNotIn("conv-wa-actions", conv_actions_match.group(1))
+
+        conv_footer_match = re.search(
+            r'<footer class="conv-footer">(.*?)</footer>', html, re.DOTALL
+        )
+        self.assertIsNotNone(conv_footer_match)
+        self.assertIn('id="conv-wa-actions"', conv_footer_match.group(1))
+        self.assertIn('id="conv-extract-mini"', conv_footer_match.group(1))
+
+        self.assertIn("data-wa-actions", js)
+        self.assertIn('"WhatsApp Web"', js)
+        self.assertIn('"WhatsApp App"', js)
+        self.assertIn('"bar"', js)
+        self.assertIn('"tiles"', js)
+        self.assertGreaterEqual(js.count("renderWhatsAppActions("), 4)
         self.assertNotIn("onclick=", js.lower())
+
+        renderer_match = re.search(
+            r"function renderWhatsAppActions\(.*?\n  \}\n", js, re.DOTALL
+        )
+        self.assertIsNotNone(renderer_match)
+        renderer_body = renderer_match.group(0)
+        self.assertNotIn("copyTextToClipboard", renderer_body)
+        self.assertNotIn("showToast", renderer_body)
+        self.assertIn('classList.add("hidden")', renderer_body)
+
+        self.assertIn(".wa-handoff-bar", css)
+        self.assertIn(".wa-handoff-tiles", css)
 
         node = shutil.which("node")
         if node:
-            res = subprocess.run([node, "--check", str(WEB_DIR / "app.js")], capture_output=True, text=True)
+            res = subprocess.run(
+                [node, "--check", str(WEB_DIR / "app.js")],
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
 
 

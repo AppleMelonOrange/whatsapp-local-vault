@@ -141,7 +141,6 @@
               </div>
               <div class="conv-actions">
                 <input id="inchat-search" type="search" class="compact-input" placeholder="Search in chat...">
-                <span id="conv-wa-actions" class="wa-open-group"></span>
                 <button id="conv-info-btn" class="btn btn-ghost btn-sm" title="User / Group Info">ⓘ Info</button>
               </div>
             </header>
@@ -159,8 +158,11 @@
             <button id="scroll-bottom-btn" class="fab hidden" title="Jump to latest">↓</button>
 
             <footer class="conv-footer">
-              <span>Additive read-only vault · Original iPhone backup is never modified</span>
-              <span id="conv-extract-mini" class="muted"></span>
+              <div class="conv-footer-meta">
+                <span>Additive read-only vault · Original iPhone backup is never modified</span>
+                <span id="conv-extract-mini" class="muted"></span>
+              </div>
+              <div id="conv-wa-actions" class="wa-handoff-bar hidden"></div>
             </footer>
           </div>
         </section>

@@ -1,13 +1,13 @@
 (() => {
   "use strict";
 
-  // Pure helper: derive WhatsApp Web & desktop/mobile app URLs for a chat or contact.
+  // Pure helper: derive WhatsApp Web & desktop/mobile app URLs for direct 1:1 chats.
+  // Returns null for groups (@g.us), unmapped @lid chats without phone digits, or invalid inputs.
   // Exported for Node unit tests when loaded outside a browser DOM.
   function deriveWhatsAppLinks(target) {
     const info = target && typeof target === "object" ? target : {};
     const jid = typeof info.chat_jid === "string" ? info.chat_jid.trim() : "";
     const rawPhone = typeof info.phone_number === "string" ? info.phone_number : "";
-    const displayName = typeof info.display_name === "string" ? info.display_name.trim() : "";
 
     const jidMatch = /^(\d+)@s\.whatsapp\.net$/.exec(jid);
     let digits = jidMatch ? jidMatch[1] : "";
@@ -18,21 +18,13 @@
       }
     }
 
-    if (digits) {
-      return {
-        mode: "direct",
-        digits,
-        displayName,
-        web: `https://web.whatsapp.com/send?phone=${digits}`,
-        app: `whatsapp://send?phone=${digits}`,
-      };
+    if (!digits) {
+      return null;
     }
     return {
-      mode: "search",
-      digits: "",
-      displayName,
-      web: "https://web.whatsapp.com/",
-      app: "whatsapp://",
+      digits,
+      web: `https://web.whatsapp.com/send?phone=${digits}`,
+      app: `whatsapp://send?phone=${digits}`,
     };
   }
 
@@ -707,60 +699,105 @@
     if (state.infoOpen && (isNewChat || state.infoView === "main")) loadInfoDrawer();
   }
 
-  function renderWhatsAppActions(container, target) {
+  function createWaSvgIcon(kind, size, extraClass) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (extraClass) svg.setAttribute("class", extraClass);
+
+    const add = (tag, attrs) => {
+      const el = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      svg.appendChild(el);
+    };
+
+    if (kind === "web") {
+      add("circle", { cx: "12", cy: "12", r: "9" });
+      add("path", { d: "M3.6 9h16.8M3.6 15h16.8" });
+      add("path", { d: "M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18" });
+    } else if (kind === "ext") {
+      add("path", { d: "M7 17L17 7M9 7h8v8" });
+    } else {
+      add("path", { d: "M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 20.5l1.5-5.3A8.5 8.5 0 1 1 21 11.5z" });
+    }
+    return svg;
+  }
+
+  function renderWhatsAppActions(container, target, variant = "bar") {
     if (!container) return;
     const links = deriveWhatsAppLinks(target);
     container.replaceChildren();
+    if (!links) {
+      container.classList.add("hidden");
+      return;
+    }
+    container.classList.remove("hidden");
 
     const items = [
       {
         kind: "web",
-        label: "Web",
+        title: "WhatsApp Web",
+        subtitle: "Open in browser",
         href: links.web,
-        tooltip:
-          links.mode === "direct"
-            ? "Open in WhatsApp Web"
-            : "Open WhatsApp Web (copies chat name for search)",
-        toastCopied: "Copied chat name — paste in WhatsApp Web search",
-        toastFallback: "Open WhatsApp Web and search for this chat",
+        aria: "Open this chat in WhatsApp Web (new tab)",
       },
       {
         kind: "app",
-        label: "App",
+        title: "WhatsApp App",
+        subtitle: "Open on device",
         href: links.app,
-        tooltip:
-          links.mode === "direct"
-            ? "Open in WhatsApp app"
-            : "Open WhatsApp app (copies chat name for search)",
-        toastCopied: "Copied chat name — paste in WhatsApp search",
-        toastFallback: "Open WhatsApp and search for this chat",
+        aria: "Open this chat in the WhatsApp app",
       },
     ];
 
+    if (variant === "bar") {
+      const label = document.createElement("span");
+      label.className = "wa-handoff-label";
+      label.textContent = "Continue live:";
+      container.appendChild(label);
+    }
+
+    const iconSize = variant === "tiles" ? 18 : 15;
     for (const item of items) {
       const a = document.createElement("a");
-      a.className = "btn btn-ghost btn-sm wa-open-btn";
       a.href = item.href;
-      a.textContent = item.label;
-      a.title = item.tooltip;
-      a.setAttribute("aria-label", item.tooltip);
+      a.title = item.aria;
+      a.setAttribute("aria-label", item.aria);
       a.dataset.waKind = item.kind;
-      a.dataset.waMode = links.mode;
       if (item.kind === "web") {
         a.target = "_blank";
         a.rel = "noopener noreferrer";
       }
-      if (links.mode === "search") {
-        a.addEventListener("click", () => {
-          if (!links.displayName) {
-            showToast(item.toastFallback);
-            return;
-          }
-          copyTextToClipboard(links.displayName).then(
-            (ok) => showToast(ok ? item.toastCopied : item.toastFallback),
-            () => showToast(item.toastFallback)
-          );
-        });
+
+      if (variant === "tiles") {
+        a.className = `wa-handoff-tile wa-handoff-tile--${item.kind}`;
+        const iconWrap = document.createElement("span");
+        iconWrap.className = "wa-handoff-tile-icon";
+        iconWrap.appendChild(createWaSvgIcon(item.kind, iconSize));
+        const titleEl = document.createElement("span");
+        titleEl.className = "wa-handoff-tile-title";
+        titleEl.textContent = item.title;
+        const subEl = document.createElement("span");
+        subEl.className = "wa-handoff-tile-sub";
+        subEl.textContent = item.subtitle;
+        a.append(iconWrap, titleEl, subEl);
+      } else {
+        a.className = `wa-handoff-pill wa-handoff-pill--${item.kind}`;
+        a.appendChild(createWaSvgIcon(item.kind, iconSize));
+        const textEl = document.createElement("span");
+        textEl.textContent = item.title;
+        a.appendChild(textEl);
+        if (item.kind === "web") {
+          a.appendChild(createWaSvgIcon("ext", 12, "wa-handoff-ext"));
+        }
       }
       container.appendChild(a);
     }
@@ -798,7 +835,7 @@
       $("#conv-extract-mini").textContent = "No media files";
     }
 
-    renderWhatsAppActions($("#conv-wa-actions"), c);
+    renderWhatsAppActions($("#conv-wa-actions"), c, "bar");
   }
 
   function getReactionGroups(ex) {
@@ -1289,7 +1326,7 @@
         <div class="info-avatar-lg${avatarSha ? " clickable" : ""}" style="background:${colorFor(c.chat_jid)}"${avatarAttr}>${avatarInnerHtml(avatarSha, c.display_name)}</div>
         <div class="info-name">${escapeHtml(c.display_name)}</div>
         ${subtitleHtml}
-        <div class="wa-open-group wa-open-group-info" data-wa-actions></div>
+        <div class="wa-handoff-tiles hidden" data-wa-actions></div>
       </div>
       ${detailsSection}
       <div class="info-section">
@@ -1318,13 +1355,12 @@
 
     const waTarget = {
       chat_jid: c.chat_jid,
-      display_name: c.display_name,
       phone_number: ct.phone_number || c.phone_number,
     };
-    renderWhatsAppActions(body.querySelector("[data-wa-actions]"), waTarget);
+    renderWhatsAppActions(body.querySelector("[data-wa-actions]"), waTarget, "tiles");
     if (ct.phone_number && state.activeChat && state.activeChat.chat_jid === c.chat_jid && !state.activeChat.phone_number) {
       state.activeChat.phone_number = ct.phone_number;
-      renderWhatsAppActions($("#conv-wa-actions"), state.activeChat);
+      renderWhatsAppActions($("#conv-wa-actions"), state.activeChat, "bar");
     }
 
     const avatarEl = body.querySelector("[data-avatar-src]");
