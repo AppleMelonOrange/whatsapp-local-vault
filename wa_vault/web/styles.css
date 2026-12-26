@@ -988,6 +988,27 @@ code {
   text-overflow: ellipsis;
 }
 .conv-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wa-open-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.wa-open-group-info {
+  margin-top: 10px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.wa-open-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.wa-open-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 
 .messages-scroll {
   flex: 1;

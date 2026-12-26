@@ -1,6 +1,48 @@
 (() => {
   "use strict";
 
+  // Pure helper: derive WhatsApp Web & desktop/mobile app URLs for a chat or contact.
+  // Exported for Node unit tests when loaded outside a browser DOM.
+  function deriveWhatsAppLinks(target) {
+    const info = target && typeof target === "object" ? target : {};
+    const jid = typeof info.chat_jid === "string" ? info.chat_jid.trim() : "";
+    const rawPhone = typeof info.phone_number === "string" ? info.phone_number : "";
+    const displayName = typeof info.display_name === "string" ? info.display_name.trim() : "";
+
+    const jidMatch = /^(\d+)@s\.whatsapp\.net$/.exec(jid);
+    let digits = jidMatch ? jidMatch[1] : "";
+    if (!digits && !jid.endsWith("@g.us") && rawPhone) {
+      const cleaned = rawPhone.replace(/\D+/g, "");
+      if (cleaned.length >= 5) {
+        digits = cleaned;
+      }
+    }
+
+    if (digits) {
+      return {
+        mode: "direct",
+        digits,
+        displayName,
+        web: `https://web.whatsapp.com/send?phone=${digits}`,
+        app: `whatsapp://send?phone=${digits}`,
+      };
+    }
+    return {
+      mode: "search",
+      digits: "",
+      displayName,
+      web: "https://web.whatsapp.com/",
+      app: "whatsapp://",
+    };
+  }
+
+  if (typeof document === "undefined") {
+    if (typeof module !== "undefined" && module.exports) {
+      module.exports = { deriveWhatsAppLinks };
+    }
+    return;
+  }
+
   const SENDER_COLORS = [
     "#1f7a8c", "#c84b31", "#6a4c93", "#2b9348", "#d97706",
     "#0f766e", "#be185d", "#2563eb", "#9333ea", "#b45309",
@@ -665,6 +707,65 @@
     if (state.infoOpen && (isNewChat || state.infoView === "main")) loadInfoDrawer();
   }
 
+  function renderWhatsAppActions(container, target) {
+    if (!container) return;
+    const links = deriveWhatsAppLinks(target);
+    container.replaceChildren();
+
+    const items = [
+      {
+        kind: "web",
+        label: "Web",
+        href: links.web,
+        tooltip:
+          links.mode === "direct"
+            ? "Open in WhatsApp Web"
+            : "Open WhatsApp Web (copies chat name for search)",
+        toastCopied: "Copied chat name — paste in WhatsApp Web search",
+        toastFallback: "Open WhatsApp Web and search for this chat",
+      },
+      {
+        kind: "app",
+        label: "App",
+        href: links.app,
+        tooltip:
+          links.mode === "direct"
+            ? "Open in WhatsApp app"
+            : "Open WhatsApp app (copies chat name for search)",
+        toastCopied: "Copied chat name — paste in WhatsApp search",
+        toastFallback: "Open WhatsApp and search for this chat",
+      },
+    ];
+
+    for (const item of items) {
+      const a = document.createElement("a");
+      a.className = "btn btn-ghost btn-sm wa-open-btn";
+      a.href = item.href;
+      a.textContent = item.label;
+      a.title = item.tooltip;
+      a.setAttribute("aria-label", item.tooltip);
+      a.dataset.waKind = item.kind;
+      a.dataset.waMode = links.mode;
+      if (item.kind === "web") {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+      }
+      if (links.mode === "search") {
+        a.addEventListener("click", () => {
+          if (!links.displayName) {
+            showToast(item.toastFallback);
+            return;
+          }
+          copyTextToClipboard(links.displayName).then(
+            (ok) => showToast(ok ? item.toastCopied : item.toastFallback),
+            () => showToast(item.toastFallback)
+          );
+        });
+      }
+      container.appendChild(a);
+    }
+  }
+
   function renderConversationHeader() {
     const c = state.activeChat;
     if (!c) return;
@@ -696,6 +797,8 @@
     } else {
       $("#conv-extract-mini").textContent = "No media files";
     }
+
+    renderWhatsAppActions($("#conv-wa-actions"), c);
   }
 
   function getReactionGroups(ex) {
@@ -1186,6 +1289,7 @@
         <div class="info-avatar-lg${avatarSha ? " clickable" : ""}" style="background:${colorFor(c.chat_jid)}"${avatarAttr}>${avatarInnerHtml(avatarSha, c.display_name)}</div>
         <div class="info-name">${escapeHtml(c.display_name)}</div>
         ${subtitleHtml}
+        <div class="wa-open-group wa-open-group-info" data-wa-actions></div>
       </div>
       ${detailsSection}
       <div class="info-section">
@@ -1211,6 +1315,17 @@
       ${mediaBreakdownSection}
       ${bottomSection}
     `;
+
+    const waTarget = {
+      chat_jid: c.chat_jid,
+      display_name: c.display_name,
+      phone_number: ct.phone_number || c.phone_number,
+    };
+    renderWhatsAppActions(body.querySelector("[data-wa-actions]"), waTarget);
+    if (ct.phone_number && state.activeChat && state.activeChat.chat_jid === c.chat_jid && !state.activeChat.phone_number) {
+      state.activeChat.phone_number = ct.phone_number;
+      renderWhatsAppActions($("#conv-wa-actions"), state.activeChat);
+    }
 
     const avatarEl = body.querySelector("[data-avatar-src]");
     if (avatarEl) {
