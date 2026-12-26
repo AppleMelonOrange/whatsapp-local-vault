@@ -732,12 +732,12 @@
   }
 
   function renderWhatsAppActions(container, target, variant = "bar") {
-    if (!container) return;
+    if (!container) return false;
     const links = deriveWhatsAppLinks(target);
     container.replaceChildren();
     if (!links) {
       container.classList.add("hidden");
-      return;
+      return false;
     }
     container.classList.remove("hidden");
 
@@ -801,6 +801,7 @@
       }
       container.appendChild(a);
     }
+    return true;
   }
 
   function renderConversationHeader() {
@@ -819,23 +820,12 @@
     badge.className = `badge badge-${status}`;
     badge.textContent = storageStatusLabel(status);
 
-    const onCompCount = Number(c.on_computer_count || 0);
-    const onCompBytes = Number(c.on_computer_bytes || 0);
-    const overlapCount = Number(c.overlap_count || 0);
-    const newCount = Number(c.new_on_iphone_count || 0);
-
     $("#conv-subtitle").textContent =
       `${c.chat_type === "group" ? "Group" : "DM"} · ${Number(c.post_count || 0).toLocaleString()} posts · ` +
       `${fmtDate(c.first_post_ts)} → ${fmtDate(c.last_post_ts)}`;
 
-    if (onCompCount > 0 || newCount > 0) {
-      $("#conv-extract-mini").textContent =
-        `On computer: ${onCompCount.toLocaleString()} (${fmtBytes(onCompBytes)}) · Overlap on backup: ${overlapCount.toLocaleString()} · New on backup: ${newCount.toLocaleString()}`;
-    } else {
-      $("#conv-extract-mini").textContent = "No media files";
-    }
-
-    renderWhatsAppActions($("#conv-wa-actions"), c, "bar");
+    const hasWaActions = renderWhatsAppActions($("#conv-wa-actions"), c, "bar");
+    $("#conv-footer")?.classList.toggle("hidden", !hasWaActions);
   }
 
   function getReactionGroups(ex) {
@@ -1360,7 +1350,8 @@
     renderWhatsAppActions(body.querySelector("[data-wa-actions]"), waTarget, "tiles");
     if (ct.phone_number && state.activeChat && state.activeChat.chat_jid === c.chat_jid && !state.activeChat.phone_number) {
       state.activeChat.phone_number = ct.phone_number;
-      renderWhatsAppActions($("#conv-wa-actions"), state.activeChat, "bar");
+      const hasWaActions = renderWhatsAppActions($("#conv-wa-actions"), state.activeChat, "bar");
+      $("#conv-footer")?.classList.toggle("hidden", !hasWaActions);
     }
 
     const avatarEl = body.querySelector("[data-avatar-src]");

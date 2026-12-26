@@ -103,11 +103,18 @@ class OpenInWhatsAppTests(unittest.TestCase):
         self.assertNotIn("conv-wa-actions", conv_actions_match.group(1))
 
         conv_footer_match = re.search(
-            r'<footer class="conv-footer">(.*?)</footer>', html, re.DOTALL
+            r'<footer[^>]*id="conv-footer"[^>]*class="conv-footer[^"]*"[^>]*>(.*?)</footer>',
+            html,
+            re.DOTALL,
         )
         self.assertIsNotNone(conv_footer_match)
         self.assertIn('id="conv-wa-actions"', conv_footer_match.group(1))
-        self.assertIn('id="conv-extract-mini"', conv_footer_match.group(1))
+        self.assertNotIn("conv-extract-mini", html)
+        self.assertNotIn("conv-footer-meta", html)
+        self.assertNotIn("Additive read-only vault", html)
+        self.assertNotIn("conv-extract-mini", js)
+        self.assertNotIn("conv-footer-meta", css)
+        self.assertIn("#conv-footer", js)
 
         self.assertIn("data-wa-actions", js)
         self.assertIn('"WhatsApp Web"', js)
