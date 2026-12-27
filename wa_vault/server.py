@@ -355,6 +355,40 @@ def _format_date(ts: float | None) -> str:
         return "-"
 
 
+def _timeline_predicate(
+    anchor_ts: float | None,
+    anchor_id: int,
+    op: str,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build SQLite keyset predicate for canonical (sent_ts, id) ordering.
+
+    NULL sent_ts values sort oldest in SQLite ASC (and last in DESC), so this
+    matches ORDER BY m.sent_ts ASC/DESC, m.id ASC/DESC identically.
+    """
+    if op == "lt":
+        if anchor_ts is not None:
+            return (
+                "((m.sent_ts < ?) OR (m.sent_ts = ? AND m.id < ?) OR m.sent_ts IS NULL)",
+                (anchor_ts, anchor_ts, anchor_id),
+            )
+        return ("(m.sent_ts IS NULL AND m.id < ?)", (anchor_id,))
+    if op == "lte":
+        if anchor_ts is not None:
+            return (
+                "((m.sent_ts < ?) OR (m.sent_ts = ? AND m.id <= ?) OR m.sent_ts IS NULL)",
+                (anchor_ts, anchor_ts, anchor_id),
+            )
+        return ("(m.sent_ts IS NULL AND m.id <= ?)", (anchor_id,))
+    if op == "gt":
+        if anchor_ts is not None:
+            return (
+                "((m.sent_ts > ?) OR (m.sent_ts = ? AND m.id > ?))",
+                (anchor_ts, anchor_ts, anchor_id),
+            )
+        return ("(m.sent_ts IS NOT NULL OR m.id > ?)", (anchor_id,))
+    raise ValueError(f"Unsupported timeline predicate op: {op!r}")
+
+
 class VaultApp:
     """Shared in-process state for HTTP handlers."""
 
@@ -1343,15 +1377,26 @@ def _make_handler(app: VaultApp):
                     dict(r)
                     for r in conn.execute(
                         f"""
-                        SELECT m.chat_jid, m.is_from_me, m.sender_jid, m.sender_name, m.msg_type, m.text, m.caption, m.media_filename
-                        FROM messages m
-                        JOIN (
-                            SELECT chat_jid, MAX(id) AS max_id
-                            FROM messages
-                            WHERE msg_type NOT IN (6, 10)
-                              AND {visible_message_sql("messages")}
-                            GROUP BY chat_jid
-                        ) lm ON lm.max_id = m.id
+                        SELECT chat_jid, is_from_me, sender_jid, sender_name, msg_type, text, caption, media_filename
+                        FROM (
+                            SELECT
+                                m.chat_jid,
+                                m.is_from_me,
+                                m.sender_jid,
+                                m.sender_name,
+                                m.msg_type,
+                                m.text,
+                                m.caption,
+                                m.media_filename,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY m.chat_jid
+                                    ORDER BY m.sent_ts DESC, m.id DESC
+                                ) AS rn
+                            FROM messages m
+                            WHERE m.msg_type NOT IN (6, 10)
+                              AND {visible_message_sql("m")}
+                        )
+                        WHERE rn = 1
                         """
                     ).fetchall()
                 ]
@@ -1939,43 +1984,72 @@ def _make_handler(app: VaultApp):
                     rows = list(reversed(rows))
                 elif around_stanza:
                     pivot = conn.execute(
-                        f"SELECT id FROM messages m WHERE m.chat_jid = ? AND m.stanza_id = ? AND {vis_m}",
+                        f"SELECT id, sent_ts FROM messages m WHERE m.chat_jid = ? AND m.stanza_id = ? AND {vis_m}",
                         (chat_jid, around_stanza),
                     ).fetchone()
                     if not pivot:
                         return self._send_json({"error": "Quoted message not found in chat."}, 404)
                     pid = int(pivot["id"])
+                    pts = float(pivot["sent_ts"]) if pivot["sent_ts"] is not None else None
                     half = max(10, limit // 2)
+                    lte_sql, lte_params = _timeline_predicate(pts, pid, "lte")
+                    gt_sql, gt_params = _timeline_predicate(pts, pid, "gt")
                     before_rows = conn.execute(
-                        base_select + f" WHERE m.chat_jid = ? AND {vis_m} AND m.id <= ? ORDER BY m.id DESC LIMIT ?",
-                        (chat_jid, pid, half + 1),
+                        base_select
+                        + f" WHERE m.chat_jid = ? AND {vis_m} AND {lte_sql} ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
+                        (chat_jid, *lte_params, half + 1),
                     ).fetchall()
                     after_rows = conn.execute(
-                        base_select + f" WHERE m.chat_jid = ? AND {vis_m} AND m.id > ? ORDER BY m.id ASC LIMIT ?",
-                        (chat_jid, pid, half + 1),
+                        base_select
+                        + f" WHERE m.chat_jid = ? AND {vis_m} AND {gt_sql} ORDER BY m.sent_ts ASC, m.id ASC LIMIT ?",
+                        (chat_jid, *gt_params, half + 1),
                     ).fetchall()
                     has_more_before = len(before_rows) > half
                     has_more_after = len(after_rows) > half
                     rows = list(reversed(before_rows[:half])) + after_rows[:half]
                 elif before_id:
-                    rows = conn.execute(
-                        base_select + f" WHERE m.chat_jid = ? AND {vis_m} AND m.id < ? ORDER BY m.id DESC LIMIT ?",
-                        (chat_jid, int(before_id), limit + 1),
-                    ).fetchall()
-                    has_more_before = len(rows) > limit
-                    rows = list(reversed(rows[:limit]))
-                    has_more_after = True
+                    anchor = conn.execute(
+                        "SELECT id, sent_ts FROM messages WHERE chat_jid = ? AND id = ?",
+                        (chat_jid, int(before_id)),
+                    ).fetchone()
+                    if not anchor:
+                        rows = []
+                        has_more_before = False
+                        has_more_after = False
+                    else:
+                        a_ts = float(anchor["sent_ts"]) if anchor["sent_ts"] is not None else None
+                        lt_sql, lt_params = _timeline_predicate(a_ts, int(anchor["id"]), "lt")
+                        rows = conn.execute(
+                            base_select
+                            + f" WHERE m.chat_jid = ? AND {vis_m} AND {lt_sql} ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
+                            (chat_jid, *lt_params, limit + 1),
+                        ).fetchall()
+                        has_more_before = len(rows) > limit
+                        rows = list(reversed(rows[:limit]))
+                        has_more_after = True
                 elif after_id:
-                    rows = conn.execute(
-                        base_select + f" WHERE m.chat_jid = ? AND {vis_m} AND m.id > ? ORDER BY m.id ASC LIMIT ?",
-                        (chat_jid, int(after_id), limit + 1),
-                    ).fetchall()
-                    has_more_after = len(rows) > limit
-                    rows = rows[:limit]
-                    has_more_before = True
+                    anchor = conn.execute(
+                        "SELECT id, sent_ts FROM messages WHERE chat_jid = ? AND id = ?",
+                        (chat_jid, int(after_id)),
+                    ).fetchone()
+                    if not anchor:
+                        rows = []
+                        has_more_before = False
+                        has_more_after = False
+                    else:
+                        a_ts = float(anchor["sent_ts"]) if anchor["sent_ts"] is not None else None
+                        gt_sql, gt_params = _timeline_predicate(a_ts, int(anchor["id"]), "gt")
+                        rows = conn.execute(
+                            base_select
+                            + f" WHERE m.chat_jid = ? AND {vis_m} AND {gt_sql} ORDER BY m.sent_ts ASC, m.id ASC LIMIT ?",
+                            (chat_jid, *gt_params, limit + 1),
+                        ).fetchall()
+                        has_more_after = len(rows) > limit
+                        rows = rows[:limit]
+                        has_more_before = True
                 else:
                     rows = conn.execute(
-                        base_select + f" WHERE m.chat_jid = ? AND {vis_m} ORDER BY m.id DESC LIMIT ?",
+                        base_select + f" WHERE m.chat_jid = ? AND {vis_m} ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
                         (chat_jid, limit + 1),
                     ).fetchall()
                     has_more_before = len(rows) > limit

@@ -642,6 +642,111 @@ class DesktopSyncTests(unittest.TestCase):
                 server.server_close()
                 t.join(timeout=5.0)
 
+    def test_out_of_order_backfill_timeline_and_pagination_ssot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault = root / "vault"
+            init_vault_db(vault)
+            chat_jid = "15550000002@s.whatsapp.net"
+
+            vconn = connect_vault(vault)
+            try:
+                vconn.execute(
+                    "INSERT INTO sources (source_id, label, source_type, uri, is_encrypted, ingested_at) "
+                    "VALUES ('desk-1', 'Desktop', 'live_desktop', '/desk', 0, '2026-12-28T00:00:00+00:00')"
+                )
+                vconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, 'Alice', 'dm', 1798329600)",
+                    (chat_jid,),
+                )
+                # Insert newer Oct-Dec messages FIRST (low autoincrement IDs).
+                vconn.executemany(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text, source_id) "
+                    "VALUES (?, ?, ?, 0, 0, ?, 'desk-1')",
+                    [
+                        (chat_jid, "OCT", 1791000000.0, "oct msg"),
+                        (chat_jid, "NOV", 1794000000.0, "nov msg"),
+                        (chat_jid, "DEC", 1798329600.0, "dec latest"),
+                    ],
+                )
+                # Backfill older Jan-Sep messages SECOND (higher autoincrement IDs),
+                # including a duplicate timestamp tie and a NULL sent_ts row.
+                vconn.executemany(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text, source_id) "
+                    "VALUES (?, ?, ?, 0, 0, ?, 'desk-1')",
+                    [
+                        (chat_jid, "JAN", 1767225600.0, "jan oldest"),
+                        (chat_jid, "SEP-A", 1789000000.0, "sep tie a"),
+                        (chat_jid, "SEP-B", 1789000000.0, "sep tie b"),
+                        (chat_jid, "NULL-TS", None, "undated msg"),
+                    ],
+                )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            expected_order = ["NULL-TS", "JAN", "SEP-A", "SEP-B", "OCT", "NOV", "DEC"]
+            server = create_server(
+                vault,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root / "locations.json",
+            )
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # 1. /api/chats preview must be DEC (not SEP-B / NULL-TS).
+                st, chats_res = _http_json(f"{base}/api/chats")
+                self.assertEqual(st, 200)
+                self.assertEqual(chats_res["chats"][0]["last_message_preview"], "dec latest")
+
+                # 2. Default latest page returns chronologically newest 3 ending with DEC.
+                st, latest_res = _http_json(f"{base}/api/chats/{chat_jid}/messages?limit=3")
+                self.assertEqual(st, 200)
+                self.assertEqual([m["stanza_id"] for m in latest_res["messages"]], ["OCT", "NOV", "DEC"])
+                self.assertTrue(latest_res["has_more_before"])
+
+                # 3. Walk backward via before_id across ALL 7 messages without gaps/dupes.
+                collected_rev: list[dict] = list(latest_res["messages"])
+                has_more = latest_res["has_more_before"]
+                while has_more:
+                    first_id = collected_rev[0]["id"]
+                    st, page = _http_json(f"{base}/api/chats/{chat_jid}/messages?before_id={first_id}&limit=2")
+                    self.assertEqual(st, 200)
+                    collected_rev = list(page["messages"]) + collected_rev
+                    has_more = page["has_more_before"]
+                self.assertEqual([m["stanza_id"] for m in collected_rev], expected_order)
+
+                # 4. Walk forward via after_id from NULL-TS across ALL 7 messages without gaps/dupes.
+                st, fwd_start = _http_json(f"{base}/api/chats/{chat_jid}/messages?around_stanza_id=NULL-TS&limit=1")
+                self.assertEqual(st, 200)
+                collected_fwd: list[dict] = [m for m in fwd_start["messages"] if m["stanza_id"] == "NULL-TS"]
+                self.assertEqual(len(collected_fwd), 1)
+                cursor_id = collected_fwd[0]["id"]
+                while True:
+                    st, page = _http_json(f"{base}/api/chats/{chat_jid}/messages?after_id={cursor_id}&limit=2")
+                    self.assertEqual(st, 200)
+                    batch = page["messages"]
+                    if not batch:
+                        break
+                    collected_fwd.extend(batch)
+                    cursor_id = batch[-1]["id"]
+                    if not page["has_more_after"]:
+                        break
+                self.assertEqual([m["stanza_id"] for m in collected_fwd], expected_order)
+
+                # 5. around_stanza_id on backfilled SEP-A keeps older above and OCT-DEC below.
+                st, around_res = _http_json(f"{base}/api/chats/{chat_jid}/messages?around_stanza_id=SEP-A&limit=20")
+                self.assertEqual(st, 200)
+                self.assertEqual([m["stanza_id"] for m in around_res["messages"]], expected_order)
+            finally:
+                server.vault_app.cancel_all()  # type: ignore[attr-defined]
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
