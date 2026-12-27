@@ -28,6 +28,11 @@ from wa_vault.crypto import (
     discover_local_backups,
     read_backup_metadata,
 )
+from wa_vault.desktop_sync import (
+    DEFAULT_SYNC_INTERVAL_S,
+    DesktopSyncManager,
+    discover_whatsapp_desktop,
+)
 from wa_vault.identity import (
     IdentityResolver,
     clean_person_field,
@@ -35,14 +40,17 @@ from wa_vault.identity import (
     replace_tokens_plain,
 )
 from wa_vault.ingest import (
+    DEFAULT_BACKUP_REMINDER_DAYS,
     WA_SHARED_DOMAIN,
     AccountMismatchError,
     ImportManager,
     check_watched_backups,
     get_vault_account_jid,
     ingest_from_backup_uri,
+    query_maintenance_stats,
     query_storage_breakdown,
 )
+from wa_vault.settings import AppSettings
 from wa_vault.locations import (
     LocationRegistry,
     MoveConflictError,
@@ -355,16 +363,24 @@ class VaultApp:
         vault_dir: Path | None = None,
         *,
         registry_path: Path | None = None,
+        settings: AppSettings | None = None,
     ) -> None:
         self._lock = threading.Lock()
+        self.settings = settings
         self.registry = LocationRegistry(
             registry_path=registry_path,
             initial_locations=[vault_dir] if vault_dir is not None else None,
             active_location=vault_dir,
         )
         self._importers: dict[str, ImportManager] = {}
+        self._desktop_syncs: dict[str, DesktopSyncManager] = {}
         self.mover = VaultMoveManager()
         self._transcode_lock = threading.Lock()
+
+    def reminder_days(self) -> int:
+        if self.settings is not None:
+            return int(self.settings.backup_reminder_days)
+        return DEFAULT_BACKUP_REMINDER_DAYS
 
     @property
     def vault_dir(self) -> Path | None:
@@ -382,6 +398,27 @@ class VaultApp:
                 self._importers[key] = imp
             return imp
 
+    def get_desktop_sync(self, vault_dir: Path | None = None) -> DesktopSyncManager | None:
+        target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target is None:
+            return None
+        key = str(target)
+        with self._lock:
+            mgr = self._desktop_syncs.get(key)
+            if mgr is None:
+                def _is_busy() -> bool:
+                    with self._lock:
+                        imp = self._importers.get(key)
+                    return bool(imp is not None and imp.status().get("running"))
+
+                mgr = DesktopSyncManager(
+                    target,
+                    interval_s=DEFAULT_SYNC_INTERVAL_S,
+                    is_busy_fn=_is_busy,
+                )
+                self._desktop_syncs[key] = mgr
+            return mgr
+
     @property
     def importer(self) -> ImportManager | None:
         return self.get_importer(self.vault_dir)
@@ -398,7 +435,11 @@ class VaultApp:
         key = str(canonical_path(path))
         with self._lock:
             imp = self._importers.get(key)
-        return bool(imp is not None and imp.status().get("running"))
+            ds = self._desktop_syncs.get(key)
+        return bool(
+            (imp is not None and imp.status().get("running"))
+            or (ds is not None and ds.is_syncing())
+        )
 
     def list_inspected_locations(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         active = self.registry.active_path()
@@ -409,6 +450,9 @@ class VaultApp:
         self.mover.cancel()
         with self._lock:
             importers = list(self._importers.values())
+            desktop_syncs = list(self._desktop_syncs.values())
+        for ds in desktop_syncs:
+            ds.stop()
         for imp in importers:
             imp.cancel()
 
@@ -556,6 +600,10 @@ def _make_handler(app: VaultApp):
                 return self._handle_sources(qs)
             if path == "/api/backups/check":
                 return self._handle_backups_check(qs)
+            if path == "/api/desktop-sync/status":
+                return self._handle_desktop_sync_status(qs)
+            if path == "/api/storage/maintenance":
+                return self._handle_storage_maintenance(qs)
             if path == "/api/fs/list":
                 return self._handle_fs_list(qs)
             if path == "/api/import/status":
@@ -634,6 +682,10 @@ def _make_handler(app: VaultApp):
                 return self._handle_sources_add(qs)
             if path == "/api/import/cancel":
                 return self._handle_import_cancel(qs)
+            if path == "/api/desktop-sync/sync":
+                return self._handle_desktop_sync_run(qs)
+            if path == "/api/desktop-sync/config":
+                return self._handle_desktop_sync_config(qs)
             return self._send_json({"error": "Not found"}, 404)
 
         def _resolve_registered_target(self, body: dict[str, Any]) -> tuple[Path | None, bool]:
@@ -860,7 +912,9 @@ def _make_handler(app: VaultApp):
                     """
                 ).fetchone()
                 sources_count = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
-                latest_backup, _, vault_totals = query_storage_breakdown(conn)
+                latest_backup, _, vault_totals = query_storage_breakdown(
+                    conn, reminder_days=app.reminder_days()
+                )
                 acct_jid = get_vault_account_jid(conn)
             finally:
                 conn.close()
@@ -900,6 +954,110 @@ def _make_handler(app: VaultApp):
                     }
                 )
             self._send_json(check_watched_backups(vdir))
+
+        def _handle_desktop_sync_status(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                info = discover_whatsapp_desktop()
+                return self._send_json(
+                    {
+                        **info,
+                        "enabled": False,
+                        "interval_s": DEFAULT_SYNC_INTERVAL_S,
+                        "syncing": False,
+                        "last_sync_at": None,
+                        "last_result": None,
+                        "last_error": None,
+                        "last_error_code": None,
+                        "backup_reminder_days": app.reminder_days(),
+                        "needs_location": True,
+                    }
+                )
+            mgr = app.get_desktop_sync(vdir)
+            assert mgr is not None
+            payload = mgr.status()
+            payload["backup_reminder_days"] = app.reminder_days()
+            self._send_json(payload)
+
+        def _handle_desktop_sync_run(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No active vault location selected."}, 400)
+            mgr = app.get_desktop_sync(vdir)
+            assert mgr is not None
+            try:
+                res = mgr.sync_now(force=True)
+            except AccountMismatchError as exc:
+                return self._send_json({"ok": False, "error": str(exc), "code": "account_mismatch"}, 409)
+            except PermissionError as exc:
+                return self._send_json({"ok": False, "error": str(exc), "code": "permission_denied"}, 403)
+            except FileNotFoundError as exc:
+                return self._send_json({"ok": False, "error": str(exc), "code": "not_found"}, 404)
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc), "code": "error"}, 500)
+            if res.get("skipped") in ("busy", "syncing"):
+                return self._send_json({**res, "error": "Vault is busy with another import or sync."}, 409)
+            self._send_json(res)
+
+        def _handle_desktop_sync_config(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No active vault location selected."}, 400)
+            try:
+                body = self._read_json()
+            except Exception:
+                return self._send_json({"error": "Invalid JSON body."}, 400)
+            if "enabled" not in body or not isinstance(body["enabled"], bool):
+                return self._send_json({"error": "'enabled' boolean is required."}, 400)
+            interval_s: int | None = None
+            if "interval_s" in body and body["interval_s"] is not None:
+                try:
+                    interval_s = int(body["interval_s"])
+                except (TypeError, ValueError):
+                    return self._send_json({"error": "'interval_s' must be an integer."}, 400)
+            mgr = app.get_desktop_sync(vdir)
+            assert mgr is not None
+            status = mgr.set_enabled(body["enabled"], interval_s=interval_s)
+            if app.settings is not None:
+                app.settings.update(desktop_auto_sync=body["enabled"])
+            status["backup_reminder_days"] = app.reminder_days()
+            self._send_json(status)
+
+        def _handle_storage_maintenance(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            rdays = app.reminder_days()
+            if vdir is None or not (vdir / "vault.sqlite").is_file():
+                return self._send_json(
+                    {
+                        "latest_backup": None,
+                        "backup_age_days": None,
+                        "reminder_days": rdays,
+                        "backup_stale": False,
+                        "dedup": {
+                            "total_media_refs": 0,
+                            "unique_blobs": 0,
+                            "duplicate_refs": 0,
+                            "logical_bytes": 0,
+                            "physical_bytes": 0,
+                            "saved_bytes": 0,
+                            "top_duplicates": [],
+                        },
+                    }
+                )
+            conn = connect_vault(vdir, readonly=True)
+            try:
+                stats = query_maintenance_stats(conn, reminder_days=rdays)
+            finally:
+                conn.close()
+            self._send_json(stats)
 
         def _handle_import_status(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)
@@ -969,7 +1127,7 @@ def _make_handler(app: VaultApp):
                         JOIN (
                             SELECT DISTINCT media_rel_path AS rel
                             FROM messages
-                            WHERE source_id = ? AND media_rel_path IS NOT NULL AND media_sha256 IS NULL
+                            WHERE media_rel_path IS NOT NULL AND media_sha256 IS NULL
                             UNION
                             SELECT DISTINCT avatar_rel_path AS rel
                             FROM chats
@@ -977,7 +1135,7 @@ def _make_handler(app: VaultApp):
                         ) p ON p.rel = b.relative_path
                         WHERE b.source_id = ? AND b.domain = ?
                         """,
-                        (sid, sid, WA_SHARED_DOMAIN),
+                        (sid, WA_SHARED_DOMAIN),
                     ).fetchone()
                     d["pending_media_files"] = int(pend_row[0] or 0)
                     d["pending_media_bytes"] = int(pend_row[1] or 0)
@@ -1178,7 +1336,9 @@ def _make_handler(app: VaultApp):
             conn = connect_vault(vdir, readonly=True)
             try:
                 rows = [dict(r) for r in conn.execute("SELECT * FROM chats")]
-                latest_backup, breakdown_map, vault_totals = query_storage_breakdown(conn)
+                latest_backup, breakdown_map, vault_totals = query_storage_breakdown(
+                    conn, reminder_days=app.reminder_days()
+                )
                 last_msg_rows = [
                     dict(r)
                     for r in conn.execute(
@@ -2182,9 +2342,10 @@ def create_server(
     port: int = 8765,
     *,
     registry_path: Path | None = None,
+    settings: AppSettings | None = None,
 ) -> ThreadingHTTPServer:
     """Create the local HTTP server bound strictly to host:port."""
-    app = VaultApp(vault_dir, registry_path=registry_path)
+    app = VaultApp(vault_dir, registry_path=registry_path, settings=settings)
     handler = _make_handler(app)
     server = ThreadingHTTPServer((host, port), handler)
     server.vault_app = app  # type: ignore[attr-defined]
@@ -2197,8 +2358,15 @@ def serve(
     port: int = 8765,
     *,
     registry_path: Path | None = None,
+    settings: AppSettings | None = None,
 ) -> None:
-    server = create_server(vault_dir, host=host, port=port, registry_path=registry_path)
+    server = create_server(
+        vault_dir,
+        host=host,
+        port=port,
+        registry_path=registry_path,
+        settings=settings,
+    )
     active = server.vault_app.vault_dir  # type: ignore[attr-defined]
     print(f"WhatsApp Vault Alpha serving at http://{host}:{port} (vault: {active})", flush=True)
     try:

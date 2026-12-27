@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from wa_vault.crypto import discover_local_backups
+from wa_vault.desktop_sync import ingest_from_desktop
 from wa_vault.ingest import (
     check_watched_backups,
     ingest_from_decrypted_files,
@@ -86,6 +87,13 @@ def cmd_check(args: argparse.Namespace) -> None:
     print(json.dumps(check_watched_backups(vault_dir), indent=2))
 
 
+def cmd_sync_desktop(args: argparse.Namespace) -> None:
+    vault_dir = Path(args.vault).expanduser().resolve()
+    desktop_dir = Path(args.desktop_dir).expanduser().resolve() if args.desktop_dir else None
+    stats = ingest_from_desktop(vault_dir, desktop_dir, account_phone=args.account_phone)
+    print(json.dumps(stats, indent=2))
+
+
 def _add_init_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vault", required=True, help="Target vault directory.")
     parser.add_argument("--source-id", default="primary-ios", help="Unique source identifier.")
@@ -146,6 +154,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk = sub.add_parser("check", help="Check watched and discovered backups against the vault.")
     p_chk.add_argument("--vault", required=True, help="Vault directory.")
     p_chk.set_defaults(func=cmd_check)
+
+    p_sync = sub.add_parser(
+        "sync-desktop",
+        help="Snapshot macOS WhatsApp Desktop read-only and merge new messages/media into a vault.",
+    )
+    p_sync.add_argument("--vault", required=True, help="Target vault directory.")
+    p_sync.add_argument("--desktop-dir", default=None, help="Optional override path to WhatsApp Desktop Group Container.")
+    p_sync.add_argument("--account-phone", default=None, help="Optional account phone/JID fallback.")
+    p_sync.set_defaults(func=cmd_sync_desktop)
 
     return parser
 

@@ -346,10 +346,14 @@
     });
     $$(".view").forEach((v) => v.classList.remove("active"));
     $(`#view-${viewName}`).classList.add("active");
-    if (viewName === "storage") loadStorageTable();
+    if (viewName === "storage") {
+      loadStorageTable();
+      loadStorageMaintenance();
+    }
     if (viewName === "sources") {
       loadSources();
       checkBackups();
+      loadDesktopSyncStatus();
     }
     if (viewName === "locations") {
       refreshLocations();
@@ -1914,11 +1918,84 @@
     if (data.latest_backup?.snapshot_date) {
       updateBackupNote(data.latest_backup.snapshot_date, data.latest_backup.source_count);
     }
+    renderFreshnessBanner(data.latest_backup);
     if (data.storage) {
       renderStorageKpis(data.storage);
     }
     renderStorageTable();
   }
+
+  function renderFreshnessBanner(latestBackup) {
+    const banner = $("#storage-freshness-banner");
+    const textEl = $("#storage-freshness-text");
+    if (!banner || !textEl) return;
+    if (latestBackup && latestBackup.backup_stale && latestBackup.backup_age_days != null) {
+      textEl.textContent = `Last iPhone Finder backup was ${latestBackup.backup_age_days} day${latestBackup.backup_age_days === 1 ? "" : "s"} ago — back up in Finder to refresh Safe to Clear.`;
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+      textEl.textContent = "";
+    }
+  }
+
+  async function loadStorageMaintenance() {
+    const card = $("#storage-dedup-card");
+    const summaryEl = $("#storage-dedup-summary");
+    const toggleBtn = $("#storage-dedup-toggle");
+    const listEl = $("#storage-dedup-list");
+    if (!card || !summaryEl || !toggleBtn || !listEl) return;
+    try {
+      const data = await api("/api/storage/maintenance");
+      renderFreshnessBanner(
+        data.latest_backup
+          ? {
+              ...data.latest_backup,
+              backup_age_days: data.backup_age_days,
+              backup_stale: data.backup_stale,
+              reminder_days: data.reminder_days,
+            }
+          : null
+      );
+      const dedup = data.dedup || {};
+      const totalRefs = Number(dedup.total_media_refs || 0);
+      const uniqBlobs = Number(dedup.unique_blobs || 0);
+      const dupRefs = Number(dedup.duplicate_refs || 0);
+      const savedBytes = Number(dedup.saved_bytes || 0);
+      if (totalRefs === 0) {
+        card.classList.add("hidden");
+        return;
+      }
+      card.classList.remove("hidden");
+      summaryEl.textContent = `${uniqBlobs.toLocaleString()} unique files stored for ${totalRefs.toLocaleString()} message references · ${dupRefs.toLocaleString()} duplicate${dupRefs === 1 ? "" : "s"} · ${fmtBytes(savedBytes)} saved`;
+      const top = dedup.top_duplicates || [];
+      if (!top.length) {
+        toggleBtn.classList.add("hidden");
+        listEl.classList.add("hidden");
+        listEl.innerHTML = "";
+        return;
+      }
+      toggleBtn.classList.remove("hidden");
+      listEl.innerHTML = top.map((d) => {
+        const label = d.sample_filename || `${d.mime || "media"}${d.ext ? ` (${d.ext})` : ""}`;
+        return `
+          <div class="dedup-row">
+            <span class="dedup-name">${escapeHtml(label)}</span>
+            <span class="muted small">${Number(d.ref_count || 0)}× across ${Number(d.chat_count || 0)} chat${Number(d.chat_count || 0) === 1 ? "" : "s"} · ${fmtBytes(d.size)} each · <strong>${fmtBytes(d.saved_bytes)} saved</strong></span>
+          </div>
+        `;
+      }).join("");
+    } catch (_err) {
+      card.classList.add("hidden");
+    }
+  }
+
+  $("#storage-dedup-toggle")?.addEventListener("click", () => {
+    const listEl = $("#storage-dedup-list");
+    const btn = $("#storage-dedup-toggle");
+    if (!listEl || !btn) return;
+    const isHidden = listEl.classList.toggle("hidden");
+    btn.textContent = isHidden ? "Show Top Duplicates" : "Hide Top Duplicates";
+  });
 
   function renderStorageTable() {
     $("#storage-filtered-count").textContent = state.storageChats.length.toLocaleString();
@@ -2153,9 +2230,10 @@
     state.sourcesCache = sources;
     const allChats = chatsData.chats || [];
 
+    const iosSources = sources.filter((s) => s.source_type !== "live_desktop");
     const srcSelect = $("#import-source");
-    srcSelect.innerHTML = sources.length
-      ? sources.map((s) => {
+    srcSelect.innerHTML = iosSources.length
+      ? iosSources.map((s) => {
           const pending = Number(s.pending_media_files || 0);
           const pendingBytes = Number(s.pending_media_bytes || 0);
           const label = `${s.device_name || s.label} — ${pending.toLocaleString()} files (${fmtBytes(pendingBytes)}) pending`;
@@ -2179,11 +2257,17 @@
       el.innerHTML = `<div class="card muted small">No backups imported yet.</div>`;
     } else {
       el.innerHTML = sources.map((s) => {
+        const isDesktop = s.source_type === "live_desktop";
         const pending = Number(s.pending_media_files || 0);
-        const badge = pending === 0
-          ? `<span class="badge badge-safe_to_clear">Fully imported</span>`
-          : `<span class="badge badge-needs_import">${pending.toLocaleString()} pending (${fmtBytes(s.pending_media_bytes)})</span>`;
+        const badge = isDesktop
+          ? `<span class="badge badge-loc-online">Live Desktop</span>`
+          : (pending === 0
+              ? `<span class="badge badge-safe_to_clear">Fully imported</span>`
+              : `<span class="badge badge-needs_import">${pending.toLocaleString()} pending (${fmtBytes(s.pending_media_bytes)})</span>`);
         const acctMeta = s.account_phone ? `Account: ${escapeHtml(s.account_phone)} · ` : "";
+        const typeDesc = isDesktop
+          ? "Live Mac Desktop snapshot"
+          : (s.is_encrypted ? "Encrypted iOS backup" : "Unencrypted backup");
         return `
           <div class="card">
             <div class="row-between">
@@ -2194,13 +2278,115 @@
               ${badge}
             </div>
             <div class="muted small" style="margin-top:6px">
-              ${acctMeta}Snapshot: ${escapeHtml(fmtSnapshotDateTime(s.snapshot_date) || "—")} · ${s.is_encrypted ? "Encrypted iOS backup" : "Unencrypted backup"} · ${Number(s.message_count || 0).toLocaleString()} messages · ${Number(s.indexed_files || 0).toLocaleString()} indexed media files
+              ${acctMeta}Snapshot: ${escapeHtml(fmtSnapshotDateTime(s.snapshot_date) || "—")} · ${typeDesc} · ${Number(s.message_count || 0).toLocaleString()} messages${isDesktop ? "" : ` · ${Number(s.indexed_files || 0).toLocaleString()} indexed media files`}
             </div>
           </div>
         `;
       }).join("");
     }
   }
+
+  // Live Mac WhatsApp Desktop Sync
+  function renderDesktopSyncStatus(data) {
+    const badge = $("#desktop-sync-badge");
+    const meta = $("#desktop-sync-meta");
+    const errBox = $("#desktop-sync-error");
+    const toggle = $("#desktop-auto-sync-toggle");
+    const syncBtn = $("#desktop-sync-now-btn");
+    if (!badge || !meta || !errBox || !toggle || !syncBtn) return;
+
+    toggle.checked = !!data.enabled;
+    syncBtn.disabled = !data.available || !!data.syncing;
+
+    if (data.syncing) {
+      badge.textContent = "Syncing…";
+      badge.className = "badge badge-needs_import";
+    } else if (data.last_error_code === "account_mismatch") {
+      badge.textContent = "Account Mismatch";
+      badge.className = "badge badge-needs_import";
+    } else if (data.permission_denied) {
+      badge.textContent = "Full Disk Access Needed";
+      badge.className = "badge badge-needs_import";
+    } else if (!data.available) {
+      badge.textContent = "Not Detected";
+      badge.className = "badge badge-text_only";
+    } else {
+      badge.textContent = data.enabled ? "Auto-Sync On" : "Ready";
+      badge.className = "badge badge-loc-online";
+    }
+
+    const parts = [];
+    if (data.consumer_version) parts.push(`Desktop v${data.consumer_version}`);
+    if (data.account_phone) parts.push(`Account: ${data.account_phone}`);
+    if (data.last_sync_at) parts.push(`Last synced: ${fmtSnapshotDateTime(data.last_sync_at)}`);
+    if (data.last_result) {
+      const r = data.last_result;
+      parts.push(`${Number(r.messages || 0).toLocaleString()} msgs · ${Number(r.media_vaulted || 0).toLocaleString()} new media vaulted`);
+    }
+    if (!parts.length) {
+      parts.push(data.error || "Reads an atomic local snapshot of WhatsApp Desktop without touching WhatsApp servers.");
+    }
+    meta.textContent = parts.join(" · ");
+
+    const errText = data.last_error || (data.permission_denied ? data.error : null);
+    if (errText) {
+      errBox.textContent = errText;
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+  }
+
+  async function loadDesktopSyncStatus() {
+    try {
+      const data = await api("/api/desktop-sync/status");
+      renderDesktopSyncStatus(data);
+    } catch (_err) {
+      // Ignore transient polling failures
+    }
+  }
+
+  $("#desktop-sync-now-btn")?.addEventListener("click", async () => {
+    const btn = $("#desktop-sync-now-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Syncing…";
+    }
+    try {
+      const res = await api("/api/desktop-sync/sync", { method: "POST" });
+      if (res.ok) {
+        showToast(`Desktop synced: ${Number(res.messages || 0).toLocaleString()} msgs, ${Number(res.media_vaulted || 0).toLocaleString()} new media.`);
+        await Promise.all([loadDesktopSyncStatus(), loadSources(), loadChats()]);
+      } else {
+        showToast(res.error || "Sync skipped.");
+        await loadDesktopSyncStatus();
+      }
+    } catch (err) {
+      showToast(err.message || "Desktop sync failed.");
+      await loadDesktopSyncStatus();
+    } finally {
+      if (btn) {
+        btn.textContent = "Sync Now";
+      }
+    }
+  });
+
+  $("#desktop-auto-sync-toggle")?.addEventListener("change", async (ev) => {
+    const enabled = !!ev.target.checked;
+    try {
+      const data = await api("/api/desktop-sync/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      renderDesktopSyncStatus(data);
+      showToast(enabled ? "Live Desktop auto-sync enabled (30s)." : "Live Desktop auto-sync paused.");
+    } catch (err) {
+      ev.target.checked = !enabled;
+      showToast(err.message || "Could not update auto-sync setting.");
+    }
+  });
 
   // Folder Browser Modal
   function openFolderModal(opts = {}) {

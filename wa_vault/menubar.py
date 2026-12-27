@@ -65,6 +65,7 @@ class DesktopServerController:
                     host=host,
                     port=port,
                     registry_path=self.registry_path,
+                    settings=self.settings,
                 )
             except OSError as exc:
                 if exc.errno != errno.EADDRINUSE or port == 0:
@@ -77,6 +78,7 @@ class DesktopServerController:
                             host=host,
                             port=fallback_port,
                             registry_path=self.registry_path,
+                            settings=self.settings,
                         )
                         break
                     except OSError as fb_exc:
@@ -88,7 +90,14 @@ class DesktopServerController:
                         host=host,
                         port=0,
                         registry_path=self.registry_path,
+                        settings=self.settings,
                     )
+            if self.settings.desktop_auto_sync:
+                vault_app = getattr(server, "vault_app", None)
+                if vault_app is not None and vault_app.vault_dir is not None:
+                    mgr = vault_app.get_desktop_sync(vault_app.vault_dir)
+                    if mgr is not None:
+                        mgr.set_enabled(True)
             thread = threading.Thread(
                 target=server.serve_forever,
                 name="wa-vault-http",
@@ -98,6 +107,28 @@ class DesktopServerController:
             self._thread = thread
             thread.start()
             return self.local_url()
+
+    def sync_desktop_now(self) -> bool:
+        """Trigger a background live Mac WhatsApp Desktop snapshot sync for the active vault."""
+        with self._lock:
+            server = self._server
+        if server is None:
+            return False
+        vault_app = getattr(server, "vault_app", None)
+        if vault_app is None or vault_app.vault_dir is None:
+            return False
+        mgr = vault_app.get_desktop_sync(vault_app.vault_dir)
+        if mgr is None:
+            return False
+
+        def _bg() -> None:
+            try:
+                mgr.sync_now(force=True)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, name="wa-vault-desktop-sync-once", daemon=True).start()
+        return True
 
     def stop(self) -> None:
         with self._lock:
@@ -203,6 +234,9 @@ def run_macos_menubar(
         def openBrowser_(self, _sender) -> None:
             webbrowser.open(self._ctrl.local_url())
 
+        def syncDesktopNow_(self, _sender) -> None:
+            self._ctrl.sync_desktop_now()
+
         def copyLanUrl_(self, _sender) -> None:
             lan = self._ctrl.lan_urls()
             url = lan[0] if lan else self._ctrl.local_url()
@@ -261,6 +295,12 @@ def run_macos_menubar(
     )
     open_item.setTarget_(delegate)
     menu.addItem_(open_item)
+
+    sync_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "Sync Mac Desktop Now", "syncDesktopNow:", ""
+    )
+    sync_item.setTarget_(delegate)
+    menu.addItem_(sync_item)
 
     copy_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "Copy iPhone / LAN URL", "copyLanUrl:", ""

@@ -189,6 +189,10 @@
             </div>
           </header>
 
+          <div id="storage-freshness-banner" class="freshness-banner hidden">
+            <span id="storage-freshness-text"></span>
+          </div>
+
           <div id="storage-legend" class="storage-legend">
             <span><strong>On Computer</strong> = safely vaulted here</span>
             <span>·</span>
@@ -220,6 +224,17 @@
               <div class="kpi-value" id="kpi-vault-only">0 files · 0 B</div>
               <div class="kpi-sub" id="kpi-vault-only-sub">Cleaned or older backups</div>
             </div>
+          </div>
+
+          <div id="storage-dedup-card" class="card dedup-card hidden">
+            <div class="row-between">
+              <div>
+                <strong>Deduplication Savings</strong>
+                <span id="storage-dedup-summary" class="muted small" style="margin-left:8px"></span>
+              </div>
+              <button id="storage-dedup-toggle" type="button" class="btn btn-sm btn-ghost hidden">Show Top Duplicates</button>
+            </div>
+            <div id="storage-dedup-list" class="dedup-list hidden"></div>
           </div>
 
           <div class="toolbar">
@@ -298,6 +313,27 @@
               <button id="backups-check-btn" type="button" class="btn btn-primary">Check for New Backups</button>
             </div>
           </header>
+
+          <div id="desktop-sync-card" class="card desktop-sync-card">
+            <div class="row-between" style="margin-bottom:6px">
+              <div class="row-gap">
+                <h2 style="margin:0">Live Mac WhatsApp Desktop</h2>
+                <span id="desktop-sync-badge" class="badge badge-text_only">Checking…</span>
+              </div>
+              <div class="header-actions">
+                <button id="desktop-sync-now-btn" type="button" class="btn btn-sm btn-primary">Sync Now</button>
+              </div>
+            </div>
+            <div id="desktop-sync-meta" class="muted small">Reads an atomic local snapshot of WhatsApp Desktop without touching WhatsApp servers.</div>
+            <div class="desktop-sync-controls">
+              <label class="inline-check checkbox-line" style="margin-top:0">
+                <input type="checkbox" id="desktop-auto-sync-toggle">
+                Auto-sync every 30 seconds while app is running
+              </label>
+            </div>
+            <div class="muted small desktop-sync-tip">Tip: Keep WhatsApp Desktop on the chat list (press <code>Esc</code> before minimizing) so incoming chats aren't marked read (blue ticks).</div>
+            <div id="desktop-sync-error" class="error-box hidden" style="margin-top:8px"></div>
+          </div>
 
           <div class="card">
             <div class="row-between" style="margin-bottom:8px">

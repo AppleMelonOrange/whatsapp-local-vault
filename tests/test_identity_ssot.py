@@ -196,7 +196,7 @@ class IdentitySSOTTests(unittest.TestCase):
             conn = connect_vault(vault_dir)
             try:
                 conn.execute(
-                    "INSERT INTO sources (source_id, label, source_type, uri, ingested_at) VALUES ('s1', 'B1', 'local', 'file:///b1', '2026-01-01')"
+                    "INSERT INTO sources (source_id, label, source_type, uri, ingested_at) VALUES ('s1', 'B1', 'local_ios_backup', 'file:///b1', '2026-01-01')"
                 )
                 conn.executemany(
                     "INSERT INTO lid_mappings (lid_jid, canonical_jid) VALUES (?, ?)",

@@ -92,8 +92,14 @@ def _validate_port(value: int) -> int:
     return value
 
 
+def _validate_reminder_days(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 365):
+        raise ValueError(f"backup_reminder_days must be an integer between 0 and 365; got {value!r}")
+    return value
+
+
 class AppSettings:
-    """Thread-safe persistent desktop settings (bind mode, port, launch behavior)."""
+    """Thread-safe persistent desktop settings (bind mode, port, launch, sync, maintenance)."""
 
     def __init__(self, settings_path: Path | None = None) -> None:
         self.settings_path = settings_path
@@ -101,6 +107,8 @@ class AppSettings:
         self.bind_mode: str = "local"
         self.port: int = 8765
         self.open_browser_on_launch: bool = True
+        self.desktop_auto_sync: bool = False
+        self.backup_reminder_days: int = 14
         self._load()
 
     def _load(self) -> None:
@@ -119,6 +127,11 @@ class AppSettings:
             self.port = raw_port
         if isinstance(raw.get("open_browser_on_launch"), bool):
             self.open_browser_on_launch = raw["open_browser_on_launch"]
+        if isinstance(raw.get("desktop_auto_sync"), bool):
+            self.desktop_auto_sync = raw["desktop_auto_sync"]
+        raw_days = raw.get("backup_reminder_days")
+        if isinstance(raw_days, int) and not isinstance(raw_days, bool) and 0 <= raw_days <= 365:
+            self.backup_reminder_days = raw_days
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -149,6 +162,8 @@ class AppSettings:
                 "bind_mode": self.bind_mode,
                 "port": self.port,
                 "open_browser_on_launch": self.open_browser_on_launch,
+                "desktop_auto_sync": self.desktop_auto_sync,
+                "backup_reminder_days": self.backup_reminder_days,
             }
 
     def update(
@@ -157,6 +172,8 @@ class AppSettings:
         bind_mode: str | None = None,
         port: int | None = None,
         open_browser_on_launch: bool | None = None,
+        desktop_auto_sync: bool | None = None,
+        backup_reminder_days: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             new_bind_mode = (
@@ -168,8 +185,20 @@ class AppSettings:
                 if open_browser_on_launch is not None
                 else self.open_browser_on_launch
             )
+            new_auto_sync = (
+                bool(desktop_auto_sync)
+                if desktop_auto_sync is not None
+                else self.desktop_auto_sync
+            )
+            new_reminder_days = (
+                _validate_reminder_days(backup_reminder_days)
+                if backup_reminder_days is not None
+                else self.backup_reminder_days
+            )
             self.bind_mode = new_bind_mode
             self.port = new_port
             self.open_browser_on_launch = new_open
+            self.desktop_auto_sync = new_auto_sync
+            self.backup_reminder_days = new_reminder_days
             self._save()
             return self.to_dict()

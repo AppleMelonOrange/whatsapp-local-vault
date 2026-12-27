@@ -55,6 +55,8 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
                     "bind_mode": "network",
                     "port": 8799,
                     "open_browser_on_launch": False,
+                    "desktop_auto_sync": False,
+                    "backup_reminder_days": 14,
                 },
             )
             self.assertEqual(s1.host(), "0.0.0.0")

@@ -62,6 +62,9 @@ WA_SHARED_PLIST_REL = "Library/Preferences/group.net.whatsapp.WhatsApp.shared.pl
 HOME_DOMAIN = "HomeDomain"
 ADDRESSBOOK_REL_PATH = "Library/AddressBook/AddressBook.sqlitedb"
 LID_REL_PATH = "LID.sqlite"
+IOS_BACKUP_SOURCE_TYPES = ("local_ios_backup", "ssh_ios_backup")
+LIVE_DESKTOP_SOURCE_TYPE = "live_desktop"
+DEFAULT_BACKUP_REMINDER_DAYS = 14
 
 _DEFAULT_MIME_BY_TYPE = {
     1: "image/jpeg",
@@ -307,23 +310,58 @@ def derive_storage_status(
     return "text_only"
 
 
+def compute_backup_age_days(snapshot_or_iso: str | None, *, now: dt.datetime | None = None) -> int | None:
+    """Compute whole UTC days elapsed since a backup snapshot ISO/date string."""
+    if not snapshot_or_iso:
+        return None
+    raw = str(snapshot_or_iso).strip()
+    if not raw:
+        return None
+    parsed: dt.datetime | None = None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = dt.datetime.strptime(raw[:10], "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    ref = now if now is not None else dt.datetime.now(tz=dt.timezone.utc)
+    delta_days = (ref - parsed).total_seconds() / 86400.0
+    return max(0, int(delta_days))
+
+
 def query_storage_breakdown(
     conn: sqlite3.Connection,
+    *,
+    reminder_days: int = DEFAULT_BACKUP_REMINDER_DAYS,
 ) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]], dict[str, int]]:
-    """Compute 3-bucket media breakdown from messages + latest backup_file_index (Structural SSOT)."""
+    """Compute 3-bucket media breakdown from messages + latest iOS backup_file_index (Structural SSOT)."""
+    ios_ph = ",".join("?" for _ in IOS_BACKUP_SOURCE_TYPES)
     latest_row = conn.execute(
-        """
+        f"""
         SELECT source_id, label, device_name, device_udid, snapshot_date, ingested_at
         FROM sources
+        WHERE source_type IN ({ios_ph})
         ORDER BY COALESCE(snapshot_date, ingested_at) DESC, ingested_at DESC
         LIMIT 1
-        """
+        """,
+        IOS_BACKUP_SOURCE_TYPES,
     ).fetchone()
     latest_backup: dict[str, Any] | None = None
     latest_source_id: str | None = None
     if latest_row:
-        source_count = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
+        source_count = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM sources WHERE source_type IN ({ios_ph})",
+                IOS_BACKUP_SOURCE_TYPES,
+            ).fetchone()[0]
+            or 0
+        )
         latest_source_id = str(latest_row["source_id"])
+        snap_ref = latest_row["snapshot_date"] or latest_row["ingested_at"]
+        age_days = compute_backup_age_days(snap_ref)
         latest_backup = {
             "source_id": latest_source_id,
             "label": latest_row["label"],
@@ -332,6 +370,9 @@ def query_storage_breakdown(
             "snapshot_date": latest_row["snapshot_date"],
             "ingested_at": latest_row["ingested_at"],
             "source_count": source_count,
+            "backup_age_days": age_days,
+            "reminder_days": reminder_days,
+            "backup_stale": bool(reminder_days > 0 and age_days is not None and age_days >= reminder_days),
         }
 
     breakdown_map: dict[str, dict[str, Any]] = {}
@@ -423,6 +464,117 @@ def query_storage_breakdown(
         - totals["vault_only_chats"],
     )
     return latest_backup, breakdown_map, totals
+
+
+def query_maintenance_stats(
+    conn: sqlite3.Connection,
+    *,
+    reminder_days: int = DEFAULT_BACKUP_REMINDER_DAYS,
+) -> dict[str, Any]:
+    """Compute backup freshness and cross-chat media deduplication stats directly from DB (SSOT)."""
+    ios_ph = ",".join("?" for _ in IOS_BACKUP_SOURCE_TYPES)
+    latest_row = conn.execute(
+        f"""
+        SELECT source_id, label, device_name, device_udid, snapshot_date, ingested_at
+        FROM sources
+        WHERE source_type IN ({ios_ph})
+        ORDER BY COALESCE(snapshot_date, ingested_at) DESC, ingested_at DESC
+        LIMIT 1
+        """,
+        IOS_BACKUP_SOURCE_TYPES,
+    ).fetchone()
+    latest_backup: dict[str, Any] | None = None
+    age_days: int | None = None
+    if latest_row:
+        snap_ref = latest_row["snapshot_date"] or latest_row["ingested_at"]
+        age_days = compute_backup_age_days(snap_ref)
+        latest_backup = {
+            "source_id": str(latest_row["source_id"]),
+            "label": latest_row["label"],
+            "device_name": latest_row["device_name"],
+            "device_udid": latest_row["device_udid"],
+            "snapshot_date": latest_row["snapshot_date"],
+            "ingested_at": latest_row["ingested_at"],
+        }
+    backup_stale = bool(reminder_days > 0 and age_days is not None and age_days >= reminder_days)
+
+    agg_row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total_media_refs,
+            COALESCE(SUM(COALESCE(mb.size, m.media_size, 0)), 0) AS logical_bytes
+        FROM messages m
+        LEFT JOIN media_blobs mb ON mb.sha256 = m.media_sha256
+        WHERE m.media_sha256 IS NOT NULL
+        """
+    ).fetchone()
+    uniq_row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS unique_blobs,
+            COALESCE(SUM(COALESCE(mb.size, 0)), 0) AS physical_bytes
+        FROM (SELECT DISTINCT media_sha256 FROM messages WHERE media_sha256 IS NOT NULL) u
+        LEFT JOIN media_blobs mb ON mb.sha256 = u.media_sha256
+        """
+    ).fetchone()
+
+    total_refs = int(agg_row["total_media_refs"] or 0)
+    logical_bytes = int(agg_row["logical_bytes"] or 0)
+    unique_blobs = int(uniq_row["unique_blobs"] or 0)
+    physical_bytes = int(uniq_row["physical_bytes"] or 0)
+    duplicate_refs = max(0, total_refs - unique_blobs)
+    saved_bytes = max(0, logical_bytes - physical_bytes)
+
+    top_duplicates = []
+    for row in conn.execute(
+        """
+        SELECT
+            m.media_sha256 AS sha256,
+            mb.ext AS ext,
+            COALESCE(mb.mime, MAX(m.media_mime)) AS mime,
+            COALESCE(mb.size, MAX(m.media_size), 0) AS size,
+            COUNT(*) AS ref_count,
+            COUNT(DISTINCT m.chat_jid) AS chat_count,
+            MAX(m.media_filename) AS sample_filename
+        FROM messages m
+        LEFT JOIN media_blobs mb ON mb.sha256 = m.media_sha256
+        WHERE m.media_sha256 IS NOT NULL
+        GROUP BY m.media_sha256
+        HAVING COUNT(*) >= 2
+        ORDER BY (COUNT(*) - 1) * COALESCE(mb.size, MAX(m.media_size), 0) DESC, COUNT(*) DESC
+        LIMIT 15
+        """
+    ):
+        size_b = int(row["size"] or 0)
+        ref_c = int(row["ref_count"] or 0)
+        top_duplicates.append(
+            {
+                "sha256": str(row["sha256"]),
+                "ext": row["ext"],
+                "mime": row["mime"],
+                "size": size_b,
+                "ref_count": ref_c,
+                "chat_count": int(row["chat_count"] or 0),
+                "saved_bytes": max(0, (ref_c - 1) * size_b),
+                "sample_filename": row["sample_filename"],
+            }
+        )
+
+    return {
+        "latest_backup": latest_backup,
+        "backup_age_days": age_days,
+        "reminder_days": reminder_days,
+        "backup_stale": backup_stale,
+        "dedup": {
+            "total_media_refs": total_refs,
+            "unique_blobs": unique_blobs,
+            "duplicate_refs": duplicate_refs,
+            "logical_bytes": logical_bytes,
+            "physical_bytes": physical_bytes,
+            "saved_bytes": saved_bytes,
+            "top_duplicates": top_duplicates,
+        },
+    }
 
 
 def _pick_lid_columns(cols: list[str]) -> tuple[str, str] | None:
@@ -816,14 +968,85 @@ def recompute_chat_stats(
         )
 
 
+def _resolve_local_media_candidate(
+    local_media_root: Path,
+    raw_local: str,
+) -> tuple[str, Path | None]:
+    """Normalize a ChatStorage ZMEDIALOCALPATH into canonical Message/... form and locate on disk."""
+    stripped = raw_local.lstrip("/")
+    canonical_rel = stripped if stripped.startswith("Message/") else f"Message/{stripped}"
+    root_resolved = local_media_root.resolve()
+    for candidate_rel in (canonical_rel, stripped):
+        try:
+            candidate = (root_resolved / candidate_rel).resolve()
+            candidate.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if candidate.is_file():
+            return canonical_rel, candidate
+    return canonical_rel, None
+
+
+def _vault_local_media_file(
+    media_root: Path,
+    vconn: sqlite3.Connection,
+    source_id: str,
+    src_path: Path,
+    rel_path: str,
+    mime: str | None,
+) -> tuple[str, int]:
+    """Hash and atomically copy a local media file into vault_dir/media/ (deduped by SHA-256)."""
+    ext = Path(rel_path).suffix.lower() or Path(src_path).suffix.lower()
+    hasher = hashlib.sha256()
+    media_root.mkdir(parents=True, exist_ok=True)
+    chmod_private(media_root, is_dir=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_local_", dir=str(media_root))
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out_fh, open(src_path, "rb") as in_fh:
+            while True:
+                chunk = in_fh.read(256 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                out_fh.write(chunk)
+                total += len(chunk)
+        sha = hasher.hexdigest()
+        shard_dir = media_root / sha[:2]
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        chmod_private(shard_dir, is_dir=True)
+        rel_disk = f"{sha[:2]}/{sha}{ext}"
+        final_path = media_root / rel_disk
+        if final_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        else:
+            os.replace(tmp_path, final_path)
+            chmod_private(final_path)
+        actual_size = final_path.stat().st_size
+        resolved_mime = mime or _guess_mime(rel_path, None, 0)
+        vconn.execute(
+            """
+            INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path, source_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sha256) DO NOTHING
+            """,
+            (sha, ext, resolved_mime, actual_size, rel_disk, source_id),
+        )
+        return sha, actual_size
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def ingest_from_decrypted_files(
     vault_dir: Path,
     source_id: str,
     label: str,
     source_uri: str,
     chat_db_path: Path,
-    manifest_db_path: Path,
-    manifest_plist_path: Path,
+    manifest_db_path: Path | None = None,
+    manifest_plist_path: Path | None = None,
     contacts_db_path: Path | None = None,
     addressbook_db_path: Path | None = None,
     lid_db_path: Path | None = None,
@@ -833,18 +1056,30 @@ def ingest_from_decrypted_files(
     earliest_n: int | None = None,
     account_phone: str | None = None,
     shared_plist_path: Path | None = None,
+    *,
+    source_type: str | None = None,
+    local_media_root: Path | None = None,
 ) -> dict[str, Any]:
     """Ingest chats/messages/contacts/manifest rows read-only into vault.sqlite.
 
-    Supports idempotent multi-backup merging via UNIQUE(chat_jid, stanza_id).
+    Supports idempotent multi-backup merging via UNIQUE(chat_jid, stanza_id),
+    as well as manifest-less live macOS WhatsApp Desktop snapshots.
     Never deletes existing messages or modifies the input databases.
     """
     init_vault_db(vault_dir)
 
-    manifest_plist_bytes = manifest_plist_path.read_bytes()
-    m_plist = plistlib.loads(manifest_plist_bytes)
-    is_encrypted = 1 if m_plist.get("IsEncrypted") else 0
-    source_type = "ssh_ios_backup" if source_uri.startswith("ssh://") else "local_ios_backup"
+    manifest_plist_bytes: bytes | None = None
+    is_encrypted = 0
+    if manifest_plist_path is not None:
+        manifest_plist_bytes = manifest_plist_path.read_bytes()
+        m_plist = plistlib.loads(manifest_plist_bytes)
+        is_encrypted = 1 if m_plist.get("IsEncrypted") else 0
+    if source_type is None:
+        if manifest_plist_path is None:
+            source_type = LIVE_DESKTOP_SOURCE_TYPE
+        else:
+            source_type = "ssh_ios_backup" if source_uri.startswith("ssh://") else "local_ios_backup"
+    is_ios_backup = source_type in IOS_BACKUP_SOURCE_TYPES and manifest_db_path is not None
 
     lid_map = _load_lid_map(lid_db_path) if lid_db_path else {}
     detected_account = detect_whatsapp_account(
@@ -862,28 +1097,29 @@ def ingest_from_decrypted_files(
     incoming_account = detected_account or override_jid
     addressbook_contacts = _load_addressbook_contacts(addressbook_db_path) if addressbook_db_path else {}
 
-    # Load manifest index for WhatsApp.shared and AddressBook strictly read-only.
-    mconn = sqlite3.connect(f"file:{manifest_db_path}?mode=ro", uri=True)
+    # Load manifest index for WhatsApp.shared and AddressBook strictly read-only when present.
     manifest_map: dict[str, tuple[str, int, bytes]] = {}
     addressbook_manifest_entry: tuple[str, int, bytes] | None = None
-    try:
-        for file_id, rel_path, blob in mconn.execute(
-            "SELECT fileID, relativePath, file FROM Files "
-            "WHERE domain = ? AND flags = 1",
-            (WA_SHARED_DOMAIN,),
-        ):
-            size = parse_mbfile(blob)["size"]
-            manifest_map[rel_path] = (file_id, size, blob)
-        ab_row = mconn.execute(
-            "SELECT fileID, file FROM Files "
-            "WHERE domain = ? AND relativePath = ? AND flags = 1 LIMIT 1",
-            (HOME_DOMAIN, ADDRESSBOOK_REL_PATH),
-        ).fetchone()
-        if ab_row:
-            ab_fid, ab_blob = ab_row
-            addressbook_manifest_entry = (ab_fid, parse_mbfile(ab_blob)["size"], ab_blob)
-    finally:
-        mconn.close()
+    if manifest_db_path is not None:
+        mconn = sqlite3.connect(f"file:{manifest_db_path}?mode=ro", uri=True)
+        try:
+            for file_id, rel_path, blob in mconn.execute(
+                "SELECT fileID, relativePath, file FROM Files "
+                "WHERE domain = ? AND flags = 1",
+                (WA_SHARED_DOMAIN,),
+            ):
+                size = parse_mbfile(blob)["size"]
+                manifest_map[rel_path] = (file_id, size, blob)
+            ab_row = mconn.execute(
+                "SELECT fileID, file FROM Files "
+                "WHERE domain = ? AND relativePath = ? AND flags = 1 LIMIT 1",
+                (HOME_DOMAIN, ADDRESSBOOK_REL_PATH),
+            ).fetchone()
+            if ab_row:
+                ab_fid, ab_blob = ab_row
+                addressbook_manifest_entry = (ab_fid, parse_mbfile(ab_blob)["size"], ab_blob)
+        finally:
+            mconn.close()
 
     cconn = sqlite3.connect(f"file:{chat_db_path}?mode=ro", uri=True)
     cconn.row_factory = sqlite3.Row
@@ -901,6 +1137,40 @@ def ingest_from_decrypted_files(
         for lid_k, pn_v in cs_lid_to_pn.items():
             lid_map.setdefault(lid_k, pn_v)
             lid_map.setdefault(pn_v, lid_k)
+
+        # Seed lower-priority LID mappings from existing vault so manifest-less/Desktop syncs
+        # keep canonical identities identical to earlier iPhone Finder backups.
+        existing_vault_contacts: list[tuple[str, str | None, str | None, str | None, str | None, str | None]] = []
+        existing_dm_names: dict[str, str] = {}
+        if (vault_dir / "vault.sqlite").is_file():
+            er_conn = connect_vault(vault_dir, readonly=True)
+            try:
+                for lid_k, pn_v in er_conn.execute("SELECT lid_jid, canonical_jid FROM lid_mappings"):
+                    if lid_k and pn_v and str(lid_k).endswith("@lid") and str(pn_v).endswith("@s.whatsapp.net"):
+                        lid_to_pn.setdefault(str(lid_k), str(pn_v))
+                        lid_map.setdefault(str(lid_k), str(pn_v))
+                        lid_map.setdefault(str(pn_v), str(lid_k))
+                existing_vault_contacts = [
+                    (
+                        str(r["jid"]),
+                        r["display_name"],
+                        r["push_name"],
+                        r["phone_number"],
+                        r["about_text"],
+                        r["avatar_rel_path"],
+                    )
+                    for r in er_conn.execute(
+                        "SELECT jid, display_name, push_name, phone_number, about_text, avatar_rel_path FROM contacts"
+                    )
+                ]
+                for r in er_conn.execute(
+                    "SELECT chat_jid, display_name FROM chats WHERE chat_type = 'dm' AND display_name IS NOT NULL"
+                ):
+                    existing_dm_names[str(r["chat_jid"])] = str(r["display_name"])
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                er_conn.close()
 
         # Select target chats (earliest_n by first human post if requested).
         sys_ph = ",".join("?" for _ in SYSTEM_MSG_TYPES)
@@ -1058,6 +1328,18 @@ def ingest_from_decrypted_files(
             jid = str(s["ZCONTACTJID"])
             if not jid.endswith("@g.us"):
                 touch_contact(jid, display_name=_clean_text(s["partner_name"]))
+
+        # Lower-priority fallback from existing vault contacts (preserves iOS AddressBook names
+        # when a subsequent live Desktop sync has an empty ContactsV2.sqlite).
+        for e_jid, e_disp, e_push, e_phone, e_about, e_av in existing_vault_contacts:
+            touch_contact(
+                e_jid,
+                display_name=e_disp,
+                push_name=e_push,
+                phone=e_phone,
+                about_text=e_about,
+                avatar_rel_path=e_av,
+            )
 
         # Propagate names/phones/avatars across linked @lid <-> @s.whatsapp.net pairs.
         for jid in list(contacts.keys()):
@@ -1221,8 +1503,12 @@ def ingest_from_decrypted_files(
         vconn = connect_vault(vault_dir)
         now_iso = dt.datetime.now(tz=dt.timezone.utc).isoformat()
         referenced_files: dict[str, tuple[str, int, bytes]] = {}
+        local_media_files: dict[str, tuple[Path, str | None]] = {}
+        local_avatar_files: dict[str, Path] = {}
         msg_count = 0
         quote_count = 0
+        media_vaulted = 0
+        media_vaulted_bytes = 0
 
         try:
             existing_account = get_vault_account_jid(vconn)
@@ -1284,15 +1570,16 @@ def ingest_from_decrypted_files(
                     now_iso,
                 ),
             )
-            vconn.execute(
-                """
-                INSERT INTO watch_paths (uri, label, added_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(uri) DO UPDATE SET
-                    label = COALESCE(excluded.label, watch_paths.label)
-                """,
-                (source_uri, label, now_iso),
-            )
+            if is_ios_backup:
+                vconn.execute(
+                    """
+                    INSERT INTO watch_paths (uri, label, added_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(uri) DO UPDATE SET
+                        label = COALESCE(excluded.label, watch_paths.label)
+                    """,
+                    (source_uri, label, now_iso),
+                )
             _persist_lid_mappings(vconn, lid_to_pn)
 
             # Ensure any DM chat whose chat_jid is a mapped @lid keeps a synced contacts row
@@ -1332,6 +1619,10 @@ def ingest_from_decrypted_files(
                 av = c["avatar_rel_path"]
                 if av and av in manifest_map:
                     referenced_files[av] = manifest_map[av]
+                elif av and not manifest_map and local_media_root is not None:
+                    _, av_disk = _resolve_local_media_candidate(local_media_root, av)
+                    if av_disk is not None:
+                        local_avatar_files[av] = av_disk
 
             # Upsert chats (resolving DM phone-only ZPARTNERNAMEs to real names + group info).
             for s in target_sessions:
@@ -1352,6 +1643,21 @@ def ingest_from_decrypted_files(
                     else:
                         resolved = resolve_name(canon_jid)
                         display = resolved if (resolved and not _is_phone_like(resolved)) else (_strip_bidi(pname) if pname else (resolved or canon_jid))
+                    # Preserve an existing rich non-phone, non-JID DM name on incremental merges.
+                    prev_dm = existing_dm_names.get(jid)
+                    if (
+                        prev_dm
+                        and not _is_phone_like(prev_dm)
+                        and not prev_dm.endswith(("@lid", "@s.whatsapp.net"))
+                        and prev_dm != "WhatsApp Member"
+                        and (
+                            not display
+                            or _is_phone_like(display)
+                            or display.endswith(("@lid", "@s.whatsapp.net"))
+                            or display == "WhatsApp Member"
+                        )
+                    ):
+                        display = prev_dm
                     created_ts = None
                     creator_jid = None
                     owner_jid = None
@@ -1359,6 +1665,10 @@ def ingest_from_decrypted_files(
 
                 if avatar_rel and avatar_rel in manifest_map:
                     referenced_files[avatar_rel] = manifest_map[avatar_rel]
+                elif avatar_rel and not manifest_map and local_media_root is not None:
+                    _, av_disk = _resolve_local_media_candidate(local_media_root, avatar_rel)
+                    if av_disk is not None:
+                        local_avatar_files[avatar_rel] = av_disk
 
                 vconn.execute(
                     """
@@ -1496,20 +1806,33 @@ def ingest_from_decrypted_files(
                     media_mime: str | None = None
                     raw_local = _clean_text(row["media_local_path"])
                     if raw_local:
-                        candidate = raw_local
-                        hit = manifest_map.get(candidate)
-                        if hit is None:
-                            alt = "Message/" + raw_local.lstrip("/")
-                            hit = manifest_map.get(alt)
+                        if manifest_map:
+                            candidate = raw_local
+                            hit = manifest_map.get(candidate)
+                            if hit is None:
+                                alt = "Message/" + raw_local.lstrip("/")
+                                hit = manifest_map.get(alt)
+                                if hit is not None:
+                                    candidate = alt
                             if hit is not None:
-                                candidate = alt
-                        if hit is not None:
-                            media_rel_path = candidate
-                            media_size = hit[1]
-                            media_mime = _guess_mime(candidate, _clean_text(row["vcard_string"]), msg_type)
-                            referenced_files[candidate] = hit
+                                media_rel_path = candidate
+                                media_size = hit[1]
+                                media_mime = _guess_mime(candidate, _clean_text(row["vcard_string"]), msg_type)
+                                referenced_files[candidate] = hit
+                                if msg_type == 8 and not media_filename:
+                                    media_filename = Path(candidate).name
+                        elif local_media_root is not None:
+                            canonical_rel, disk_path = _resolve_local_media_candidate(local_media_root, raw_local)
+                            media_rel_path = canonical_rel
+                            media_mime = _guess_mime(canonical_rel, _clean_text(row["vcard_string"]), msg_type)
+                            if disk_path is not None:
+                                try:
+                                    media_size = disk_path.stat().st_size
+                                except OSError:
+                                    media_size = None
+                                local_media_files[canonical_rel] = (disk_path, media_mime)
                             if msg_type == 8 and not media_filename:
-                                media_filename = Path(candidate).name
+                                media_filename = Path(canonical_rel).name
 
                     dur_val = row["movie_duration"]
                     media_duration_s = int(dur_val) if dur_val else None
@@ -1606,37 +1929,91 @@ def ingest_from_decrypted_files(
                 if batch:
                     _upsert_messages_batch(vconn, batch)
 
-            # Scan existing messages in vault so multi-backup comparison stays exact across merges.
-            for (rel_path,) in vconn.execute(
-                "SELECT DISTINCT media_rel_path FROM messages WHERE media_rel_path IS NOT NULL"
-            ):
-                if rel_path not in referenced_files and rel_path in manifest_map:
-                    referenced_files[rel_path] = manifest_map[rel_path]
+            if is_ios_backup:
+                # Scan existing messages in vault so multi-backup comparison stays exact across merges.
+                for (rel_path,) in vconn.execute(
+                    "SELECT DISTINCT media_rel_path FROM messages WHERE media_rel_path IS NOT NULL"
+                ):
+                    if rel_path not in referenced_files and rel_path in manifest_map:
+                        referenced_files[rel_path] = manifest_map[rel_path]
 
-            # Save manifest entries for referenced files + LID.sqlite / AddressBook (SSOT for extraction & cleanup status).
-            vconn.execute("DELETE FROM backup_file_index WHERE source_id = ?", (source_id,))
-            bfi_rows = [
-                (source_id, WA_SHARED_DOMAIN, rel, fid, sz, blob)
-                for rel, (fid, sz, blob) in referenced_files.items()
-            ]
-            if LID_REL_PATH in manifest_map and LID_REL_PATH not in referenced_files:
-                fid, sz, blob = manifest_map[LID_REL_PATH]
-                bfi_rows.append((source_id, WA_SHARED_DOMAIN, LID_REL_PATH, fid, sz, blob))
-            if addressbook_manifest_entry is not None:
-                fid, sz, blob = addressbook_manifest_entry
-                bfi_rows.append((source_id, HOME_DOMAIN, ADDRESSBOOK_REL_PATH, fid, sz, blob))
+                # Save manifest entries for referenced files + LID.sqlite / AddressBook (SSOT for extraction & cleanup status).
+                vconn.execute("DELETE FROM backup_file_index WHERE source_id = ?", (source_id,))
+                bfi_rows = [
+                    (source_id, WA_SHARED_DOMAIN, rel, fid, sz, blob)
+                    for rel, (fid, sz, blob) in referenced_files.items()
+                ]
+                if LID_REL_PATH in manifest_map and LID_REL_PATH not in referenced_files:
+                    fid, sz, blob = manifest_map[LID_REL_PATH]
+                    bfi_rows.append((source_id, WA_SHARED_DOMAIN, LID_REL_PATH, fid, sz, blob))
+                if addressbook_manifest_entry is not None:
+                    fid, sz, blob = addressbook_manifest_entry
+                    bfi_rows.append((source_id, HOME_DOMAIN, ADDRESSBOOK_REL_PATH, fid, sz, blob))
 
-            vconn.executemany(
-                """
-                INSERT INTO backup_file_index (source_id, domain, relative_path, file_id, size, file_blob)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_id, domain, relative_path) DO UPDATE SET
-                    file_id = excluded.file_id,
-                    size = excluded.size,
-                    file_blob = excluded.file_blob
-                """,
-                bfi_rows,
-            )
+                vconn.executemany(
+                    """
+                    INSERT INTO backup_file_index (source_id, domain, relative_path, file_id, size, file_blob)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source_id, domain, relative_path) DO UPDATE SET
+                        file_id = excluded.file_id,
+                        size = excluded.size,
+                        file_blob = excluded.file_blob
+                    """,
+                    bfi_rows,
+                )
+            elif local_media_root is not None and (local_media_files or local_avatar_files):
+                media_root = vault_dir / "media"
+                pending_rels = {
+                    r[0]
+                    for r in vconn.execute(
+                        "SELECT DISTINCT media_rel_path FROM messages "
+                        "WHERE media_rel_path IS NOT NULL AND media_sha256 IS NULL"
+                    )
+                }
+                for rel_path, (disk_path, mime) in local_media_files.items():
+                    if rel_path not in pending_rels:
+                        continue
+                    try:
+                        sha, actual_size = _vault_local_media_file(
+                            media_root, vconn, source_id, disk_path, rel_path, mime
+                        )
+                    except OSError:
+                        continue
+                    vconn.execute(
+                        """
+                        UPDATE messages
+                        SET media_sha256 = ?, media_size = COALESCE(media_size, ?)
+                        WHERE media_rel_path = ? AND media_sha256 IS NULL
+                        """,
+                        (sha, actual_size, rel_path),
+                    )
+                    media_vaulted += 1
+                    media_vaulted_bytes += actual_size
+                pending_avs = {
+                    r[0]
+                    for r in vconn.execute(
+                        "SELECT avatar_rel_path FROM chats WHERE avatar_rel_path IS NOT NULL AND avatar_sha256 IS NULL "
+                        "UNION "
+                        "SELECT avatar_rel_path FROM contacts WHERE avatar_rel_path IS NOT NULL AND avatar_sha256 IS NULL"
+                    )
+                }
+                for av_rel, av_disk in local_avatar_files.items():
+                    if av_rel not in pending_avs:
+                        continue
+                    try:
+                        sha, _ = _vault_local_media_file(
+                            media_root, vconn, source_id, av_disk, av_rel, "image/jpeg"
+                        )
+                    except OSError:
+                        continue
+                    vconn.execute(
+                        "UPDATE chats SET avatar_sha256 = ? WHERE avatar_rel_path = ? AND avatar_sha256 IS NULL",
+                        (sha, av_rel),
+                    )
+                    vconn.execute(
+                        "UPDATE contacts SET avatar_sha256 = ? WHERE avatar_rel_path = ? AND avatar_sha256 IS NULL",
+                        (sha, av_rel),
+                    )
 
             recompute_chat_stats(vconn, list(pk_to_jid.values()))
             vconn.commit()
@@ -1645,11 +2022,12 @@ def ingest_from_decrypted_files(
     finally:
         cconn.close()
 
-    total_bytes = sum(sz for _, sz, _ in referenced_files.values())
+    total_bytes = sum(sz for _, sz, _ in referenced_files.values()) if is_ios_backup else media_vaulted_bytes
     return {
         "chats": len(target_pks),
         "messages": msg_count,
-        "media_refs": len(referenced_files),
+        "media_refs": len(referenced_files) if is_ios_backup else len(local_media_files),
+        "media_vaulted": media_vaulted,
         "media_bytes": total_bytes,
         "quotes": quote_count,
         "account_jid": incoming_account,
@@ -1671,7 +2049,15 @@ def _upsert_messages_batch(conn: sqlite3.Connection, batch: list[tuple]) -> None
         ON CONFLICT(chat_jid, stanza_id) DO UPDATE SET
             sent_ts = COALESCE(messages.sent_ts, excluded.sent_ts),
             sender_jid = COALESCE(messages.sender_jid, excluded.sender_jid),
-            sender_name = COALESCE(excluded.sender_name, messages.sender_name),
+            sender_name = CASE
+                WHEN excluded.sender_name IS NOT NULL
+                     AND excluded.sender_name NOT LIKE '+%'
+                     AND excluded.sender_name NOT LIKE '%@lid'
+                     AND excluded.sender_name NOT LIKE '%@s.whatsapp.net'
+                     AND excluded.sender_name != 'WhatsApp Member'
+                    THEN excluded.sender_name
+                ELSE COALESCE(messages.sender_name, excluded.sender_name)
+            END,
             text = COALESCE(messages.text, excluded.text),
             caption = COALESCE(messages.caption, excluded.caption),
             quoted_stanza_id = COALESCE(messages.quoted_stanza_id, excluded.quoted_stanza_id),
@@ -3212,11 +3598,10 @@ class ImportManager:
                     del password
 
                 where = [
-                    "m.source_id = ?",
                     "m.media_sha256 IS NULL",
                     "m.media_rel_path IS NOT NULL",
                 ]
-                params: list[Any] = [source_id]
+                params: list[Any] = []
                 if target_jids:
                     ph = ",".join("?" for _ in target_jids)
                     where.append(f"m.chat_jid IN ({ph})")
@@ -3225,7 +3610,7 @@ class ImportManager:
                 rows = conn.execute(
                     f"""
                     SELECT DISTINCT
-                        m.source_id,
+                        bfi.source_id,
                         m.media_rel_path,
                         m.media_mime,
                         bfi.file_id,
@@ -3234,13 +3619,13 @@ class ImportManager:
                     FROM messages m
                     JOIN chats c ON c.chat_jid = m.chat_jid
                     JOIN backup_file_index bfi
-                        ON bfi.source_id = m.source_id
+                        ON bfi.source_id = ?
                        AND bfi.domain = ?
                        AND bfi.relative_path = m.media_rel_path
                     WHERE {' AND '.join(where)}
                     ORDER BY bfi.size ASC
                     """,
-                    (WA_SHARED_DOMAIN, *params),
+                    (source_id, WA_SHARED_DOMAIN, *params),
                 ).fetchall()
 
                 affected_jids = [
@@ -3250,9 +3635,13 @@ class ImportManager:
                         SELECT DISTINCT m.chat_jid
                         FROM messages m
                         JOIN chats c ON c.chat_jid = m.chat_jid
+                        JOIN backup_file_index bfi
+                            ON bfi.source_id = ?
+                           AND bfi.domain = ?
+                           AND bfi.relative_path = m.media_rel_path
                         WHERE {' AND '.join(where)}
                         """,
-                        params,
+                        (source_id, WA_SHARED_DOMAIN, *params),
                     ).fetchall()
                 ]
 
@@ -3487,9 +3876,9 @@ class ImportManager:
                                     """
                                     UPDATE messages
                                     SET media_sha256 = ?, media_size = COALESCE(media_size, ?)
-                                    WHERE source_id = ? AND media_rel_path = ?
+                                    WHERE media_rel_path = ? AND media_sha256 IS NULL
                                     """,
-                                    (sha, actual_size, source_id, rel),
+                                    (sha, actual_size, rel),
                                 )
                                 if rel.startswith("Media/Profile/"):
                                     vconn.execute(
@@ -3673,12 +4062,15 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
     watch_rows: list[dict[str, Any]] = []
 
     if db_path.is_file():
+        ios_ph = ",".join("?" for _ in IOS_BACKUP_SOURCE_TYPES)
         conn = connect_vault(vault_dir, readonly=True)
         try:
             sources_rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at FROM sources"
+                    f"SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at "
+                    f"FROM sources WHERE source_type IN ({ios_ph})",
+                    IOS_BACKUP_SOURCE_TYPES,
                 ).fetchall()
             ]
             watch_rows = [
@@ -3692,7 +4084,9 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
             sources_rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at FROM sources"
+                    f"SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at "
+                    f"FROM sources WHERE source_type IN ({ios_ph})",
+                    IOS_BACKUP_SOURCE_TYPES,
                 ).fetchall()
             ]
             watch_rows = [
