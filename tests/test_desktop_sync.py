@@ -747,6 +747,172 @@ class DesktopSyncTests(unittest.TestCase):
                 server.server_close()
                 t.join(timeout=5.0)
 
+    def test_hd_and_motion_companion_dedup_and_hd_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault = root / "vault"
+            desk = root / "desktop"
+            desk.mkdir()
+            chat_jid = "120363000000000099@g.us"
+            _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
+
+            # Write synthetic media files:
+            # 1) HD photo pair (type=10): SD (180 B) and HD (1200 B) BOTH downloaded
+            sd_photo = b"s" * 180
+            hd_photo = b"h" * 1200
+            # 2) HD video pair (type=19): SD (500 B) downloaded, HD NOT downloaded
+            sd_video = b"v" * 500
+            # 3) Motion photo pair (type=12): photo (250 B) downloaded, motion video (600 B) downloaded
+            still_photo = b"p" * 250
+            motion_video = b"m" * 600
+            # 4) Album children (type=1, parent mt=66): 2 real distinct photos
+            alb_1 = b"a" * 300
+            alb_2 = b"b" * 310
+
+            media_base = desk / "Message" / "Media" / chat_jid
+            media_base.mkdir(parents=True, exist_ok=True)
+            for fname, blob in (
+                ("sd_photo.jpg", sd_photo),
+                ("hd_photo.jpg", hd_photo),
+                ("sd_video.mp4", sd_video),
+                ("still.jpg", still_photo),
+                ("motion.mp4", motion_video),
+                ("alb1.jpg", alb_1),
+                ("alb2.jpg", alb_2),
+            ):
+                (media_base / fname).write_bytes(blob)
+
+            _create_chat_db(
+                desk / "ChatStorage.sqlite",
+                sessions=[(1, chat_jid, "Test Group")],
+                media_items=[
+                    (1, f"Media/{chat_jid}/sd_photo.jpg", None, "image/jpeg"),
+                    (2, f"Media/{chat_jid}/hd_photo.jpg", None, "image/jpeg"),
+                    (3, f"Media/{chat_jid}/sd_video.mp4", None, "video/mp4"),
+                    (4, None, None, "video/mp4"),  # HD video NOT downloaded
+                    (5, f"Media/{chat_jid}/still.jpg", None, "image/jpeg"),
+                    (6, f"Media/{chat_jid}/motion.mp4", None, "video/mp4"),
+                    (7, f"Media/{chat_jid}/alb1.jpg", None, "image/jpeg"),
+                    (8, f"Media/{chat_jid}/alb2.jpg", None, "image/jpeg"),
+                ],
+                messages=[
+                    (1, 1, "PHOTO-SD", 100.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 1),
+                    (2, 1, "PHOTO-HD", 101.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 2),
+                    (3, 1, "VID-SD", 110.0, 0, "15550000002@s.whatsapp.net", chat_jid, 2, None, 3),
+                    (4, 1, "VID-HD", 111.0, 0, "15550000002@s.whatsapp.net", chat_jid, 2, None, 4),
+                    (5, 1, "STILL", 120.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 5),
+                    (6, 1, "MOTION", 121.0, 0, "15550000002@s.whatsapp.net", chat_jid, 2, None, 6),
+                    (7, 1, "ALB-PARENT", 130.0, 0, "15550000002@s.whatsapp.net", chat_jid, 66, None, None),
+                    (8, 1, "ALB-1", 131.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 7),
+                    (9, 1, "ALB-2", 132.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 8),
+                ],
+            )
+            ext_dir = desk / "ExtChatDB"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            econn = sqlite3.connect(str(ext_dir / "ExtChatDatabase.sqlite"))
+            econn.execute(
+                "CREATE TABLE message_parent_association (stanza_id TEXT, parent_stanza_id TEXT, type INTEGER, sort INTEGER, chat_jid TEXT)"
+            )
+            econn.executemany(
+                "INSERT INTO message_parent_association VALUES (?, ?, ?, 0, ?)",
+                [
+                    ("PHOTO-HD", "PHOTO-SD", 10, chat_jid),
+                    ("VID-HD", "VID-SD", 19, chat_jid),
+                    ("MOTION", "STILL", 12, chat_jid),
+                    ("ALB-1", "ALB-PARENT", 1, chat_jid),
+                    ("ALB-2", "ALB-PARENT", 1, chat_jid),
+                ],
+            )
+            econn.commit()
+            econn.close()
+
+            # Pre-seed stale duplicate PHOTO-HD & SD PHOTO-SD row to verify cleanup + upgrade!
+            init_vault_db(vault)
+            vconn = connect_vault(vault)
+            try:
+                vconn.execute(
+                    "INSERT INTO sources (source_id, label, source_type, uri, is_encrypted, account_jid, ingested_at) "
+                    "VALUES ('seed', 'Seed', 'live_desktop', '/seed', 0, '15550000001@s.whatsapp.net', '2026-12-27T00:00:00+00:00')"
+                )
+                vconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type) VALUES (?, 'Test Group', 'group')",
+                    (chat_jid,),
+                )
+                vconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_rel_path, media_sha256, media_size, source_id) "
+                    "VALUES (?, 'PHOTO-SD', 100.0, 0, 1, ?, ?, 180, 'seed')",
+                    (chat_jid, f"Message/Media/{chat_jid}/sd_photo.jpg", hashlib.sha256(sd_photo).hexdigest()),
+                )
+                vconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, source_id) "
+                    "VALUES (?, 'PHOTO-HD', 101.0, 0, 1, 'seed')",
+                    (chat_jid,),
+                )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            ingest_from_desktop(vault, desk)
+
+            vconn = connect_vault(vault, readonly=True)
+            try:
+                rows = {
+                    r["stanza_id"]: dict(r)
+                    for r in vconn.execute(
+                        "SELECT stanza_id, media_rel_path, media_sha256, media_size FROM messages WHERE chat_jid = ?",
+                        (chat_jid,),
+                    )
+                }
+                # Companion duplicates MUST be gone; ALB-1 and ALB-2 MUST remain!
+                self.assertEqual(
+                    sorted(rows.keys()),
+                    ["ALB-1", "ALB-2", "ALB-PARENT", "PHOTO-SD", "STILL", "VID-SD"],
+                )
+                # PHOTO-SD upgraded to HD blob & size
+                self.assertEqual(rows["PHOTO-SD"]["media_sha256"], hashlib.sha256(hd_photo).hexdigest())
+                self.assertEqual(rows["PHOTO-SD"]["media_size"], 1200)
+                # VID-SD kept its downloaded SD video (un-downloaded VID-HD dropped)
+                self.assertEqual(rows["VID-SD"]["media_sha256"], hashlib.sha256(sd_video).hexdigest())
+                self.assertEqual(rows["VID-SD"]["media_size"], 500)
+                # STILL kept photo; MOTION video dropped
+                self.assertEqual(rows["STILL"]["media_sha256"], hashlib.sha256(still_photo).hexdigest())
+            finally:
+                vconn.close()
+
+            # Also verify fallback without ExtChatDatabase.sqlite using ZCHILDMESSAGESDELIVEREDCOUNT + field 153
+            vault2 = root / "vault2"
+            desk2 = root / "desktop2"
+            desk2.mkdir()
+            _create_shared_plist(desk2 / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
+            c2 = _create_chat_db(
+                desk2 / "ChatStorage.sqlite",
+                sessions=[(1, chat_jid, "Fallback Group")],
+                media_items=[
+                    (1, None, None, "image/jpeg"),
+                    (2, None, None, "image/jpeg"),
+                ],
+                messages=[
+                    (1, 1, "FB-SD", 100.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 1),
+                    (2, 1, "FB-HD", 101.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 2),
+                ],
+                keep_open_wal=True,
+            )
+            assert c2 is not None
+            c2.execute("ALTER TABLE ZWAMESSAGE ADD COLUMN ZCHILDMESSAGESDELIVEREDCOUNT INTEGER DEFAULT 0")
+            # Encode protobuf field 153 (varint): tag = (153 << 3) | 0 = 1224 -> varint bytes \xc8\x09, value 4 -> \x04
+            c2.execute("UPDATE ZWAMEDIAITEM SET ZMETADATA = ? WHERE Z_PK = 2", (b"\xc8\x09\x04",))
+            c2.execute("UPDATE ZWAMESSAGE SET ZCHILDMESSAGESDELIVEREDCOUNT = 6 WHERE Z_PK = 2")
+            c2.commit()
+            c2.close()
+
+            ingest_from_desktop(vault2, desk2)
+            v2 = connect_vault(vault2, readonly=True)
+            try:
+                stzs = [r[0] for r in v2.execute("SELECT stanza_id FROM messages").fetchall()]
+                self.assertEqual(stzs, ["FB-SD"])
+            finally:
+                v2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

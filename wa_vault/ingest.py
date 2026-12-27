@@ -47,6 +47,7 @@ from wa_vault.identity import (
 from wa_vault.proto import (
     decode_wire_fields,
     extract_call_metadata,
+    extract_media_quality_tag,
     extract_poll_metadata,
     extract_quote_metadata,
     extract_reactions,
@@ -62,6 +63,11 @@ WA_SHARED_PLIST_REL = "Library/Preferences/group.net.whatsapp.WhatsApp.shared.pl
 HOME_DOMAIN = "HomeDomain"
 ADDRESSBOOK_REL_PATH = "Library/AddressBook/AddressBook.sqlitedb"
 LID_REL_PATH = "LID.sqlite"
+EXT_CHAT_REL_PATH = "ExtChatDB/ExtChatDatabase.sqlite"
+HD_COMPANION_ASSOC_TYPES = (5, 10, 19)
+MOTION_COMPANION_ASSOC_TYPES = (12,)
+COMPANION_ASSOC_TYPES = HD_COMPANION_ASSOC_TYPES + MOTION_COMPANION_ASSOC_TYPES
+COMPANION_MEDIA_QUALITY_TAGS = (2, 4, 6, 8)
 IOS_BACKUP_SOURCE_TYPES = ("local_ios_backup", "ssh_ios_backup")
 LIVE_DESKTOP_SOURCE_TYPE = "live_desktop"
 DEFAULT_BACKUP_REMINDER_DAYS = 14
@@ -1039,6 +1045,47 @@ def _vault_local_media_file(
         raise
 
 
+def _load_media_associations(
+    ext_chat_db_path: Path | None,
+) -> tuple[dict[str, str], set[str]]:
+    """Read WhatsApp companion-media associations (HD/motion duplicates) from ExtChatDatabase.sqlite.
+
+    Association types:
+      - 1: album children (real visible media, MUST KEEP)
+      - 5, 19: HD video companion of a parent video message
+      - 10: HD photo companion of a parent photo message
+      - 12: Live/Motion Photo video companion of a parent still photo
+    """
+    if not ext_chat_db_path or not ext_chat_db_path.is_file():
+        return {}, set()
+    hd_child_to_parent: dict[str, str] = {}
+    companion_stanzas: set[str] = set()
+    conn = sqlite3.connect(f"file:{ext_chat_db_path}?mode=ro", uri=True)
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_parent_association'"
+        ).fetchone()
+        if not has_tbl:
+            return {}, set()
+        ph = ",".join("?" for _ in COMPANION_ASSOC_TYPES)
+        for child_stz, parent_stz, assoc_type in conn.execute(
+            f"SELECT stanza_id, parent_stanza_id, type FROM message_parent_association WHERE type IN ({ph})",
+            COMPANION_ASSOC_TYPES,
+        ):
+            c_s = _clean_text(child_stz)
+            p_s = _clean_text(parent_stz)
+            if not c_s:
+                continue
+            companion_stanzas.add(c_s)
+            if p_s and int(assoc_type) in HD_COMPANION_ASSOC_TYPES:
+                hd_child_to_parent[c_s] = p_s
+    except sqlite3.Error:
+        return {}, set()
+    finally:
+        conn.close()
+    return hd_child_to_parent, companion_stanzas
+
+
 def ingest_from_decrypted_files(
     vault_dir: Path,
     source_id: str,
@@ -1059,6 +1106,7 @@ def ingest_from_decrypted_files(
     *,
     source_type: str | None = None,
     local_media_root: Path | None = None,
+    ext_chat_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Ingest chats/messages/contacts/manifest rows read-only into vault.sqlite.
 
@@ -1096,6 +1144,7 @@ def ingest_from_decrypted_files(
         )
     incoming_account = detected_account or override_jid
     addressbook_contacts = _load_addressbook_contacts(addressbook_db_path) if addressbook_db_path else {}
+    hd_child_to_parent, companion_stanzas = _load_media_associations(ext_chat_db_path)
 
     # Load manifest index for WhatsApp.shared and AddressBook strictly read-only when present.
     manifest_map: dict[str, tuple[str, int, bytes]] = {}
@@ -1710,6 +1759,77 @@ def ingest_from_decrypted_files(
                 dur_col = "mi.ZMOVIEDURATION" if "ZMOVIEDURATION" in media_cols else "NULL"
                 ge_col = "m.ZGROUPEVENTTYPE" if "ZGROUPEVENTTYPE" in msg_cols else "0"
                 star_col = "m.ZSTARRED" if "ZSTARRED" in msg_cols else "0"
+                cdc_col = (
+                    "m.ZCHILDMESSAGESDELIVEREDCOUNT"
+                    if "ZCHILDMESSAGESDELIVEREDCOUNT" in msg_cols
+                    else "0"
+                )
+
+                # Resolve downloaded HD companion files so parent bubbles upgrade cleanly to HD
+                # instead of leaving duplicate HD/SD rows (or un-downloaded HD ghost bubbles).
+                hd_upgrade_by_parent: dict[str, dict[str, Any]] = {}
+                if hd_child_to_parent and "ZWAMEDIAITEM" in tables and "ZMEDIALOCALPATH" in media_cols:
+                    child_ids = list(hd_child_to_parent.keys())
+                    for i in range(0, len(child_ids), 500):
+                        chunk = child_ids[i : i + 500]
+                        c_ph = ",".join("?" for _ in chunk)
+                        for c_row in cconn.execute(
+                            f"""
+                            SELECT m.ZSTANZAID AS stanza_id,
+                                   m.ZMESSAGETYPE AS msg_type,
+                                   mi.ZMEDIALOCALPATH AS media_local_path,
+                                   {vcard_col} AS vcard_string
+                            FROM ZWAMESSAGE m
+                            JOIN ZWAMEDIAITEM mi ON m.ZMEDIAITEM = mi.Z_PK
+                            WHERE m.ZSTANZAID IN ({c_ph})
+                              AND mi.ZMEDIALOCALPATH IS NOT NULL
+                            """,
+                            chunk,
+                        ):
+                            c_stz = _clean_text(c_row["stanza_id"])
+                            raw_hd = _clean_text(c_row["media_local_path"])
+                            if not c_stz or not raw_hd:
+                                continue
+                            parent_stz = hd_child_to_parent.get(c_stz)
+                            if not parent_stz:
+                                continue
+                            c_mt = int(c_row["msg_type"] or 0)
+                            c_vc = _clean_text(c_row["vcard_string"])
+                            if manifest_map:
+                                cand = raw_hd
+                                hit = manifest_map.get(cand)
+                                if hit is None:
+                                    alt = "Message/" + raw_hd.lstrip("/")
+                                    hit = manifest_map.get(alt)
+                                    if hit is not None:
+                                        cand = alt
+                                if hit is not None:
+                                    hd_upgrade_by_parent[parent_stz] = {
+                                        "rel_path": cand,
+                                        "size": hit[1],
+                                        "mime": _guess_mime(cand, c_vc, c_mt),
+                                        "manifest_hit": hit,
+                                        "disk_path": None,
+                                    }
+                            elif local_media_root is not None:
+                                canonical_rel, disk_path = _resolve_local_media_candidate(
+                                    local_media_root, raw_hd
+                                )
+                                if disk_path is not None:
+                                    try:
+                                        hd_sz = disk_path.stat().st_size
+                                    except OSError:
+                                        continue
+                                    hd_upgrade_by_parent[parent_stz] = {
+                                        "rel_path": canonical_rel,
+                                        "size": hd_sz,
+                                        "mime": _guess_mime(canonical_rel, c_vc, c_mt),
+                                        "manifest_hit": None,
+                                        "disk_path": disk_path,
+                                    }
+
+                skipped_companion_stanzas: set[str] = set(companion_stanzas)
+                hd_parent_upgrades: list[tuple[str, str, str, int | None, str | None]] = []
                 gm_join = (
                     "LEFT JOIN ZWAGROUPMEMBER gm ON m.ZGROUPMEMBER = gm.Z_PK"
                     if "ZGROUPMEMBER" in msg_cols and "ZWAGROUPMEMBER" in tables
@@ -1743,6 +1863,7 @@ def ingest_from_decrypted_files(
                         {ge_col} AS group_event_type,
                         m.ZTEXT AS text,
                         {star_col} AS is_starred,
+                        {cdc_col} AS child_deliv_count,
                         mi.ZMEDIALOCALPATH AS media_local_path,
                         {title_col} AS media_title,
                         {vcard_col} AS vcard_string,
@@ -1776,6 +1897,17 @@ def ingest_from_decrypted_files(
                             )
                         ).hexdigest()[:24]
                         stanza_id = f"syn-{digest}"
+
+                    if stanza_id in companion_stanzas:
+                        continue
+                    if (
+                        ext_chat_db_path is None
+                        and msg_type in (1, 2)
+                        and int(row["child_deliv_count"] or 0) in (6, 9)
+                        and extract_media_quality_tag(row["media_metadata"]) in COMPANION_MEDIA_QUALITY_TAGS
+                    ):
+                        skipped_companion_stanzas.add(stanza_id)
+                        continue
 
                     sender_jid: str | None = None
                     if not is_from_me:
@@ -1833,6 +1965,17 @@ def ingest_from_decrypted_files(
                                 local_media_files[canonical_rel] = (disk_path, media_mime)
                             if msg_type == 8 and not media_filename:
                                 media_filename = Path(canonical_rel).name
+
+                    hd_info = hd_upgrade_by_parent.get(stanza_id)
+                    if hd_info is not None:
+                        media_rel_path = hd_info["rel_path"]
+                        media_size = hd_info["size"]
+                        media_mime = hd_info["mime"]
+                        if hd_info["manifest_hit"] is not None:
+                            referenced_files[media_rel_path] = hd_info["manifest_hit"]
+                        elif hd_info["disk_path"] is not None:
+                            local_media_files[media_rel_path] = (hd_info["disk_path"], media_mime)
+                        hd_parent_upgrades.append((chat_jid, stanza_id, media_rel_path, media_size, media_mime))
 
                     dur_val = row["movie_duration"]
                     media_duration_s = int(dur_val) if dur_val else None
@@ -1929,6 +2072,28 @@ def ingest_from_decrypted_files(
                 if batch:
                     _upsert_messages_batch(vconn, batch)
 
+                if skipped_companion_stanzas:
+                    comp_list = list(skipped_companion_stanzas)
+                    for i in range(0, len(comp_list), 500):
+                        chunk = comp_list[i : i + 500]
+                        c_ph = ",".join("?" for _ in chunk)
+                        vconn.execute(f"DELETE FROM messages WHERE stanza_id IN ({c_ph})", chunk)
+
+                if is_ios_backup and hd_parent_upgrades:
+                    for u_chat, u_stz, u_rel, u_sz, u_mime in hd_parent_upgrades:
+                        vconn.execute(
+                            """
+                            UPDATE messages
+                            SET media_sha256 = CASE WHEN media_rel_path != ? THEN NULL ELSE media_sha256 END,
+                                media_rel_path = ?,
+                                media_size = COALESCE(?, media_size),
+                                media_mime = COALESCE(?, media_mime)
+                            WHERE chat_jid = ? AND stanza_id = ?
+                              AND (media_rel_path IS NULL OR media_rel_path != ?)
+                            """,
+                            (u_rel, u_rel, u_sz, u_mime, u_chat, u_stz, u_rel),
+                        )
+
             if is_ios_backup:
                 # Scan existing messages in vault so multi-backup comparison stays exact across merges.
                 for (rel_path,) in vconn.execute(
@@ -1970,8 +2135,12 @@ def ingest_from_decrypted_files(
                         "WHERE media_rel_path IS NOT NULL AND media_sha256 IS NULL"
                     )
                 }
+                hd_upgrade_by_rel: dict[str, list[tuple[str, str, str | None]]] = {}
+                for u_chat, u_stz, u_rel, _u_sz, u_mime in hd_parent_upgrades:
+                    hd_upgrade_by_rel.setdefault(u_rel, []).append((u_chat, u_stz, u_mime))
                 for rel_path, (disk_path, mime) in local_media_files.items():
-                    if rel_path not in pending_rels:
+                    hd_targets = hd_upgrade_by_rel.get(rel_path)
+                    if rel_path not in pending_rels and not hd_targets:
                         continue
                     try:
                         sha, actual_size = _vault_local_media_file(
@@ -1987,6 +2156,19 @@ def ingest_from_decrypted_files(
                         """,
                         (sha, actual_size, rel_path),
                     )
+                    if hd_targets:
+                        for u_chat, u_stz, u_mime in hd_targets:
+                            vconn.execute(
+                                """
+                                UPDATE messages
+                                SET media_rel_path = ?,
+                                    media_sha256 = ?,
+                                    media_size = ?,
+                                    media_mime = COALESCE(?, media_mime)
+                                WHERE chat_jid = ? AND stanza_id = ?
+                                """,
+                                (rel_path, sha, actual_size, u_mime, u_chat, u_stz),
+                            )
                     media_vaulted += 1
                     media_vaulted_bytes += actual_size
                 pending_avs = {
@@ -3416,6 +3598,7 @@ def ingest_from_backup_uri(
                     ("chat", WA_SHARED_DOMAIN, "ChatStorage.sqlite", "ChatStorage.sqlite", True),
                     ("contacts", WA_SHARED_DOMAIN, "ContactsV2.sqlite", "ContactsV2.sqlite", True),
                     ("lid", WA_SHARED_DOMAIN, LID_REL_PATH, "LID.sqlite", True),
+                    ("ext_chat", WA_SHARED_DOMAIN, EXT_CHAT_REL_PATH, "ExtChatDatabase.sqlite", True),
                     ("addressbook", HOME_DOMAIN, ADDRESSBOOK_REL_PATH, "AddressBook.sqlitedb", True),
                     ("shared_plist", WA_SHARED_DOMAIN, WA_SHARED_PLIST_REL, "WhatsApp.shared.plist", False),
                 )
@@ -3479,6 +3662,7 @@ def ingest_from_backup_uri(
                     contacts_db_path=extracted.get("contacts"),
                     addressbook_db_path=extracted.get("addressbook"),
                     lid_db_path=extracted.get("lid"),
+                    ext_chat_db_path=extracted.get("ext_chat"),
                     device_name=device_name,
                     device_udid=udid,
                     snapshot_date=snapshot_date,

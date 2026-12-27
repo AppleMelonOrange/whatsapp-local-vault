@@ -513,3 +513,13 @@ def extract_template_metadata(blob: bytes | None) -> dict[str, Any] | None:
                     return parsed
 
     return None
+
+
+def extract_media_quality_tag(metadata: bytes | None) -> int | None:
+    """Return WhatsApp ZWAMEDIAITEM.ZMETADATA field 153 quality/companion enum if present."""
+    if not metadata or not isinstance(metadata, (bytes, bytearray)) or metadata.startswith(b"bplist00"):
+        return None
+    for fnum, wtype, val in decode_wire_fields(bytes(metadata)):
+        if fnum == 153 and wtype == 0 and isinstance(val, int):
+            return int(val)
+    return None

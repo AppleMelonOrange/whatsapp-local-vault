@@ -150,6 +150,7 @@ def snapshot_desktop_dbs(container_dir: Path, dest_dir: Path) -> dict[str, Path 
         "chat_db": None,
         "contacts_db": None,
         "lid_db": None,
+        "ext_chat_db": None,
         "shared_plist": None,
     }
     key_map = {
@@ -169,6 +170,17 @@ def snapshot_desktop_dbs(container_dir: Path, dest_dir: Path) -> dict[str, Path 
                 shutil.copy2(src_part, dst_part)
                 chmod_private(dst_part)
         out[key_map[db_name]] = dst_db
+
+    src_ext = container_dir / "ExtChatDB" / "ExtChatDatabase.sqlite"
+    if src_ext.is_file():
+        dst_ext = dest_dir / "ExtChatDatabase.sqlite"
+        for suf in _SQLITE_SIDECARS:
+            src_part = Path(f"{src_ext}{suf}")
+            if src_part.is_file():
+                dst_part = Path(f"{dst_ext}{suf}")
+                shutil.copy2(src_part, dst_part)
+                chmod_private(dst_part)
+        out["ext_chat_db"] = dst_ext
 
     src_plist = container_dir / WA_SHARED_PLIST_REL
     if src_plist.is_file():
@@ -224,6 +236,7 @@ def ingest_from_desktop(
             contacts_db_path=snaps["contacts_db"],
             addressbook_db_path=None,
             lid_db_path=snaps["lid_db"],
+            ext_chat_db_path=snaps["ext_chat_db"],
             device_name="Mac WhatsApp Desktop",
             device_udid=None,
             snapshot_date=now_iso,
