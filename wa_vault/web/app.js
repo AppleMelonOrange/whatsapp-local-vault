@@ -41,9 +41,52 @@
     return null;
   }
 
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderRichText(text, mentions) {
+    const raw = String(text || "");
+    if (!raw) return "";
+    const mentionMap = mentions && typeof mentions === "object" ? mentions : null;
+    const tokenRe = /https?:\/\/[^\s<"]+|@(\d{8,})/g;
+    let out = "";
+    let lastIdx = 0;
+    let m;
+    while ((m = tokenRe.exec(raw)) !== null) {
+      if (m.index > lastIdx) {
+        out += escapeHtml(raw.slice(lastIdx, m.index));
+      }
+      if (!m[1]) {
+        const safeUrl = escapeHtml(m[0]);
+        out += `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>`;
+      } else {
+        const prev = m.index > 0 ? raw[m.index - 1] : "";
+        const validBoundary = !prev || !/[A-Za-z0-9/.\-]/.test(prev);
+        const name = validBoundary && mentionMap && Object.prototype.hasOwnProperty.call(mentionMap, m[1])
+          ? mentionMap[m[1]]
+          : null;
+        if (name) {
+          out += `<span class="mention">@${escapeHtml(name)}</span>`;
+        } else {
+          out += escapeHtml(m[0]);
+        }
+      }
+      lastIdx = tokenRe.lastIndex;
+    }
+    if (lastIdx < raw.length) {
+      out += escapeHtml(raw.slice(lastIdx));
+    }
+    return out;
+  }
+
   if (typeof document === "undefined") {
     if (typeof module !== "undefined" && module.exports) {
-      module.exports = { deriveWhatsAppLinks };
+      module.exports = { deriveWhatsAppLinks, renderRichText };
     }
     return;
   }
@@ -127,21 +170,6 @@
 
   function isRawLid(s) {
     return typeof s === "string" && s.endsWith("@lid");
-  }
-
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  function linkify(text) {
-    const escaped = escapeHtml(text);
-    return escaped.replace(/(https?:\/\/[^\s<]+)/g, (url) => {
-      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
-    });
   }
 
   function fmtBytes(bytes) {
@@ -617,7 +645,7 @@
               <span class="chat-name">${escapeHtml(r.chat_name)}</span>
               <span class="chat-date">${fmtDate(r.sent_ts)}</span>
             </div>
-            <div class="search-snippet">${escapeHtml(r.is_from_me ? "You: " : (r.sender_name ? r.sender_name + ": " : ""))}${escapeHtml(snippet)}</div>
+            <div class="search-snippet">${escapeHtml(r.is_from_me ? "You: " : (r.sender_name ? r.sender_name + ": " : ""))}${r.text || r.caption ? renderRichText(r.text || r.caption, r.mentions) : escapeHtml(snippet)}</div>
           </div>
         </div>
       `;
@@ -942,7 +970,7 @@
         quoteHtml = `
           <div class="quote-box" ${clickAttr} title="${m.quote.exists ? "Click to jump to original message" : "Original message not in this slice"}">
             <div class="quote-sender">${escapeHtml(qSender)}</div>
-            <div class="quote-preview">${escapeHtml(qText)}</div>
+            <div class="quote-preview">${renderRichText(qText, m.mentions)}</div>
           </div>
         `;
       }
@@ -1038,8 +1066,6 @@
           ? `Missed ${isVideo ? "video" : "voice"} call`
           : `${isVideo ? "Video" : "Voice"} call${dur}`;
         bodyHtml += `<div class="call-card ${missed ? "missed" : ""}"><span class="card-icon">${isVideo ? "📹" : "📞"}</span><div><div class="card-title">${escapeHtml(label)}</div></div></div>`;
-      } else if (msgType === 66) {
-        bodyHtml += `<div class="media-placeholder">📊 Poll / Interactive message</div>`;
       } else if (msgType === 12) {
         bodyHtml += `<div class="deleted-msg">⌛ Waiting for this message</div>`;
       }
@@ -1077,8 +1103,8 @@
 
       const displayText = msgType === 8 ? m.caption : (m.caption || m.text);
       if (displayText && !isPollCard) {
-        bodyHtml += `<div class="msg-text">${linkify(displayText)}</div>`;
-      } else if (!bodyHtml && !hasTplChrome) {
+        bodyHtml += `<div class="msg-text">${renderRichText(displayText, m.mentions)}</div>`;
+      } else if (!bodyHtml && !hasTplChrome && m.media_rel_path) {
         bodyHtml += `<div class="msg-text muted">[${escapeHtml(mediaTypeLabel(msgType))}]</div>`;
       }
 
@@ -1668,7 +1694,7 @@
               <span class="drawer-card-title">★ ${escapeHtml(sender)}</span>
               <span class="muted small">${fmtDate(m.sent_ts)} ${fmtTime(m.sent_ts)}</span>
             </div>
-            <div class="small" style="color:var(--text-main);word-break:break-word">${escapeHtml(preview)}</div>
+            <div class="small" style="color:var(--text-main);word-break:break-word">${m.text || m.caption ? renderRichText(m.text || m.caption, m.mentions) : escapeHtml(preview)}</div>
           </div>
         </div>
       `;

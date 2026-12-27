@@ -702,12 +702,35 @@ def _extract_chatstorage_lid_map(chat_conn: sqlite3.Connection) -> dict[str, str
     return lid_to_pn
 
 
+def _persist_lid_mappings(vconn: sqlite3.Connection, lid_to_pn: dict[str, str]) -> int:
+    """Persist discovered @lid -> @s.whatsapp.net mappings into lid_mappings."""
+    rows = [
+        (lid_jid, canon_jid)
+        for lid_jid, canon_jid in lid_to_pn.items()
+        if isinstance(lid_jid, str)
+        and isinstance(canon_jid, str)
+        and lid_jid.endswith("@lid")
+        and canon_jid.endswith("@s.whatsapp.net")
+    ]
+    if not rows:
+        return 0
+    vconn.executemany(
+        "INSERT OR REPLACE INTO lid_mappings (lid_jid, canonical_jid) VALUES (?, ?)",
+        rows,
+    )
+    return len(rows)
+
+
 def _canonicalize_extra_obj(extra_obj: dict[str, Any], lid_to_pn: dict[str, str]) -> bool:
     """Canonicalize voter and reactor JIDs inside extra_obj in-place; return True if modified."""
     changed = False
     poll = extra_obj.get("poll")
     if isinstance(poll, dict):
-        for opt in poll.get("options") or []:
+        poll_deduped = False
+        options = poll.get("options") or []
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
             voters = opt.get("voters")
             if isinstance(voters, list) and voters:
                 new_voters: list[str] = []
@@ -724,8 +747,17 @@ def _canonicalize_extra_obj(extra_obj: dict[str, Any], lid_to_pn: dict[str, str]
                     else:
                         changed = True
                 if new_voters != voters:
+                    deduped = len(new_voters) != len(voters)
                     opt["voters"] = new_voters
                     changed = True
+                    if deduped:
+                        # Mirror proto.extract_poll_metadata: votes = len(voters) + (1 if voted_by_me else 0)
+                        opt["votes"] = len(new_voters) + (1 if opt.get("voted_by_me") else 0)
+                        poll_deduped = True
+        if poll_deduped:
+            poll["total_votes"] = sum(
+                int(o.get("votes") or 0) for o in options if isinstance(o, dict)
+            )
     reactions = extra_obj.get("reactions")
     if isinstance(reactions, list):
         for rx in reactions:
@@ -1342,6 +1374,7 @@ def ingest_from_decrypted_files(
                 """,
                 (source_uri, label, now_iso),
             )
+            _persist_lid_mappings(vconn, lid_to_pn)
 
             # Ensure any DM chat whose chat_jid is a mapped @lid keeps a synced contacts row
             # so chats.chat_jid never points to a missing contacts entry.
@@ -2276,6 +2309,7 @@ def refresh_vault_metadata_from_chatstorage(
             for k, v in _load_lid_map(lid_db_path).items():
                 if k.endswith("@lid") and v.endswith("@s.whatsapp.net"):
                     lid_to_pn[k] = v
+        _persist_lid_mappings(vconn, lid_to_pn)
         canon_stats = _canonicalize_existing_vault_lids(vconn, lid_to_pn)
 
         # 1. Per-group member tags & leaked-tag cleanup

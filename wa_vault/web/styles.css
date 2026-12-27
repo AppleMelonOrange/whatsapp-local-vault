@@ -1484,6 +1484,11 @@ code {
 }
 [data-theme="dark"] .msg-text a { color: #53bdeb; }
 .msg-text a:hover { text-decoration: underline; }
+.mention {
+  color: #027eb5;
+  font-weight: 500;
+}
+[data-theme="dark"] .mention { color: #53bdeb; }
 
 .msg-meta {
   display: flex;

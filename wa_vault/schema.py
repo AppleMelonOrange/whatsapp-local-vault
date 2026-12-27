@@ -166,6 +166,11 @@ CREATE TABLE IF NOT EXISTS group_members (
 CREATE INDEX IF NOT EXISTS idx_group_members_member
     ON group_members (member_jid);
 
+CREATE TABLE IF NOT EXISTS lid_mappings (
+    lid_jid TEXT PRIMARY KEY,
+    canonical_jid TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS backup_file_index (
     source_id TEXT NOT NULL,
     domain TEXT NOT NULL,
