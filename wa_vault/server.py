@@ -411,7 +411,7 @@ class VaultApp:
         with self._lock:
             imp = self._importers.get(key)
             if imp is None:
-                imp = ImportManager(target)
+                imp = ImportManager(target, overlay_dir=self.overlay_dir_for(target))
                 self._importers[key] = imp
             return imp
 
@@ -704,8 +704,6 @@ def _make_handler(app: VaultApp):
                 return self._handle_desktop_sync_run(qs)
             if path == "/api/desktop-sync/config":
                 return self._handle_desktop_sync_config(qs)
-            if path == "/api/desktop-sync/reset":
-                return self._handle_desktop_sync_reset(qs)
             return self._send_json({"error": "Not found"}, 404)
 
         def _resolve_registered_target(self, body: dict[str, Any]) -> tuple[Path | None, bool]:
@@ -1050,17 +1048,6 @@ def _make_handler(app: VaultApp):
             status["backup_reminder_days"] = app.reminder_days()
             self._send_json(status)
 
-        def _handle_desktop_sync_reset(self, qs: dict[str, list[str]]) -> None:
-            vdir, ok = self._resolve_vdir(qs)
-            if not ok:
-                return
-            if vdir is None:
-                return self._send_json({"error": "No active vault location selected."}, 400)
-            mgr = app.get_desktop_sync(vdir)
-            assert mgr is not None
-            res = mgr.reset()
-            self._send_json({**res, "status": mgr.status()})
-
         def _handle_storage_maintenance(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
@@ -1293,6 +1280,7 @@ def _make_handler(app: VaultApp):
                     label=label,
                     auto_import_media=auto_import_media,
                     importer=imp,
+                    overlay_dir=app.overlay_dir_for(vdir),
                 )
             except WrongPasswordError as exc:
                 return self._send_json({"error": str(exc)}, 401)

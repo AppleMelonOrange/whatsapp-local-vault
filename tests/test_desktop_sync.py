@@ -16,13 +16,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import wa_vault.desktop_sync as desktop_sync_mod
 from wa_vault.desktop_sync import (
     DesktopSyncManager,
     desktop_fingerprint,
     discover_whatsapp_desktop,
     ingest_from_desktop,
-    reset_desktop_overlay,
     snapshot_desktop_dbs,
+    trim_caught_up_overlay,
 )
 from wa_vault.ingest import (
     LIVE_DESKTOP_SOURCE_TYPE,
@@ -30,6 +31,7 @@ from wa_vault.ingest import (
     WA_SHARED_PLIST_REL,
     AccountMismatchError,
     ImportManager,
+    ingest_from_backup_uri,
     ingest_from_decrypted_files,
     query_maintenance_stats,
     query_storage_breakdown,
@@ -192,11 +194,22 @@ def _create_ios_backup_fixture(
     manifest_plist = backup_dir / "Manifest.plist"
     manifest_plist.write_bytes(plistlib.dumps({"IsEncrypted": False}, fmt=plistlib.FMT_BINARY))
     manifest_db = backup_dir / "Manifest.db"
+    shared_plist = backup_dir / WA_SHARED_PLIST_REL
+    _create_shared_plist(shared_plist, own_jid)
+    all_manifest_files = dict(media_files)
+    for rel_path, src_path in (
+        ("ChatStorage.sqlite", chat_db),
+        ("ContactsV2.sqlite", contacts_db),
+        ("LID.sqlite", lid_db),
+        (WA_SHARED_PLIST_REL, shared_plist),
+    ):
+        all_manifest_files[rel_path] = src_path.read_bytes()
+
     mconn = sqlite3.connect(str(manifest_db))
     mconn.execute(
         "CREATE TABLE Files (fileID TEXT, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)"
     )
-    for rel_path, content in media_files.items():
+    for rel_path, content in all_manifest_files.items():
         fid = hashlib.sha1(f"{WA_SHARED_DOMAIN}-{rel_path}".encode("utf-8")).hexdigest()
         shard = backup_dir / fid[:2]
         shard.mkdir(parents=True, exist_ok=True)
@@ -207,8 +220,6 @@ def _create_ios_backup_fixture(
         )
     mconn.commit()
     mconn.close()
-    shared_plist = backup_dir / WA_SHARED_PLIST_REL
-    _create_shared_plist(shared_plist, own_jid)
     return chat_db, manifest_db, manifest_plist, contacts_db, lid_db
 
 
@@ -220,7 +231,10 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None) -> tu
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        finally:
+            exc.close()
 
 
 def _http_bytes(url: str) -> tuple[int, bytes]:
@@ -427,7 +441,9 @@ class DesktopSyncLayeredTests(unittest.TestCase):
 
             # Sync into an external overlay_dir to test read-only archive previews!
             ext_overlay = root / "ext_overlay"
-            ingest_from_desktop(vault, desk, overlay_dir=ext_overlay)
+            sync_res = ingest_from_desktop(vault, desk, overlay_dir=ext_overlay)
+            self.assertEqual(sync_res["skipped_archived"], 1)
+            self.assertEqual(sync_res["messages"], 2)
 
             # ZERO-WRITE GUARANTEE on vault.sqlite!
             self.assertEqual(arch_db.read_bytes(), before_bytes)
@@ -498,15 +514,9 @@ class DesktopSyncLayeredTests(unittest.TestCase):
                 st, b_live = _http_bytes(f"{base}/media/{hashlib.sha256(live_jpg).hexdigest()}")
                 self.assertEqual((st, b_live), (200, live_jpg))
 
-                # Reset Live Cache removes ONLY the overlay, leaving archive vault.sqlite untouched!
-                st, rst = _http_json(f"{base}/api/desktop-sync/reset", method="POST")
-                self.assertEqual(st, 200)
-                self.assertTrue(rst["removed"])
-                self.assertFalse(ext_overlay.exists())
-                self.assertEqual(arch_db.read_bytes(), before_bytes)
-                st, status_after = _http_json(f"{base}/api/status")
-                self.assertEqual(status_after["messages"], 2)
-                self.assertEqual(status_after["desktop_only_messages"], 0)
+                # Reset Live Cache endpoint is removed (returns 404).
+                st_rst, _ = _http_json(f"{base}/api/desktop-sync/reset", method="POST")
+                self.assertEqual(st_rst, 404)
             finally:
                 server.vault_app.cancel_all()  # type: ignore[attr-defined]
                 server.shutdown()
@@ -543,7 +553,7 @@ class DesktopSyncLayeredTests(unittest.TestCase):
             self.assertEqual((vault / "vault.sqlite").read_bytes(), before_bytes)
             self.assertFalse((vault / LIVE_OVERLAY_SUBDIR).exists())
 
-    def test_manager_fingerprint_skip_busy_guard_and_reset(self) -> None:
+    def test_manager_fingerprint_skip_and_busy_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             vault = root / "vault"
@@ -583,10 +593,6 @@ class DesktopSyncLayeredTests(unittest.TestCase):
                 self.assertTrue(st["overlay_exists"])
                 self.assertEqual(st["live_messages"], 2)
                 self.assertEqual(st["desktop_only_messages"], 2)
-
-                rst = mgr.reset()
-                self.assertTrue(rst["removed"])
-                self.assertFalse(mgr.status()["overlay_exists"])
             finally:
                 live_conn.close()
 
@@ -879,6 +885,251 @@ class DesktopSyncLayeredTests(unittest.TestCase):
                 assert r2.overlay_conn is not None
                 stzs = [r[0] for r in r2.overlay_conn.execute("SELECT stanza_id FROM messages").fetchall()]
             self.assertEqual(stzs, ["FB-SD"])
+
+    def test_skip_archived_keeps_overlay_delta_only_and_borrows_unimported_media(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault = root / "vault"
+            bdir = root / "ios_backup"
+            c1 = "15550001111@s.whatsapp.net"
+            c2 = "15550002222@s.whatsapp.net"
+            imp_jpg = b"imported-arch-jpg"
+            unimp_jpg = b"unimported-arch-jpg"
+            rel_imp = f"Message/Media/{c1}/imp.jpg"
+            rel_unimp = f"Message/Media/{c1}/unimp.jpg"
+
+            chat_db, manifest_db, manifest_plist, contacts_db, lid_db = _create_ios_backup_fixture(
+                bdir,
+                own_jid="15550000001@s.whatsapp.net",
+                sessions=[(1, c1, "Bob"), (2, c2, "Carol")],
+                messages=[
+                    (1, 1, "STZ-ARCH-TXT", 100.0, 0, c1, "15550000001@s.whatsapp.net", 0, "archived text", None),
+                    (2, 1, "STZ-ARCH-IMP", 110.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 1),
+                    (3, 1, "STZ-ARCH-UNIMP", 120.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 2),
+                    (4, 1, "STZ-ARCH-NOMEDIA", 130.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 3),
+                    (5, 2, "STZ-C2-ARCH", 140.0, 0, c2, "15550000001@s.whatsapp.net", 0, "c2 archived", None),
+                ],
+                media_items=[
+                    (1, f"Media/{c1}/imp.jpg", None, "image/jpeg"),
+                    (2, f"Media/{c1}/unimp.jpg", None, "image/jpeg"),
+                    (3, f"Media/{c1}/missing.jpg", None, "image/jpeg"),
+                ],
+                media_files={rel_imp: imp_jpg, rel_unimp: unimp_jpg},
+            )
+            ingest_from_decrypted_files(
+                vault_dir=vault,
+                source_id="ios-1",
+                label="iPhone Backup",
+                source_uri=str(bdir),
+                chat_db_path=chat_db,
+                manifest_db_path=manifest_db,
+                manifest_plist_path=manifest_plist,
+                contacts_db_path=contacts_db,
+                lid_db_path=lid_db,
+                shared_plist_path=bdir / WA_SHARED_PLIST_REL,
+            )
+            # Mark ONLY STZ-ARCH-IMP as having media_sha256 imported in archive.
+            vconn = connect_vault(vault)
+            try:
+                sha_imp = hashlib.sha256(imp_jpg).hexdigest()
+                vconn.execute(
+                    "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path, source_id) "
+                    "VALUES (?, '.jpg', 'image/jpeg', ?, ?, 'ios-1')",
+                    (sha_imp, len(imp_jpg), f"{sha_imp[:2]}/{sha_imp}.jpg"),
+                )
+                vconn.execute(
+                    "UPDATE messages SET media_sha256 = ? WHERE stanza_id = 'STZ-ARCH-IMP'",
+                    (sha_imp,),
+                )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            desk = root / "desktop"
+            desk.mkdir()
+            _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
+            for rel, blob in (
+                (f"Message/Media/{c1}/imp.jpg", imp_jpg),
+                (f"Message/Media/{c1}/unimp.jpg", unimp_jpg),
+            ):
+                p = desk / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(blob)
+
+            _create_chat_db(
+                desk / "ChatStorage.sqlite",
+                sessions=[(1, c1, "Bob"), (2, c2, "Carol")],
+                media_items=[
+                    (1, f"Media/{c1}/imp.jpg", None, "image/jpeg"),
+                    (2, f"Media/{c1}/unimp.jpg", None, "image/jpeg"),
+                    (3, f"Media/{c1}/missing.jpg", None, "image/jpeg"),
+                ],
+                messages=[
+                    (1, 1, "STZ-ARCH-TXT", 100.0, 0, c1, "15550000001@s.whatsapp.net", 0, "archived text", None),
+                    (2, 1, "STZ-ARCH-IMP", 110.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 1),
+                    (3, 1, "STZ-ARCH-UNIMP", 120.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 2),
+                    (4, 1, "STZ-ARCH-NOMEDIA", 130.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 3),
+                    (5, 1, "STZ-DESK-ONLY", 150.0, 0, c1, "15550000001@s.whatsapp.net", 0, "desktop only", None),
+                    (6, 2, "STZ-C2-ARCH", 140.0, 0, c2, "15550000001@s.whatsapp.net", 0, "c2 archived", None),
+                ],
+            )
+
+            res = ingest_from_desktop(vault, desk)
+            self.assertEqual(res["skipped_archived"], 4)
+            self.assertEqual(res["messages"], 2)
+            self.assertEqual(res["media_vaulted"], 1)
+
+            overlay_conn = connect_vault(vault / LIVE_OVERLAY_SUBDIR, readonly=True)
+            try:
+                overlay_stzs = [
+                    r[0]
+                    for r in overlay_conn.execute("SELECT stanza_id FROM messages ORDER BY sent_ts").fetchall()
+                ]
+                overlay_chats = [
+                    r[0]
+                    for r in overlay_conn.execute("SELECT chat_jid FROM chats").fetchall()
+                ]
+            finally:
+                overlay_conn.close()
+
+            self.assertEqual(overlay_stzs, ["STZ-ARCH-UNIMP", "STZ-DESK-ONLY"])
+            self.assertEqual(overlay_chats, [c1])  # Empty archived chat c2 was dropped.
+
+    def test_trim_caught_up_overlay_on_backup_ingest_and_import_manager(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault = root / "vault"
+            vault.mkdir()
+            desk = root / "desktop"
+            desk.mkdir()
+            c1 = "15550001111@s.whatsapp.net"
+            c2 = "15550002222@s.whatsapp.net"
+            borrowed_bytes = b"borrowed-photo-bytes"
+            desk_only_bytes = b"desk-only-photo-bytes"
+            avatar_bytes = b"avatar-jpeg-bytes"
+
+            _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
+            for rel, blob in (
+                (f"Message/Media/{c1}/borrowed.jpg", borrowed_bytes),
+                (f"Message/Media/{c1}/desk_only.jpg", desk_only_bytes),
+            ):
+                p = desk / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(blob)
+
+            _create_chat_db(
+                desk / "ChatStorage.sqlite",
+                sessions=[(1, c1, "Bob"), (2, c2, "Carol")],
+                media_items=[
+                    (1, f"Media/{c1}/borrowed.jpg", None, "image/jpeg"),
+                    (2, f"Media/{c1}/desk_only.jpg", None, "image/jpeg"),
+                ],
+                messages=[
+                    (1, 1, "STZ-TXT-1", 100.0, 0, c1, "15550000001@s.whatsapp.net", 0, "caught up text", None),
+                    (2, 1, "STZ-BORROW", 110.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 1),
+                    (3, 1, "STZ-DESK", 120.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 2),
+                    (4, 2, "STZ-C2-TXT", 130.0, 0, c2, "15550000001@s.whatsapp.net", 0, "c2 caught up", None),
+                ],
+            )
+            res_desk = ingest_from_desktop(vault, desk)
+            self.assertEqual(res_desk["skipped_archived"], 0)
+            self.assertEqual(res_desk["messages"], 4)
+
+            # Seed an avatar-referenced media_blob on the overlay contact to ensure GC preserves it.
+            overlay = vault / LIVE_OVERLAY_SUBDIR
+            av_sha = hashlib.sha256(avatar_bytes).hexdigest()
+            av_disk = overlay / "media" / av_sha[:2] / f"{av_sha}.jpg"
+            av_disk.parent.mkdir(parents=True, exist_ok=True)
+            av_disk.write_bytes(avatar_bytes)
+            oconn = connect_vault(overlay)
+            try:
+                oconn.execute(
+                    "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path, source_id) "
+                    "VALUES (?, '.jpg', 'image/jpeg', ?, ?, 'desktop')",
+                    (av_sha, len(avatar_bytes), f"{av_sha[:2]}/{av_sha}.jpg"),
+                )
+                oconn.execute(
+                    "UPDATE contacts SET avatar_sha256 = ? WHERE jid = ?",
+                    (av_sha, c1),
+                )
+                oconn.commit()
+            finally:
+                oconn.close()
+
+            # Step A: Finder backup ingest covers STZ-TXT-1, STZ-BORROW (media not extracted yet), STZ-C2-TXT.
+            bdir = root / "ios_backup"
+            _create_ios_backup_fixture(
+                bdir,
+                own_jid="15550000001@s.whatsapp.net",
+                sessions=[(1, c1, "Bob"), (2, c2, "Carol")],
+                messages=[
+                    (1, 1, "STZ-TXT-1", 100.0, 0, c1, "15550000001@s.whatsapp.net", 0, "caught up text", None),
+                    (2, 1, "STZ-BORROW", 110.0, 0, c1, "15550000001@s.whatsapp.net", 1, None, 1),
+                    (3, 2, "STZ-C2-TXT", 130.0, 0, c2, "15550000001@s.whatsapp.net", 0, "c2 caught up", None),
+                ],
+                media_items=[(1, f"Media/{c1}/borrowed.jpg", None, "image/jpeg")],
+                media_files={f"Message/Media/{c1}/borrowed.jpg": borrowed_bytes},
+            )
+            uri_res = ingest_from_backup_uri(vault, str(bdir), label="iPhone")
+            trim_a = uri_res["stats"]["overlay_trimmed"]
+            self.assertEqual(trim_a["pruned_messages"], 2)
+            self.assertEqual(trim_a["pruned_chats"], 1)
+            self.assertEqual(trim_a["pruned_blobs"], 0)
+
+            borrowed_sha = hashlib.sha256(borrowed_bytes).hexdigest()
+            desk_sha = hashlib.sha256(desk_only_bytes).hexdigest()
+            borrowed_disk = overlay / "media" / borrowed_sha[:2] / f"{borrowed_sha}.jpg"
+            desk_disk = overlay / "media" / desk_sha[:2] / f"{desk_sha}.jpg"
+            self.assertTrue(borrowed_disk.is_file())
+            self.assertTrue(desk_disk.is_file())
+            self.assertTrue(av_disk.is_file())
+
+            oconn = connect_vault(overlay, readonly=True)
+            try:
+                stzs_a = [r[0] for r in oconn.execute("SELECT stanza_id FROM messages ORDER BY sent_ts").fetchall()]
+                c1_cnt = oconn.execute("SELECT message_count FROM chats WHERE chat_jid = ?", (c1,)).fetchone()[0]
+            finally:
+                oconn.close()
+            self.assertEqual(stzs_a, ["STZ-BORROW", "STZ-DESK"])
+            self.assertEqual(c1_cnt, 2)
+
+            # Step B: ImportManager finishes extracting STZ-BORROW -> automatically trims overlay row + blob!
+            imp = ImportManager(vault)
+            imp.start(uri_res["source_id"])
+            while imp.status().get("running"):
+                time.sleep(0.02)
+            self.assertEqual(imp.status().get("errors"), [])
+
+            oconn = connect_vault(overlay, readonly=True)
+            try:
+                stzs_b = [r[0] for r in oconn.execute("SELECT stanza_id FROM messages ORDER BY sent_ts").fetchall()]
+                blobs_b = {r[0] for r in oconn.execute("SELECT sha256 FROM media_blobs").fetchall()}
+                c1_cnt_b = oconn.execute("SELECT message_count FROM chats WHERE chat_jid = ?", (c1,)).fetchone()[0]
+            finally:
+                oconn.close()
+
+            self.assertEqual(stzs_b, ["STZ-DESK"])
+            self.assertEqual(c1_cnt_b, 1)
+            self.assertEqual(blobs_b, {desk_sha, av_sha})
+            self.assertFalse(borrowed_disk.exists())
+            self.assertTrue(desk_disk.is_file())
+            self.assertTrue(av_disk.is_file())
+
+            # Idempotent re-call on already-trimmed overlay is a clean no-op.
+            trim_noop = trim_caught_up_overlay(vault)
+            self.assertEqual(trim_noop["pruned_messages"], 0)
+            self.assertEqual(trim_noop["pruned_blobs"], 0)
+
+    def test_reset_live_cache_completely_removed(self) -> None:
+        self.assertFalse(hasattr(desktop_sync_mod, "reset_desktop_overlay"))
+        self.assertFalse(hasattr(DesktopSyncManager, "reset"))
+        repo_root = Path(__file__).resolve().parent.parent
+        html_txt = (repo_root / "wa_vault" / "web" / "index.html").read_text(encoding="utf-8")
+        js_txt = (repo_root / "wa_vault" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("desktop-sync-reset-btn", html_txt)
+        self.assertNotIn("Reset Live Cache", html_txt)
+        self.assertNotIn("desktop-sync-reset-btn", js_txt)
+        self.assertNotIn("/api/desktop-sync/reset", js_txt)
 
 
 if __name__ == "__main__":

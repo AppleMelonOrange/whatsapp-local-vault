@@ -23,6 +23,7 @@ from wa_vault.ingest import (
     detect_whatsapp_account,
     get_vault_account_jid,
     ingest_from_decrypted_files,
+    trim_caught_up_overlay,
 )
 from wa_vault.layered import (
     LayeredVaultReader,
@@ -207,19 +208,6 @@ def desktop_source_id(container_dir: Path) -> str:
     return f"desktop:{digest}"
 
 
-def reset_desktop_overlay(
-    vault_dir: Path,
-    *,
-    overlay_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Delete only the live Desktop overlay directory, never touching vault.sqlite."""
-    target_overlay = resolve_overlay_dir(vault_dir, overlay_dir)
-    existed = target_overlay.exists()
-    if existed:
-        shutil.rmtree(target_overlay)
-    return {"ok": True, "overlay_dir": str(target_overlay), "removed": existed}
-
-
 def ingest_from_desktop(
     vault_dir: Path,
     container_dir: Path | None = None,
@@ -301,6 +289,7 @@ def ingest_from_desktop(
             shared_plist_path=snaps["shared_plist"],
             source_type=LIVE_DESKTOP_SOURCE_TYPE,
             local_media_root=base,
+            archive_vault_dir=vault_dir if (vault_dir / "vault.sqlite").is_file() else None,
         )
 
     return {
@@ -456,18 +445,6 @@ class DesktopSyncManager:
                     self._syncing = False
         finally:
             self._sync_lock.release()
-
-    def reset(self) -> dict[str, Any]:
-        """Safely clear only the live Desktop overlay cache, never touching vault.sqlite."""
-        with self._sync_lock:
-            res = reset_desktop_overlay(self.vault_dir, overlay_dir=self.overlay_dir)
-            with self._lock:
-                self._last_fp = None
-                self._last_sync_at = None
-                self._last_result = None
-                self._last_error = None
-                self._last_error_code = None
-            return res
 
     def status(self) -> dict[str, Any]:
         info = discover_whatsapp_desktop(self.container_dir)

@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, BinaryIO
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from wa_vault.crypto import (
     SQLITE_MAGIC,
@@ -1074,6 +1074,133 @@ def _load_media_associations(
     return hd_child_to_parent, companion_stanzas
 
 
+def trim_caught_up_overlay(
+    vault_dir: Path,
+    overlay_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Prune overlay rows that are now completely covered by the main archive vault.
+
+    Reads vault.sqlite strictly read-only via ATTACH (?mode=ro); writes ONLY to
+    target_overlay/vault.sqlite and unlinks unreferenced overlay media blobs after commit.
+    """
+    from wa_vault.layered import resolve_overlay_dir
+
+    target_overlay = resolve_overlay_dir(vault_dir, overlay_dir)
+    main_db = vault_dir / "vault.sqlite"
+    live_db = target_overlay / "vault.sqlite"
+    if (
+        not main_db.is_file()
+        or not live_db.is_file()
+        or main_db.resolve() == live_db.resolve()
+    ):
+        return {
+            "ok": True,
+            "pruned_messages": 0,
+            "pruned_chats": 0,
+            "pruned_blobs": 0,
+            "freed_bytes": 0,
+            "overlay_dir": str(target_overlay),
+        }
+
+    archive_uri = f"file:{quote(str(main_db.resolve()), safe='/')}?mode=ro"
+    live_conn = connect_vault(target_overlay)
+    pruned_blobs_rows: list[tuple[str, str, int]] = []
+    pruned_messages = 0
+    pruned_chats = 0
+    attached = False
+    try:
+        live_conn.execute("ATTACH DATABASE ? AS archive", (archive_uri,))
+        attached = True
+        cur = live_conn.execute(
+            """
+            DELETE FROM messages
+            WHERE EXISTS (
+                SELECT 1 FROM archive.messages a
+                WHERE a.chat_jid = messages.chat_jid
+                  AND a.stanza_id = messages.stanza_id
+                  AND (messages.media_sha256 IS NULL OR a.media_sha256 IS NOT NULL)
+            )
+            """
+        )
+        pruned_messages = int(cur.rowcount or 0)
+        cur_c = live_conn.execute(
+            """
+            DELETE FROM chats
+            WHERE NOT EXISTS (
+                SELECT 1 FROM messages m WHERE m.chat_jid = chats.chat_jid
+            )
+            """
+        )
+        pruned_chats = int(cur_c.rowcount or 0)
+        recompute_chat_stats(live_conn)
+        pruned_blobs_rows = [
+            (str(r[0]), str(r[1]), int(r[2] or 0))
+            for r in live_conn.execute(
+                """
+                SELECT sha256, rel_disk_path, size
+                FROM media_blobs
+                WHERE sha256 NOT IN (
+                    SELECT media_sha256 FROM messages WHERE media_sha256 IS NOT NULL
+                    UNION
+                    SELECT avatar_sha256 FROM chats WHERE avatar_sha256 IS NOT NULL
+                    UNION
+                    SELECT avatar_sha256 FROM contacts WHERE avatar_sha256 IS NOT NULL
+                )
+                """
+            ).fetchall()
+        ]
+        if pruned_blobs_rows:
+            live_conn.executemany(
+                "DELETE FROM media_blobs WHERE sha256 = ?",
+                [(r[0],) for r in pruned_blobs_rows],
+            )
+        live_conn.commit()
+        live_conn.execute("DETACH DATABASE archive")
+        attached = False
+    finally:
+        if attached:
+            try:
+                live_conn.rollback()
+                live_conn.execute("DETACH DATABASE archive")
+            except sqlite3.Error:
+                pass
+        live_conn.close()
+
+    freed_bytes = 0
+    media_root = (target_overlay / "media").resolve()
+    for _sha, rel_disk_path, _sz in pruned_blobs_rows:
+        if not rel_disk_path:
+            continue
+        try:
+            candidate = (media_root / rel_disk_path).resolve()
+            candidate.relative_to(media_root)
+        except (OSError, ValueError):
+            continue
+        if candidate.is_file():
+            try:
+                st_size = candidate.stat().st_size
+                candidate.unlink()
+                freed_bytes += int(st_size)
+            except OSError:
+                continue
+            parent = candidate.parent
+            while parent != media_root:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
+    return {
+        "ok": True,
+        "pruned_messages": pruned_messages,
+        "pruned_chats": pruned_chats,
+        "pruned_blobs": len(pruned_blobs_rows),
+        "freed_bytes": freed_bytes,
+        "overlay_dir": str(target_overlay),
+    }
+
+
 def ingest_from_decrypted_files(
     vault_dir: Path,
     source_id: str,
@@ -1095,6 +1222,8 @@ def ingest_from_decrypted_files(
     source_type: str | None = None,
     local_media_root: Path | None = None,
     ext_chat_db_path: Path | None = None,
+    archive_vault_dir: Path | None = None,
+    overlay_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Ingest chats/messages/contacts/manifest rows read-only into vault.sqlite.
 
@@ -1492,14 +1621,25 @@ def ingest_from_decrypted_files(
 
         # Write to vault.sqlite.
         vconn = connect_vault(vault_dir)
+        archive_conn: sqlite3.Connection | None = None
+        if (
+            not is_ios_backup
+            and archive_vault_dir is not None
+            and archive_vault_dir.resolve() != vault_dir.resolve()
+            and (archive_vault_dir / "vault.sqlite").is_file()
+        ):
+            archive_conn = connect_vault(archive_vault_dir, readonly=True)
         now_iso = dt.datetime.now(tz=dt.timezone.utc).isoformat()
         referenced_files: dict[str, tuple[str, int, bytes]] = {}
         local_media_files: dict[str, tuple[Path, str | None]] = {}
         local_avatar_files: dict[str, Path] = {}
         msg_count = 0
+        skipped_archived = 0
         quote_count = 0
         media_vaulted = 0
         media_vaulted_bytes = 0
+        cur_arch_chat_jid: str | None = None
+        cur_arch_media: dict[str, int] = {}
 
         try:
             existing_account = get_vault_account_jid(vconn)
@@ -1836,6 +1976,79 @@ def ingest_from_decrypted_files(
                         skipped_companion_stanzas.add(stanza_id)
                         continue
 
+                    # Pre-resolve media path & HD upgrade read-only so archive skip checks
+                    # never mutate overlay media/quote/batch counters for already-archived rows.
+                    caption = _clean_text(row["media_title"]) if msg_type in (1, 2, 8, 11) else None
+                    media_filename = text if msg_type == 8 else None
+                    media_rel_path: str | None = None
+                    media_size: int | None = None
+                    media_mime: str | None = None
+                    manifest_hit: tuple[str, int, bytes] | None = None
+                    disk_path: Path | None = None
+                    raw_local = _clean_text(row["media_local_path"])
+                    if raw_local:
+                        if manifest_map:
+                            candidate = raw_local
+                            hit = manifest_map.get(candidate)
+                            if hit is None:
+                                alt = "Message/" + raw_local.lstrip("/")
+                                hit = manifest_map.get(alt)
+                                if hit is not None:
+                                    candidate = alt
+                            if hit is not None:
+                                media_rel_path = candidate
+                                media_size = hit[1]
+                                media_mime = _guess_mime(candidate, _clean_text(row["vcard_string"]), msg_type)
+                                manifest_hit = hit
+                                if msg_type == 8 and not media_filename:
+                                    media_filename = Path(candidate).name
+                        elif local_media_root is not None:
+                            canonical_rel, disk_path = _resolve_local_media_candidate(local_media_root, raw_local)
+                            media_rel_path = canonical_rel
+                            media_mime = _guess_mime(canonical_rel, _clean_text(row["vcard_string"]), msg_type)
+                            if disk_path is not None:
+                                try:
+                                    media_size = disk_path.stat().st_size
+                                except OSError:
+                                    media_size = None
+                            if msg_type == 8 and not media_filename:
+                                media_filename = Path(canonical_rel).name
+
+                    hd_info = hd_upgrade_by_parent.get(stanza_id)
+                    if archive_conn is not None:
+                        if chat_jid != cur_arch_chat_jid:
+                            cur_arch_chat_jid = chat_jid
+                            cur_arch_media = {
+                                str(r[0]): int(r[1] or 0)
+                                for r in archive_conn.execute(
+                                    "SELECT stanza_id, (media_sha256 IS NOT NULL) FROM messages WHERE chat_jid = ?",
+                                    (chat_jid,),
+                                )
+                            }
+                        has_local_media = bool(
+                            disk_path is not None
+                            or (hd_info is not None and hd_info.get("disk_path") is not None)
+                        )
+                        arch_has_media = cur_arch_media.get(stanza_id)
+                        if arch_has_media is not None and (not has_local_media or arch_has_media):
+                            skipped_archived += 1
+                            continue
+
+                    if manifest_hit is not None and media_rel_path is not None:
+                        referenced_files[media_rel_path] = manifest_hit
+                    elif disk_path is not None and media_rel_path is not None:
+                        local_media_files[media_rel_path] = (disk_path, media_mime)
+
+                    if hd_info is not None:
+                        media_rel_path = hd_info["rel_path"]
+                        media_size = hd_info["size"]
+                        media_mime = hd_info["mime"]
+                        if hd_info["manifest_hit"] is not None:
+                            referenced_files[media_rel_path] = hd_info["manifest_hit"]
+                        elif hd_info["disk_path"] is not None:
+                            local_media_files[media_rel_path] = (hd_info["disk_path"], media_mime)
+                        hd_parent_upgrades.append((chat_jid, stanza_id, media_rel_path, media_size, media_mime))
+
                     sender_jid: str | None = None
                     if not is_from_me:
                         if chat_jid.endswith("@g.us"):
@@ -1855,54 +2068,6 @@ def ingest_from_decrypted_files(
                     q_sender = _canonicalize_jid(q_sender, lid_to_pn)
                     if q_stanza or q_sender or q_preview:
                         quote_count += 1
-
-                    # Caption & filename semantics verified from WhatsApp iOS ChatStorage.
-                    caption = _clean_text(row["media_title"]) if msg_type in (1, 2, 8, 11) else None
-                    media_filename = text if msg_type == 8 else None
-
-                    media_rel_path: str | None = None
-                    media_size: int | None = None
-                    media_mime: str | None = None
-                    raw_local = _clean_text(row["media_local_path"])
-                    if raw_local:
-                        if manifest_map:
-                            candidate = raw_local
-                            hit = manifest_map.get(candidate)
-                            if hit is None:
-                                alt = "Message/" + raw_local.lstrip("/")
-                                hit = manifest_map.get(alt)
-                                if hit is not None:
-                                    candidate = alt
-                            if hit is not None:
-                                media_rel_path = candidate
-                                media_size = hit[1]
-                                media_mime = _guess_mime(candidate, _clean_text(row["vcard_string"]), msg_type)
-                                referenced_files[candidate] = hit
-                                if msg_type == 8 and not media_filename:
-                                    media_filename = Path(candidate).name
-                        elif local_media_root is not None:
-                            canonical_rel, disk_path = _resolve_local_media_candidate(local_media_root, raw_local)
-                            media_rel_path = canonical_rel
-                            media_mime = _guess_mime(canonical_rel, _clean_text(row["vcard_string"]), msg_type)
-                            if disk_path is not None:
-                                try:
-                                    media_size = disk_path.stat().st_size
-                                except OSError:
-                                    media_size = None
-                                local_media_files[canonical_rel] = (disk_path, media_mime)
-                            if msg_type == 8 and not media_filename:
-                                media_filename = Path(canonical_rel).name
-
-                    hd_info = hd_upgrade_by_parent.get(stanza_id)
-                    if hd_info is not None:
-                        media_rel_path = hd_info["rel_path"]
-                        media_size = hd_info["size"]
-                        media_mime = hd_info["mime"]
-                        if hd_info["manifest_hit"] is not None:
-                            referenced_files[media_rel_path] = hd_info["manifest_hit"]
-                        elif hd_info["disk_path"] is not None:
-                            local_media_files[media_rel_path] = (hd_info["disk_path"], media_mime)
-                        hd_parent_upgrades.append((chat_jid, stanza_id, media_rel_path, media_size, media_mime))
 
                     dur_val = row["movie_duration"]
                     media_duration_s = int(dur_val) if dur_val else None
@@ -2021,6 +2186,11 @@ def ingest_from_decrypted_files(
                             (u_rel, u_rel, u_sz, u_mime, u_chat, u_stz, u_rel),
                         )
 
+            if archive_conn is not None:
+                vconn.execute(
+                    "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat_jid = chats.chat_jid)"
+                )
+
             if is_ios_backup:
                 # Scan existing messages in vault so multi-backup comparison stays exact across merges.
                 for (rel_path,) in vconn.execute(
@@ -2124,24 +2294,41 @@ def ingest_from_decrypted_files(
                         (sha, av_rel),
                     )
 
-            recompute_chat_stats(vconn, list(pk_to_jid.values()))
+            recompute_chat_stats(
+                vconn,
+                None if archive_conn is not None else list(pk_to_jid.values()),
+            )
             vconn.commit()
         finally:
+            if archive_conn is not None:
+                archive_conn.close()
             vconn.close()
     finally:
         cconn.close()
 
+    overlay_trimmed: dict[str, Any] | None = None
+    if is_ios_backup:
+        from wa_vault.layered import resolve_overlay_dir
+
+        resolved_overlay = resolve_overlay_dir(vault_dir, overlay_dir)
+        if (resolved_overlay / "vault.sqlite").is_file():
+            overlay_trimmed = trim_caught_up_overlay(vault_dir, overlay_dir=overlay_dir)
+
     total_bytes = sum(sz for _, sz, _ in referenced_files.values()) if is_ios_backup else media_vaulted_bytes
-    return {
+    res: dict[str, Any] = {
         "chats": len(target_pks),
         "messages": msg_count,
         "media_refs": len(referenced_files) if is_ios_backup else len(local_media_files),
         "media_vaulted": media_vaulted,
         "media_bytes": total_bytes,
         "quotes": quote_count,
+        "skipped_archived": skipped_archived,
         "account_jid": incoming_account,
         "account_phone": _format_phone_from_jid(incoming_account),
     }
+    if overlay_trimmed is not None:
+        res["overlay_trimmed"] = overlay_trimmed
+    return res
 
 
 def _upsert_messages_batch(conn: sqlite3.Connection, batch: list[tuple]) -> None:
@@ -3418,6 +3605,8 @@ def ingest_from_backup_uri(
     label: str | None = None,
     auto_import_media: bool = False,
     importer: "ImportManager | None" = None,
+    *,
+    overlay_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Open an iOS backup (local or ssh://), decrypt metadata DBs in RAM/temp, and ingest."""
     class_keys: dict[int, bytes] | None = None
@@ -3586,6 +3775,7 @@ def ingest_from_backup_uri(
                     device_udid=udid,
                     snapshot_date=snapshot_date,
                     shared_plist_path=extracted.get("shared_plist"),
+                    overlay_dir=overlay_dir,
                 )
 
         res: dict[str, Any] = {
@@ -3618,8 +3808,9 @@ class ImportManager:
     single import job, and those keys are cleared in the worker's finally block.
     """
 
-    def __init__(self, vault_dir: Path) -> None:
+    def __init__(self, vault_dir: Path, *, overlay_dir: Path | None = None) -> None:
         self.vault_dir = vault_dir
+        self.overlay_dir = overlay_dir
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -4031,6 +4222,10 @@ class ImportManager:
                     vconn.commit()
                 finally:
                     vconn.close()
+            try:
+                trim_caught_up_overlay(self.vault_dir, overlay_dir=self.overlay_dir)
+            except Exception as exc:
+                errors.append(f"overlay trim: {exc}")
         except Exception as exc:
             errors.append(str(exc))
         finally:

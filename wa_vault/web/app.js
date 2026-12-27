@@ -2298,15 +2298,10 @@
     const errBox = $("#desktop-sync-error");
     const toggle = $("#desktop-auto-sync-toggle");
     const syncBtn = $("#desktop-sync-now-btn");
-    const resetBtn = $("#desktop-sync-reset-btn");
     if (!badge || !meta || !errBox || !toggle || !syncBtn) return;
 
     toggle.checked = !!data.enabled;
     syncBtn.disabled = !data.available || !!data.syncing;
-    if (resetBtn) {
-      resetBtn.classList.toggle("hidden", !data.overlay_exists);
-      resetBtn.dataset.desktopOnly = String(Number(data.desktop_only_messages || 0));
-    }
 
     if (data.syncing) {
       badge.textContent = "Syncing…";
@@ -2400,23 +2395,6 @@
     } catch (err) {
       ev.target.checked = !enabled;
       showToast(err.message || "Could not update auto-sync setting.");
-    }
-  });
-
-  $("#desktop-sync-reset-btn")?.addEventListener("click", async () => {
-    const btn = $("#desktop-sync-reset-btn");
-    const onlyCnt = Number(btn?.dataset?.desktopOnly || 0);
-    const msg = onlyCnt > 0
-      ? `Reset the live Desktop cache? This will clear ${onlyCnt.toLocaleString()} Desktop-only message(s) not yet saved in an iPhone Finder backup. Your backup archive (vault.sqlite) will NOT be touched.`
-      : "Reset the live Desktop cache? Your iPhone Finder backup archive (vault.sqlite) will NOT be touched.";
-    if (!window.confirm(msg)) return;
-    try {
-      const res = await api("/api/desktop-sync/reset", { method: "POST" });
-      if (res.status) renderDesktopSyncStatus(res.status);
-      showToast("Live Desktop cache reset.");
-      await Promise.all([loadSources(), loadChats()]);
-    } catch (err) {
-      showToast(err.message || "Could not reset live Desktop cache.");
     }
   });
 
