@@ -60,7 +60,14 @@ def cmd_serve(args: argparse.Namespace) -> None:
         Path(args.registry).expanduser().resolve() if args.registry else default_registry_path()
     )
     vault_dir = Path(args.vault).expanduser().resolve() if args.vault else None
-    serve(vault_dir, host=args.host, port=args.port, registry_path=registry_path)
+    overlay_dir = Path(args.overlay_dir).expanduser().resolve() if args.overlay_dir else None
+    serve(
+        vault_dir,
+        host=args.host,
+        port=args.port,
+        registry_path=registry_path,
+        overlay_dir=overlay_dir,
+    )
 
 
 def cmd_desktop(args: argparse.Namespace) -> None:
@@ -90,7 +97,13 @@ def cmd_check(args: argparse.Namespace) -> None:
 def cmd_sync_desktop(args: argparse.Namespace) -> None:
     vault_dir = Path(args.vault).expanduser().resolve()
     desktop_dir = Path(args.desktop_dir).expanduser().resolve() if args.desktop_dir else None
-    stats = ingest_from_desktop(vault_dir, desktop_dir, account_phone=args.account_phone)
+    overlay_dir = Path(args.overlay_dir).expanduser().resolve() if args.overlay_dir else None
+    stats = ingest_from_desktop(
+        vault_dir,
+        desktop_dir,
+        overlay_dir=overlay_dir,
+        account_phone=args.account_phone,
+    )
     print(json.dumps(stats, indent=2))
 
 
@@ -141,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--registry", default=None, help="Path to locations registry JSON.")
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1).")
     p_srv.add_argument("--port", type=int, default=8765, help="Port (default 8765).")
+    p_srv.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
     p_srv.set_defaults(func=cmd_serve)
 
     p_desk = sub.add_parser("desktop", help="Run the macOS menu-bar desktop app.")
@@ -161,6 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument("--vault", required=True, help="Target vault directory.")
     p_sync.add_argument("--desktop-dir", default=None, help="Optional override path to WhatsApp Desktop Group Container.")
+    p_sync.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
     p_sync.add_argument("--account-phone", default=None, help="Optional account phone/JID fallback.")
     p_sync.set_defaults(func=cmd_sync_desktop)
 

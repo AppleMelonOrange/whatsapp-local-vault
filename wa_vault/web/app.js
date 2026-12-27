@@ -1917,6 +1917,11 @@
 
     if (data.latest_backup?.snapshot_date) {
       updateBackupNote(data.latest_backup.snapshot_date, data.latest_backup.source_count);
+    } else {
+      const noteEl = $("#storage-backup-note");
+      if (noteEl) {
+        noteEl.textContent = "No iPhone Finder backup imported yet — back up in Finder to unlock Safe to Clear.";
+      }
     }
     renderFreshnessBanner(data.latest_backup);
     if (data.storage) {
@@ -2293,10 +2298,15 @@
     const errBox = $("#desktop-sync-error");
     const toggle = $("#desktop-auto-sync-toggle");
     const syncBtn = $("#desktop-sync-now-btn");
+    const resetBtn = $("#desktop-sync-reset-btn");
     if (!badge || !meta || !errBox || !toggle || !syncBtn) return;
 
     toggle.checked = !!data.enabled;
     syncBtn.disabled = !data.available || !!data.syncing;
+    if (resetBtn) {
+      resetBtn.classList.toggle("hidden", !data.overlay_exists);
+      resetBtn.dataset.desktopOnly = String(Number(data.desktop_only_messages || 0));
+    }
 
     if (data.syncing) {
       badge.textContent = "Syncing…";
@@ -2319,9 +2329,14 @@
     if (data.consumer_version) parts.push(`Desktop v${data.consumer_version}`);
     if (data.account_phone) parts.push(`Account: ${data.account_phone}`);
     if (data.last_sync_at) parts.push(`Last synced: ${fmtSnapshotDateTime(data.last_sync_at)}`);
+    if (data.overlay_exists) {
+      const liveCnt = Number(data.live_messages || 0);
+      const onlyCnt = Number(data.desktop_only_messages || 0);
+      parts.push(`${liveCnt.toLocaleString()} live msgs (${onlyCnt.toLocaleString()} not yet in Finder backup)`);
+    }
     if (data.last_result) {
       const r = data.last_result;
-      parts.push(`${Number(r.messages || 0).toLocaleString()} msgs · ${Number(r.media_vaulted || 0).toLocaleString()} new media vaulted`);
+      parts.push(`Last run: ${Number(r.media_vaulted || 0).toLocaleString()} new media vaulted`);
     }
     if (!parts.length) {
       parts.push(data.error || "Reads an atomic local snapshot of WhatsApp Desktop without touching WhatsApp servers.");
@@ -2385,6 +2400,23 @@
     } catch (err) {
       ev.target.checked = !enabled;
       showToast(err.message || "Could not update auto-sync setting.");
+    }
+  });
+
+  $("#desktop-sync-reset-btn")?.addEventListener("click", async () => {
+    const btn = $("#desktop-sync-reset-btn");
+    const onlyCnt = Number(btn?.dataset?.desktopOnly || 0);
+    const msg = onlyCnt > 0
+      ? `Reset the live Desktop cache? This will clear ${onlyCnt.toLocaleString()} Desktop-only message(s) not yet saved in an iPhone Finder backup. Your backup archive (vault.sqlite) will NOT be touched.`
+      : "Reset the live Desktop cache? Your iPhone Finder backup archive (vault.sqlite) will NOT be touched.";
+    if (!window.confirm(msg)) return;
+    try {
+      const res = await api("/api/desktop-sync/reset", { method: "POST" });
+      if (res.status) renderDesktopSyncStatus(res.status);
+      showToast("Live Desktop cache reset.");
+      await Promise.all([loadSources(), loadChats()]);
+    } catch (err) {
+      showToast(err.message || "Could not reset live Desktop cache.");
     }
   });
 

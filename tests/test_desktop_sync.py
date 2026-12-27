@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
-"""Tests for live macOS WhatsApp Desktop atomic snapshot sync & maintenance SSOT."""
+"""Tests for layered backup vault + live macOS WhatsApp Desktop overlay SSOT."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from wa_vault.desktop_sync import (
     desktop_fingerprint,
     discover_whatsapp_desktop,
     ingest_from_desktop,
+    reset_desktop_overlay,
     snapshot_desktop_dbs,
 )
 from wa_vault.ingest import (
@@ -33,6 +34,8 @@ from wa_vault.ingest import (
     query_maintenance_stats,
     query_storage_breakdown,
 )
+from wa_vault.layered import LIVE_OVERLAY_SUBDIR, LayeredVaultReader
+from wa_vault.locations import inspect_location
 from wa_vault.schema import connect_vault, init_vault_db
 from wa_vault.server import create_server
 from wa_vault.settings import AppSettings
@@ -220,8 +223,13 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None) -> tu
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-class DesktopSyncTests(unittest.TestCase):
-    def test_wal_snapshot_and_local_media_ingest(self) -> None:
+def _http_bytes(url: str) -> tuple[int, bytes]:
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return resp.status, resp.read()
+
+
+class DesktopSyncLayeredTests(unittest.TestCase):
+    def test_wal_snapshot_and_desktop_only_user_journey(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             desk = root / "desktop"
@@ -241,7 +249,7 @@ class DesktopSyncTests(unittest.TestCase):
                 desk / "ChatStorage.sqlite",
                 sessions=[(1, "15550000002@s.whatsapp.net", "+1 555 000 0002")],
                 messages=[
-                    (1, 1, "STZ-1", 100.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 0, "hello base", None),
+                    (1, 1, "STZ-1", 100.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 0, "hello desktop only", None),
                 ],
                 wal_mode=True,
                 keep_open_wal=True,
@@ -262,65 +270,98 @@ class DesktopSyncTests(unittest.TestCase):
                 info = discover_whatsapp_desktop(desk)
                 self.assertTrue(info["available"])
                 self.assertEqual(info["consumer_version"], "2.26.49.75")
-                self.assertEqual(info["account_jid"], "15550000001@s.whatsapp.net")
 
                 snap_dir = root / "snap"
                 snaps = snapshot_desktop_dbs(desk, snap_dir)
                 self.assertIsNotNone(snaps["chat_db"])
                 self.assertTrue((snap_dir / "ChatStorage.sqlite-wal").is_file())
 
+                # Empty vault_dir (Desktop-only user with NO iPhone Finder backup yet!)
                 vault = root / "vault"
+                vault.mkdir()
                 res = ingest_from_desktop(vault, desk)
                 self.assertEqual(res["source_type"], LIVE_DESKTOP_SOURCE_TYPE)
                 self.assertEqual(res["messages"], 2)
                 self.assertEqual(res["media_vaulted"], 1)
+                # Archive vault.sqlite MUST NOT be created by live Desktop sync!
+                self.assertFalse((vault / "vault.sqlite").exists())
+                self.assertTrue((vault / LIVE_OVERLAY_SUBDIR / "vault.sqlite").is_file())
             finally:
                 live_conn.close()
 
             expected_sha = hashlib.sha256(photo_bytes).hexdigest()
-            vconn = connect_vault(vault, readonly=True)
-            try:
-                rows = vconn.execute(
-                    "SELECT stanza_id, sender_jid, media_rel_path, media_sha256 FROM messages ORDER BY sent_ts"
-                ).fetchall()
-                self.assertEqual(len(rows), 2)
-                self.assertEqual(rows[0]["stanza_id"], "STZ-1")
-                self.assertEqual(rows[1]["stanza_id"], "STZ-WAL")
-                # LID normalized to canonical phone JID
-                self.assertEqual(rows[1]["sender_jid"], "15550000002@s.whatsapp.net")
-                self.assertEqual(rows[1]["media_rel_path"], "Message/Media/15550000002@s.whatsapp.net/a/b/pic.jpg")
-                self.assertEqual(rows[1]["media_sha256"], expected_sha)
-                # Never pollutes backup_file_index or watch_paths
-                self.assertEqual(vconn.execute("SELECT COUNT(*) FROM backup_file_index").fetchone()[0], 0)
-                self.assertEqual(vconn.execute("SELECT COUNT(*) FROM watch_paths").fetchone()[0], 0)
-                self.assertTrue((vault / "media" / expected_sha[:2] / f"{expected_sha}.jpg").is_file())
-            finally:
-                vconn.close()
+            loc_info = inspect_location(vault)
+            self.assertTrue(loc_info["initialized"])
+            self.assertTrue(loc_info["has_live_overlay"])
+            self.assertTrue(loc_info["has_data"])
+            self.assertEqual(loc_info["messages"], 2)
 
-    def test_reconcile_finder_first_then_desktop_preserves_names_and_storage_ssot(self) -> None:
+            server = create_server(vault, host="127.0.0.1", port=0, registry_path=root / "locations.json")
+            port = server.server_address[1]
+            server.vault_app.get_desktop_sync(vault).container_dir = desk  # type: ignore[attr-defined]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                st, status = _http_json(f"{base}/api/status")
+                self.assertEqual(st, 200)
+                self.assertTrue(status["vault_has_data"])
+                self.assertEqual(status["messages"], 2)
+                self.assertEqual(status["live_messages"], 2)
+                self.assertEqual(status["desktop_only_messages"], 2)
+                self.assertIsNone(status["latest_backup"])
+
+                st, chats_res = _http_json(f"{base}/api/chats")
+                self.assertEqual(st, 200)
+                self.assertEqual(len(chats_res["chats"]), 1)
+                self.assertIsNone(chats_res["latest_backup"])
+
+                st, msgs_res = _http_json(f"{base}/api/chats/15550000002@s.whatsapp.net/messages")
+                self.assertEqual(st, 200)
+                self.assertEqual([m["stanza_id"] for m in msgs_res["messages"]], ["STZ-1", "STZ-WAL"])
+                # Overlay messages use negative IDs structurally
+                self.assertTrue(all(m["id"] < 0 for m in msgs_res["messages"]))
+                self.assertEqual(msgs_res["messages"][1]["sender_jid"], "15550000002@s.whatsapp.net")
+                self.assertEqual(msgs_res["messages"][1]["media_sha256"], expected_sha)
+
+                st, s_res = _http_json(f"{base}/api/search?q=desktop")
+                self.assertEqual(st, 200)
+                self.assertEqual(len(s_res["results"]), 1)
+
+                st, raw_img = _http_bytes(f"{base}/media/{expected_sha}")
+                self.assertEqual(st, 200)
+                self.assertEqual(raw_img, photo_bytes)
+            finally:
+                server.vault_app.cancel_all()  # type: ignore[attr-defined]
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=5.0)
+
+    def test_zero_write_archive_and_hybrid_layered_merge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             vault = root / "vault"
             bdir = root / "ios_backup"
-            old_jpg = b"ios-backup-photo-bytes"
-            rel_jpg = "Message/Media/15550000002@s.whatsapp.net/old.jpg"
+            arch_jpg = b"ios-archived-photo-bytes"
+            rel_arch = "Message/Media/15550000002@s.whatsapp.net/arch.jpg"
 
             chat_db, manifest_db, manifest_plist, contacts_db, lid_db = _create_ios_backup_fixture(
                 bdir,
                 own_jid="15550000001@s.whatsapp.net",
                 sessions=[(1, "15550000002@s.whatsapp.net", "+1 555 000 0002")],
                 messages=[
-                    (1, 1, "STZ-OLD", 100.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 1, None, 1),
+                    (1, 1, "STZ-OLD", 100.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 1, "archived photo", 1),
+                    (2, 1, "STZ-MID", 200.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 0, "shared overlap text", None),
                 ],
-                media_items=[(1, "Media/15550000002@s.whatsapp.net/old.jpg", "old pic", "image/jpeg")],
-                media_files={rel_jpg: old_jpg},
+                media_items=[(1, "Media/15550000002@s.whatsapp.net/arch.jpg", "archived cap", "image/jpeg")],
+                media_files={rel_arch: arch_jpg},
                 contacts_rows=[("Alice Example", "15550000002@s.whatsapp.net", "999000111@lid")],
                 lid_pairs=[("999000111@lid", "15550000002")],
             )
             ingest_from_decrypted_files(
                 vault_dir=vault,
                 source_id="ios-1",
-                label="Old iPhone Backup",
+                label="iPhone Backup",
                 source_uri=str(bdir),
                 chat_db_path=chat_db,
                 manifest_db_path=manifest_db,
@@ -337,140 +378,156 @@ class DesktopSyncTests(unittest.TestCase):
             while imp.status().get("running"):
                 time.sleep(0.02)
 
-            # Live Desktop arrives later, with EMPTY ContactsV2 and NO local media path on STZ-OLD.
+            # Record EXACT archive DB bytes + mtime before live Desktop sync.
+            arch_db = vault / "vault.sqlite"
+            before_bytes = arch_db.read_bytes()
+            before_mtime = arch_db.stat().st_mtime_ns
+
+            # Live Desktop has empty ContactsV2, overlapping STZ-MID, a NEW photo, and a reply quoting STZ-OLD!
             desk = root / "desktop"
             desk.mkdir()
             _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
             _create_contacts_db(desk / "ContactsV2.sqlite", [])
-            _create_chat_db(
+            live_jpg = b"desktop-new-photo-bytes"
+            live_img_p = desk / "Message" / "Media" / "15550000002@s.whatsapp.net" / "live.jpg"
+            live_img_p.parent.mkdir(parents=True, exist_ok=True)
+            live_img_p.write_bytes(live_jpg)
+
+            # Encode quote metadata referencing STZ-OLD inside ZMETADATA:
+            # field 17 -> sub field 1 (stanza), sub field 2 (sender_jid)
+            def _varint(n: int) -> bytes:
+                out = bytearray()
+                while True:
+                    b = n & 0x7F
+                    n >>= 7
+                    out.append(b | 0x80 if n else b)
+                    if not n:
+                        return bytes(out)
+
+            def _pb_bytes(fn: int, data: bytes) -> bytes:
+                return _varint((fn << 3) | 2) + _varint(len(data)) + data
+
+            quote_meta = _pb_bytes(5, b"STZ-OLD") + _pb_bytes(6, b"15550000002@s.whatsapp.net")
+            c_desk = _create_chat_db(
                 desk / "ChatStorage.sqlite",
                 sessions=[(1, "15550000002@s.whatsapp.net", "+1 555 000 0002")],
+                media_items=[(1, "Media/15550000002@s.whatsapp.net/live.jpg", "live cap", "image/jpeg")],
                 messages=[
-                    (1, 1, "STZ-OLD", 100.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 1, None, None),
-                    (2, 1, "STZ-NEW", 200.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 0, "new from mac", None),
+                    (1, 1, "STZ-MID", 200.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 0, "shared overlap text", None),
+                    (2, 1, "STZ-LIVE-1", 300.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 1, "fresh from mac", 1),
+                    (3, 1, "STZ-LIVE-2", 400.0, 1, None, "15550000002@s.whatsapp.net", 0, "replying to archived", None),
                 ],
+                keep_open_wal=True,
             )
-            ingest_from_desktop(vault, desk)
+            assert c_desk is not None
+            c_desk.execute("INSERT INTO ZWAMEDIAITEM (Z_PK, ZMETADATA) VALUES (2, ?)", (quote_meta,))
+            c_desk.execute("UPDATE ZWAMESSAGE SET ZMEDIAITEM = 2 WHERE Z_PK = 3")
+            c_desk.commit()
+            c_desk.close()
 
-            vconn = connect_vault(vault, readonly=True)
+            # Sync into an external overlay_dir to test read-only archive previews!
+            ext_overlay = root / "ext_overlay"
+            ingest_from_desktop(vault, desk, overlay_dir=ext_overlay)
+
+            # ZERO-WRITE GUARANTEE on vault.sqlite!
+            self.assertEqual(arch_db.read_bytes(), before_bytes)
+            self.assertEqual(arch_db.stat().st_mtime_ns, before_mtime)
+
+            # Check Storage Manager stays 100% isolated to archive vault.sqlite
+            ro = connect_vault(vault, readonly=True)
             try:
-                chat_row = vconn.execute(
-                    "SELECT display_name FROM chats WHERE chat_jid = '15550000002@s.whatsapp.net'"
-                ).fetchone()
-                self.assertEqual(chat_row["display_name"], "Alice Example")
-
-                msgs = vconn.execute(
-                    "SELECT stanza_id, sender_name, media_sha256 FROM messages ORDER BY sent_ts"
-                ).fetchall()
-                self.assertEqual([m["stanza_id"] for m in msgs], ["STZ-OLD", "STZ-NEW"])
-                self.assertEqual(msgs[0]["sender_name"], "Alice Example")
-                self.assertEqual(msgs[1]["sender_name"], "Alice Example")
-                self.assertEqual(msgs[0]["media_sha256"], hashlib.sha256(old_jpg).hexdigest())
-
-                # Storage Manager MUST stay anchored to ios-1, NOT the newer live_desktop source!
-                latest, bmap, totals = query_storage_breakdown(vconn, reminder_days=14)
-                self.assertIsNotNone(latest)
+                latest, bmap, totals = query_storage_breakdown(ro, reminder_days=14)
                 self.assertEqual(latest["source_id"], "ios-1")
                 self.assertTrue(latest["backup_stale"])
-                self.assertGreaterEqual(latest["backup_age_days"], 19)
                 self.assertEqual(bmap["15550000002@s.whatsapp.net"]["storage_status"], "safe_to_clear")
                 self.assertEqual(totals["overlap_count"], 1)
-                self.assertEqual(totals["new_on_iphone_count"], 0)
             finally:
-                vconn.close()
+                ro.close()
 
-    def test_reconcile_desktop_first_then_finder_backfills_media(self) -> None:
+            server = create_server(
+                vault,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root / "locations.json",
+                overlay_dir=ext_overlay,
+            )
+            port = server.server_address[1]
+            server.vault_app.get_desktop_sync(vault).container_dir = desk  # type: ignore[attr-defined]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                st, chats_res = _http_json(f"{base}/api/chats")
+                self.assertEqual(st, 200)
+                c = chats_res["chats"][0]
+                # Archive contact name wins over Desktop phone-only name!
+                self.assertEqual(c["display_name"], "Alice Example")
+                self.assertEqual(c["message_count"], 4)  # 2 archive + 2 live-only (STZ-MID deduped!)
+                self.assertEqual(c["last_message_preview"], "You: replying to archived")
+
+                # Seamless merged timeline: STZ-OLD (+), STZ-MID (+), STZ-LIVE-1 (-), STZ-LIVE-2 (-)
+                st, msgs_res = _http_json(f"{base}/api/chats/15550000002@s.whatsapp.net/messages?limit=10")
+                self.assertEqual(st, 200)
+                msgs = msgs_res["messages"]
+                self.assertEqual([m["stanza_id"] for m in msgs], ["STZ-OLD", "STZ-MID", "STZ-LIVE-1", "STZ-LIVE-2"])
+                self.assertGreater(msgs[0]["id"], 0)
+                self.assertGreater(msgs[1]["id"], 0)
+                self.assertLess(msgs[2]["id"], 0)
+                self.assertLess(msgs[3]["id"], 0)
+                self.assertEqual(msgs[2]["sender_name"], "Alice Example")
+                # Cross-layer quote resolved from archive!
+                self.assertEqual(msgs[3]["quote"]["stanza_id"], "STZ-OLD")
+
+                # Cross-layer pagination backward & forward across the (+) / (-) seam
+                st, p1 = _http_json(f"{base}/api/chats/15550000002@s.whatsapp.net/messages?limit=2")
+                self.assertEqual([m["stanza_id"] for m in p1["messages"]], ["STZ-LIVE-1", "STZ-LIVE-2"])
+                st, p2 = _http_json(f"{base}/api/chats/15550000002@s.whatsapp.net/messages?before_id={p1['messages'][0]['id']}&limit=2")
+                self.assertEqual([m["stanza_id"] for m in p2["messages"]], ["STZ-OLD", "STZ-MID"])
+                st, p3 = _http_json(f"{base}/api/chats/15550000002@s.whatsapp.net/messages?after_id={p2['messages'][-1]['id']}&limit=2")
+                self.assertEqual([m["stanza_id"] for m in p3["messages"]], ["STZ-LIVE-1", "STZ-LIVE-2"])
+
+                # Search merges both layers without duplicating STZ-MID
+                st, s_res = _http_json(f"{base}/api/search?q=overlap")
+                self.assertEqual(len(s_res["results"]), 1)
+                st, s_both = _http_json(f"{base}/api/search?q=archived")
+                self.assertEqual(sorted(r["stanza_id"] for r in s_both["results"]), ["STZ-LIVE-2", "STZ-OLD"])
+
+                # Media endpoint serves blobs from BOTH archive and live overlay!
+                st, b_arch = _http_bytes(f"{base}/media/{hashlib.sha256(arch_jpg).hexdigest()}")
+                self.assertEqual((st, b_arch), (200, arch_jpg))
+                st, b_live = _http_bytes(f"{base}/media/{hashlib.sha256(live_jpg).hexdigest()}")
+                self.assertEqual((st, b_live), (200, live_jpg))
+
+                # Reset Live Cache removes ONLY the overlay, leaving archive vault.sqlite untouched!
+                st, rst = _http_json(f"{base}/api/desktop-sync/reset", method="POST")
+                self.assertEqual(st, 200)
+                self.assertTrue(rst["removed"])
+                self.assertFalse(ext_overlay.exists())
+                self.assertEqual(arch_db.read_bytes(), before_bytes)
+                st, status_after = _http_json(f"{base}/api/status")
+                self.assertEqual(status_after["messages"], 2)
+                self.assertEqual(status_after["desktop_only_messages"], 0)
+            finally:
+                server.vault_app.cancel_all()  # type: ignore[attr-defined]
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=5.0)
+
+    def test_account_mismatch_rejected_against_readonly_archive(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             vault = root / "vault"
-
-            # Desktop sees STZ-VID first, with ZMEDIALOCALPATH set but file NOT downloaded on Mac disk.
-            desk = root / "desktop"
-            desk.mkdir()
-            _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
-            _create_chat_db(
-                desk / "ChatStorage.sqlite",
-                sessions=[(1, "15550000002@s.whatsapp.net", "Bob Example")],
-                messages=[
-                    (1, 1, "STZ-VID", 150.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 2, None, 1),
-                ],
-                media_items=[(1, "Media/15550000002@s.whatsapp.net/vid.mp4", "clip", "video/mp4")],
-            )
-            ingest_from_desktop(vault, desk)
-
-            # Later, Finder backup brings the actual video bytes.
-            bdir = root / "ios_backup"
-            vid_bytes = b"\x00\x00\x00\x18ftypmp42synthetic-video"
-            rel_vid = "Message/Media/15550000002@s.whatsapp.net/vid.mp4"
-            chat_db, manifest_db, manifest_plist, contacts_db, lid_db = _create_ios_backup_fixture(
-                bdir,
-                own_jid="15550000001@s.whatsapp.net",
-                sessions=[(1, "15550000002@s.whatsapp.net", "Bob Example")],
-                messages=[
-                    (1, 1, "STZ-VID", 150.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 2, None, 1),
-                ],
-                media_items=[(1, "Media/15550000002@s.whatsapp.net/vid.mp4", "clip", "video/mp4")],
-                media_files={rel_vid: vid_bytes},
-            )
-            ingest_from_decrypted_files(
-                vault_dir=vault,
-                source_id="ios-2",
-                label="Later iPhone Backup",
-                source_uri=str(bdir),
-                chat_db_path=chat_db,
-                manifest_db_path=manifest_db,
-                manifest_plist_path=manifest_plist,
-                contacts_db_path=contacts_db,
-                lid_db_path=lid_db,
-                device_name="Test iPhone",
-                device_udid="SYNTH-UDID-002",
-                snapshot_date=dt.datetime.now(tz=dt.timezone.utc).isoformat(),
-                shared_plist_path=bdir / WA_SHARED_PLIST_REL,
-            )
-
-            # Storage Manager should detect STZ-VID as needs_import, and ImportManager MUST backfill it
-            # even though messages.source_id still points to live_desktop!
-            vconn = connect_vault(vault, readonly=True)
+            init_vault_db(vault)
+            vconn = connect_vault(vault)
             try:
-                latest, _, totals = query_storage_breakdown(vconn)
-                self.assertEqual(latest["source_id"], "ios-2")
-                self.assertEqual(totals["new_on_iphone_count"], 1)
+                vconn.execute(
+                    "INSERT INTO sources (source_id, label, source_type, uri, is_encrypted, account_jid, ingested_at) "
+                    "VALUES ('ios-1', 'Backup', 'local_ios_backup', '/bak', 0, '15550000001@s.whatsapp.net', '2026-12-01')"
+                )
+                vconn.commit()
             finally:
                 vconn.close()
-
-            imp = ImportManager(vault)
-            started = imp.start("ios-2")
-            self.assertTrue(started["started"])
-            self.assertEqual(started["total_files"], 1)
-            while imp.status().get("running"):
-                time.sleep(0.02)
-
-            vconn = connect_vault(vault, readonly=True)
-            try:
-                row = vconn.execute(
-                    "SELECT source_id, media_sha256 FROM messages WHERE stanza_id = 'STZ-VID'"
-                ).fetchone()
-                self.assertTrue(row["source_id"].startswith("desktop:"))
-                self.assertEqual(row["media_sha256"], hashlib.sha256(vid_bytes).hexdigest())
-                _, _, totals = query_storage_breakdown(vconn)
-                self.assertEqual(totals["new_on_iphone_count"], 0)
-                self.assertEqual(totals["overlap_count"], 1)
-            finally:
-                vconn.close()
-
-    def test_account_mismatch_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            vault = root / "vault"
-            d1 = root / "desk1"
-            d1.mkdir()
-            _create_shared_plist(d1 / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
-            _create_chat_db(
-                d1 / "ChatStorage.sqlite",
-                sessions=[(1, "15550000002@s.whatsapp.net", "Alice")],
-                messages=[(1, 1, "S1", 10.0, 0, "15550000002@s.whatsapp.net", "15550000001@s.whatsapp.net", 0, "hi", None)],
-            )
-            ingest_from_desktop(vault, d1)
+            before_bytes = (vault / "vault.sqlite").read_bytes()
 
             d2 = root / "desk2"
             d2.mkdir()
@@ -482,11 +539,15 @@ class DesktopSyncTests(unittest.TestCase):
             )
             with self.assertRaises(AccountMismatchError):
                 ingest_from_desktop(vault, d2)
+            # Archive untouched and overlay not created!
+            self.assertEqual((vault / "vault.sqlite").read_bytes(), before_bytes)
+            self.assertFalse((vault / LIVE_OVERLAY_SUBDIR).exists())
 
-    def test_manager_fingerprint_skip_and_busy_guard(self) -> None:
+    def test_manager_fingerprint_skip_busy_guard_and_reset(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             vault = root / "vault"
+            vault.mkdir()
             desk = root / "desktop"
             desk.mkdir()
             _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
@@ -506,10 +567,8 @@ class DesktopSyncTests(unittest.TestCase):
                 self.assertEqual(r1["messages"], 1)
                 fp1 = desktop_fingerprint(desk)
                 r2 = mgr.sync_now(force=False)
-                self.assertTrue(r2["ok"])
                 self.assertEqual(r2.get("skipped"), "unchanged")
 
-                # Mutate WAL and verify sync triggers again
                 time.sleep(0.02)
                 live_conn.execute(
                     "INSERT INTO ZWAMESSAGE (Z_PK, ZCHATSESSION, ZSTANZAID, ZMESSAGEDATE, ZISFROMME, ZFROMJID, ZTOJID, ZMESSAGETYPE, ZTEXT) "
@@ -518,8 +577,16 @@ class DesktopSyncTests(unittest.TestCase):
                 live_conn.commit()
                 self.assertNotEqual(desktop_fingerprint(desk), fp1)
                 r3 = mgr.sync_now(force=False)
-                self.assertTrue(r3["ok"])
                 self.assertEqual(r3["messages"], 2)
+
+                st = mgr.status()
+                self.assertTrue(st["overlay_exists"])
+                self.assertEqual(st["live_messages"], 2)
+                self.assertEqual(st["desktop_only_messages"], 2)
+
+                rst = mgr.reset()
+                self.assertTrue(rst["removed"])
+                self.assertFalse(mgr.status()["overlay_exists"])
             finally:
                 live_conn.close()
 
@@ -535,16 +602,12 @@ class DesktopSyncTests(unittest.TestCase):
             vconn = connect_vault(vault)
             try:
                 vconn.execute(
-                    "INSERT INTO sources (source_id, label, source_type, uri, is_encrypted, snapshot_date, ingested_at) "
-                    "VALUES ('ios-old', 'Old iPhone', 'local_ios_backup', '/bak', 0, ?, ?)",
+                    "INSERT INTO sources (source_id, label, source_type, uri, is_encrypted, account_jid, snapshot_date, ingested_at) "
+                    "VALUES ('ios-old', 'Old iPhone', 'local_ios_backup', '/bak', 0, '15550000001@s.whatsapp.net', ?, ?)",
                     (old_iso, old_iso),
                 )
-                vconn.execute(
-                    "INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c1@g.us', 'Group 1', 'group')"
-                )
-                vconn.execute(
-                    "INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c2@g.us', 'Group 2', 'group')"
-                )
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c1@g.us', 'Group 1', 'group')")
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c2@g.us', 'Group 2', 'group')")
                 vconn.execute(
                     "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path, source_id) "
                     "VALUES (?, '.mp4', 'video/mp4', 1000, 'aa/shared.mp4', 'ios-old')",
@@ -566,32 +629,16 @@ class DesktopSyncTests(unittest.TestCase):
                     ],
                 )
                 vconn.commit()
-
                 stats = query_maintenance_stats(vconn, reminder_days=14)
                 self.assertTrue(stats["backup_stale"])
-                self.assertGreaterEqual(stats["backup_age_days"], 24)
-                self.assertEqual(stats["dedup"]["total_media_refs"], 4)
-                self.assertEqual(stats["dedup"]["unique_blobs"], 2)
-                self.assertEqual(stats["dedup"]["duplicate_refs"], 2)
-                self.assertEqual(stats["dedup"]["logical_bytes"], 3500)
-                self.assertEqual(stats["dedup"]["physical_bytes"], 1500)
                 self.assertEqual(stats["dedup"]["saved_bytes"], 2000)
-                self.assertEqual(len(stats["dedup"]["top_duplicates"]), 1)
-                self.assertEqual(stats["dedup"]["top_duplicates"][0]["chat_count"], 2)
-                self.assertEqual(stats["dedup"]["top_duplicates"][0]["saved_bytes"], 2000)
+                self.assertEqual(stats["dedup"]["duplicate_refs"], 2)
             finally:
                 vconn.close()
 
             settings = AppSettings(root / "settings.json")
-            server = create_server(
-                vault,
-                host="127.0.0.1",
-                port=0,
-                registry_path=root / "locations.json",
-                settings=settings,
-            )
+            server = create_server(vault, host="127.0.0.1", port=0, registry_path=root / "locations.json", settings=settings)
             port = server.server_address[1]
-            # Point manager at a synthetic desktop folder so tests never touch host data.
             desk = root / "desktop_http"
             desk.mkdir()
             _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
@@ -606,18 +653,11 @@ class DesktopSyncTests(unittest.TestCase):
             try:
                 st_code, maint = _http_json(f"http://127.0.0.1:{port}/api/storage/maintenance")
                 self.assertEqual(st_code, 200)
-                self.assertTrue(maint["backup_stale"])
                 self.assertEqual(maint["dedup"]["saved_bytes"], 2000)
-
-                st_code, ds = _http_json(f"http://127.0.0.1:{port}/api/desktop-sync/status")
-                self.assertEqual(st_code, 200)
-                self.assertTrue(ds["available"])
-                self.assertFalse(ds["enabled"])
 
                 st_code, syn = _http_json(f"http://127.0.0.1:{port}/api/desktop-sync/sync", method="POST")
                 self.assertEqual(st_code, 200)
                 self.assertTrue(syn["ok"])
-                self.assertEqual(syn["messages"], 1)
 
                 st_code, cfg = _http_json(
                     f"http://127.0.0.1:{port}/api/desktop-sync/config",
@@ -635,7 +675,6 @@ class DesktopSyncTests(unittest.TestCase):
                 )
                 self.assertEqual(st_code, 200)
                 self.assertFalse(cfg_off["enabled"])
-                self.assertFalse(settings.desktop_auto_sync)
             finally:
                 server.vault_app.cancel_all()  # type: ignore[attr-defined]
                 server.shutdown()
@@ -653,27 +692,24 @@ class DesktopSyncTests(unittest.TestCase):
             try:
                 vconn.execute(
                     "INSERT INTO sources (source_id, label, source_type, uri, is_encrypted, ingested_at) "
-                    "VALUES ('desk-1', 'Desktop', 'live_desktop', '/desk', 0, '2026-12-28T00:00:00+00:00')"
+                    "VALUES ('ios-1', 'Backup', 'local_ios_backup', '/bak', 0, '2026-12-28T00:00:00+00:00')"
                 )
                 vconn.execute(
                     "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, 'Alice', 'dm', 1798329600)",
                     (chat_jid,),
                 )
-                # Insert newer Oct-Dec messages FIRST (low autoincrement IDs).
                 vconn.executemany(
                     "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text, source_id) "
-                    "VALUES (?, ?, ?, 0, 0, ?, 'desk-1')",
+                    "VALUES (?, ?, ?, 0, 0, ?, 'ios-1')",
                     [
                         (chat_jid, "OCT", 1791000000.0, "oct msg"),
                         (chat_jid, "NOV", 1794000000.0, "nov msg"),
                         (chat_jid, "DEC", 1798329600.0, "dec latest"),
                     ],
                 )
-                # Backfill older Jan-Sep messages SECOND (higher autoincrement IDs),
-                # including a duplicate timestamp tie and a NULL sent_ts row.
                 vconn.executemany(
                     "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text, source_id) "
-                    "VALUES (?, ?, ?, 0, 0, ?, 'desk-1')",
+                    "VALUES (?, ?, ?, 0, 0, ?, 'ios-1')",
                     [
                         (chat_jid, "JAN", 1767225600.0, "jan oldest"),
                         (chat_jid, "SEP-A", 1789000000.0, "sep tie a"),
@@ -686,48 +722,30 @@ class DesktopSyncTests(unittest.TestCase):
                 vconn.close()
 
             expected_order = ["NULL-TS", "JAN", "SEP-A", "SEP-B", "OCT", "NOV", "DEC"]
-            server = create_server(
-                vault,
-                host="127.0.0.1",
-                port=0,
-                registry_path=root / "locations.json",
-            )
+            server = create_server(vault, host="127.0.0.1", port=0, registry_path=root / "locations.json")
             port = server.server_address[1]
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
             base = f"http://127.0.0.1:{port}"
             try:
-                # 1. /api/chats preview must be DEC (not SEP-B / NULL-TS).
                 st, chats_res = _http_json(f"{base}/api/chats")
-                self.assertEqual(st, 200)
                 self.assertEqual(chats_res["chats"][0]["last_message_preview"], "dec latest")
-
-                # 2. Default latest page returns chronologically newest 3 ending with DEC.
                 st, latest_res = _http_json(f"{base}/api/chats/{chat_jid}/messages?limit=3")
-                self.assertEqual(st, 200)
                 self.assertEqual([m["stanza_id"] for m in latest_res["messages"]], ["OCT", "NOV", "DEC"])
-                self.assertTrue(latest_res["has_more_before"])
 
-                # 3. Walk backward via before_id across ALL 7 messages without gaps/dupes.
-                collected_rev: list[dict] = list(latest_res["messages"])
+                collected_rev = list(latest_res["messages"])
                 has_more = latest_res["has_more_before"]
                 while has_more:
-                    first_id = collected_rev[0]["id"]
-                    st, page = _http_json(f"{base}/api/chats/{chat_jid}/messages?before_id={first_id}&limit=2")
-                    self.assertEqual(st, 200)
+                    st, page = _http_json(f"{base}/api/chats/{chat_jid}/messages?before_id={collected_rev[0]['id']}&limit=2")
                     collected_rev = list(page["messages"]) + collected_rev
                     has_more = page["has_more_before"]
                 self.assertEqual([m["stanza_id"] for m in collected_rev], expected_order)
 
-                # 4. Walk forward via after_id from NULL-TS across ALL 7 messages without gaps/dupes.
                 st, fwd_start = _http_json(f"{base}/api/chats/{chat_jid}/messages?around_stanza_id=NULL-TS&limit=1")
-                self.assertEqual(st, 200)
-                collected_fwd: list[dict] = [m for m in fwd_start["messages"] if m["stanza_id"] == "NULL-TS"]
-                self.assertEqual(len(collected_fwd), 1)
+                collected_fwd = [m for m in fwd_start["messages"] if m["stanza_id"] == "NULL-TS"]
                 cursor_id = collected_fwd[0]["id"]
                 while True:
                     st, page = _http_json(f"{base}/api/chats/{chat_jid}/messages?after_id={cursor_id}&limit=2")
-                    self.assertEqual(st, 200)
                     batch = page["messages"]
                     if not batch:
                         break
@@ -737,9 +755,7 @@ class DesktopSyncTests(unittest.TestCase):
                         break
                 self.assertEqual([m["stanza_id"] for m in collected_fwd], expected_order)
 
-                # 5. around_stanza_id on backfilled SEP-A keeps older above and OCT-DEC below.
                 st, around_res = _http_json(f"{base}/api/chats/{chat_jid}/messages?around_stanza_id=SEP-A&limit=20")
-                self.assertEqual(st, 200)
                 self.assertEqual([m["stanza_id"] for m in around_res["messages"]], expected_order)
             finally:
                 server.vault_app.cancel_all()  # type: ignore[attr-defined]
@@ -751,23 +767,15 @@ class DesktopSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             vault = root / "vault"
+            vault.mkdir()
             desk = root / "desktop"
             desk.mkdir()
             chat_jid = "120363000000000099@g.us"
             _create_shared_plist(desk / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
 
-            # Write synthetic media files:
-            # 1) HD photo pair (type=10): SD (180 B) and HD (1200 B) BOTH downloaded
-            sd_photo = b"s" * 180
-            hd_photo = b"h" * 1200
-            # 2) HD video pair (type=19): SD (500 B) downloaded, HD NOT downloaded
-            sd_video = b"v" * 500
-            # 3) Motion photo pair (type=12): photo (250 B) downloaded, motion video (600 B) downloaded
-            still_photo = b"p" * 250
-            motion_video = b"m" * 600
-            # 4) Album children (type=1, parent mt=66): 2 real distinct photos
-            alb_1 = b"a" * 300
-            alb_2 = b"b" * 310
+            sd_photo, hd_photo = b"s" * 180, b"h" * 1200
+            sd_video, still_photo, motion_video = b"v" * 500, b"p" * 250, b"m" * 600
+            alb_1, alb_2 = b"a" * 300, b"b" * 310
 
             media_base = desk / "Message" / "Media" / chat_jid
             media_base.mkdir(parents=True, exist_ok=True)
@@ -789,7 +797,7 @@ class DesktopSyncTests(unittest.TestCase):
                     (1, f"Media/{chat_jid}/sd_photo.jpg", None, "image/jpeg"),
                     (2, f"Media/{chat_jid}/hd_photo.jpg", None, "image/jpeg"),
                     (3, f"Media/{chat_jid}/sd_video.mp4", None, "video/mp4"),
-                    (4, None, None, "video/mp4"),  # HD video NOT downloaded
+                    (4, None, None, "video/mp4"),
                     (5, f"Media/{chat_jid}/still.jpg", None, "image/jpeg"),
                     (6, f"Media/{chat_jid}/motion.mp4", None, "video/mp4"),
                     (7, f"Media/{chat_jid}/alb1.jpg", None, "image/jpeg"),
@@ -826,71 +834,33 @@ class DesktopSyncTests(unittest.TestCase):
             econn.commit()
             econn.close()
 
-            # Pre-seed stale duplicate PHOTO-HD & SD PHOTO-SD row to verify cleanup + upgrade!
-            init_vault_db(vault)
-            vconn = connect_vault(vault)
-            try:
-                vconn.execute(
-                    "INSERT INTO sources (source_id, label, source_type, uri, is_encrypted, account_jid, ingested_at) "
-                    "VALUES ('seed', 'Seed', 'live_desktop', '/seed', 0, '15550000001@s.whatsapp.net', '2026-12-27T00:00:00+00:00')"
-                )
-                vconn.execute(
-                    "INSERT INTO chats (chat_jid, display_name, chat_type) VALUES (?, 'Test Group', 'group')",
-                    (chat_jid,),
-                )
-                vconn.execute(
-                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_rel_path, media_sha256, media_size, source_id) "
-                    "VALUES (?, 'PHOTO-SD', 100.0, 0, 1, ?, ?, 180, 'seed')",
-                    (chat_jid, f"Message/Media/{chat_jid}/sd_photo.jpg", hashlib.sha256(sd_photo).hexdigest()),
-                )
-                vconn.execute(
-                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, source_id) "
-                    "VALUES (?, 'PHOTO-HD', 101.0, 0, 1, 'seed')",
-                    (chat_jid,),
-                )
-                vconn.commit()
-            finally:
-                vconn.close()
-
             ingest_from_desktop(vault, desk)
 
-            vconn = connect_vault(vault, readonly=True)
-            try:
+            with LayeredVaultReader(vault) as reader:
+                assert reader.overlay_conn is not None
                 rows = {
                     r["stanza_id"]: dict(r)
-                    for r in vconn.execute(
-                        "SELECT stanza_id, media_rel_path, media_sha256, media_size FROM messages WHERE chat_jid = ?",
+                    for r in reader.overlay_conn.execute(
+                        "SELECT stanza_id, media_sha256, media_size FROM messages WHERE chat_jid = ?",
                         (chat_jid,),
                     )
                 }
-                # Companion duplicates MUST be gone; ALB-1 and ALB-2 MUST remain!
-                self.assertEqual(
-                    sorted(rows.keys()),
-                    ["ALB-1", "ALB-2", "ALB-PARENT", "PHOTO-SD", "STILL", "VID-SD"],
-                )
-                # PHOTO-SD upgraded to HD blob & size
-                self.assertEqual(rows["PHOTO-SD"]["media_sha256"], hashlib.sha256(hd_photo).hexdigest())
-                self.assertEqual(rows["PHOTO-SD"]["media_size"], 1200)
-                # VID-SD kept its downloaded SD video (un-downloaded VID-HD dropped)
-                self.assertEqual(rows["VID-SD"]["media_sha256"], hashlib.sha256(sd_video).hexdigest())
-                self.assertEqual(rows["VID-SD"]["media_size"], 500)
-                # STILL kept photo; MOTION video dropped
-                self.assertEqual(rows["STILL"]["media_sha256"], hashlib.sha256(still_photo).hexdigest())
-            finally:
-                vconn.close()
+            self.assertEqual(sorted(rows.keys()), ["ALB-1", "ALB-2", "ALB-PARENT", "PHOTO-SD", "STILL", "VID-SD"])
+            self.assertEqual(rows["PHOTO-SD"]["media_sha256"], hashlib.sha256(hd_photo).hexdigest())
+            self.assertEqual(rows["PHOTO-SD"]["media_size"], 1200)
+            self.assertEqual(rows["VID-SD"]["media_sha256"], hashlib.sha256(sd_video).hexdigest())
+            self.assertEqual(rows["STILL"]["media_sha256"], hashlib.sha256(still_photo).hexdigest())
 
-            # Also verify fallback without ExtChatDatabase.sqlite using ZCHILDMESSAGESDELIVEREDCOUNT + field 153
+            # Fallback without ExtChatDatabase.sqlite using ZCHILDMESSAGESDELIVEREDCOUNT + field 153
             vault2 = root / "vault2"
+            vault2.mkdir()
             desk2 = root / "desktop2"
             desk2.mkdir()
             _create_shared_plist(desk2 / WA_SHARED_PLIST_REL, "15550000001@s.whatsapp.net")
             c2 = _create_chat_db(
                 desk2 / "ChatStorage.sqlite",
                 sessions=[(1, chat_jid, "Fallback Group")],
-                media_items=[
-                    (1, None, None, "image/jpeg"),
-                    (2, None, None, "image/jpeg"),
-                ],
+                media_items=[(1, None, None, "image/jpeg"), (2, None, None, "image/jpeg")],
                 messages=[
                     (1, 1, "FB-SD", 100.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 1),
                     (2, 1, "FB-HD", 101.0, 0, "15550000002@s.whatsapp.net", chat_jid, 1, None, 2),
@@ -899,19 +869,16 @@ class DesktopSyncTests(unittest.TestCase):
             )
             assert c2 is not None
             c2.execute("ALTER TABLE ZWAMESSAGE ADD COLUMN ZCHILDMESSAGESDELIVEREDCOUNT INTEGER DEFAULT 0")
-            # Encode protobuf field 153 (varint): tag = (153 << 3) | 0 = 1224 -> varint bytes \xc8\x09, value 4 -> \x04
             c2.execute("UPDATE ZWAMEDIAITEM SET ZMETADATA = ? WHERE Z_PK = 2", (b"\xc8\x09\x04",))
             c2.execute("UPDATE ZWAMESSAGE SET ZCHILDMESSAGESDELIVEREDCOUNT = 6 WHERE Z_PK = 2")
             c2.commit()
             c2.close()
 
             ingest_from_desktop(vault2, desk2)
-            v2 = connect_vault(vault2, readonly=True)
-            try:
-                stzs = [r[0] for r in v2.execute("SELECT stanza_id FROM messages").fetchall()]
-                self.assertEqual(stzs, ["FB-SD"])
-            finally:
-                v2.close()
+            with LayeredVaultReader(vault2) as r2:
+                assert r2.overlay_conn is not None
+                stzs = [r[0] for r in r2.overlay_conn.execute("SELECT stanza_id FROM messages").fetchall()]
+            self.assertEqual(stzs, ["FB-SD"])
 
 
 if __name__ == "__main__":

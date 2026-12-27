@@ -1,0 +1,1056 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+"""Read-only layered merger combining authoritative backup vault + live Desktop overlay."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import quote
+
+from wa_vault.identity import IdentityResolver
+from wa_vault.ingest import WA_SHARED_DOMAIN
+from wa_vault.schema import connect_vault
+
+LIVE_OVERLAY_SUBDIR = "live_desktop"
+
+_HAS_MEDIA_FILE = "(media_sha256 IS NOT NULL OR media_rel_path IS NOT NULL)"
+_LINKS_WHERE = (
+    "(link_title IS NOT NULL OR text LIKE '%http://%' OR text LIKE '%https://%' "
+    "OR caption LIKE '%http://%' OR caption LIKE '%https://%')"
+)
+
+
+def resolve_overlay_dir(vault_dir: Path, override: Path | None = None) -> Path:
+    """Return the live Desktop overlay directory for a vault."""
+    if override is not None:
+        return override.expanduser().resolve()
+    return vault_dir / LIVE_OVERLAY_SUBDIR
+
+
+def has_vault_db(vault_dir: Path | None) -> bool:
+    return bool(vault_dir is not None and (vault_dir / "vault.sqlite").is_file())
+
+
+def has_overlay_db(vault_dir: Path | None, overlay_dir: Path | None = None) -> bool:
+    if vault_dir is None and overlay_dir is None:
+        return False
+    target = overlay_dir.expanduser().resolve() if overlay_dir is not None else resolve_overlay_dir(vault_dir)  # type: ignore[arg-type]
+    return (target / "vault.sqlite").is_file()
+
+
+def has_any_layer(vault_dir: Path | None, overlay_dir: Path | None = None) -> bool:
+    return has_vault_db(vault_dir) or has_overlay_db(vault_dir, overlay_dir)
+
+
+def _ro_uri(db_path: Path) -> str:
+    return f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
+
+
+def timeline_predicate(
+    anchor_ts: float | None,
+    anchor_id: int,
+    op: str,
+    *,
+    alias: str = "m",
+    negate_id: bool = False,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build SQLite keyset predicate for canonical (sent_ts, signed_id) ordering.
+
+    Archive rows use positive IDs (+id) and live overlay rows use negative IDs (-id),
+    so equal timestamps always sort overlay rows before archive rows consistently.
+    """
+    id_expr = f"(-{alias}.id)" if negate_id else f"{alias}.id"
+    if op == "lt":
+        if anchor_ts is not None:
+            return (
+                f"(({alias}.sent_ts < ?) OR ({alias}.sent_ts = ? AND {id_expr} < ?) OR {alias}.sent_ts IS NULL)",
+                (anchor_ts, anchor_ts, anchor_id),
+            )
+        return (f"({alias}.sent_ts IS NULL AND {id_expr} < ?)", (anchor_id,))
+    if op == "lte":
+        if anchor_ts is not None:
+            return (
+                f"(({alias}.sent_ts < ?) OR ({alias}.sent_ts = ? AND {id_expr} <= ?) OR {alias}.sent_ts IS NULL)",
+                (anchor_ts, anchor_ts, anchor_id),
+            )
+        return (f"({alias}.sent_ts IS NULL AND {id_expr} <= ?)", (anchor_id,))
+    if op == "gt":
+        if anchor_ts is not None:
+            return (
+                f"(({alias}.sent_ts > ?) OR ({alias}.sent_ts = ? AND {id_expr} > ?))",
+                (anchor_ts, anchor_ts, anchor_id),
+            )
+        return (f"({alias}.sent_ts IS NOT NULL OR {id_expr} > ?)", (anchor_id,))
+    raise ValueError(f"Unsupported timeline predicate op: {op!r}")
+
+
+def _sort_key_asc(row: dict[str, Any]) -> tuple[int, float, int]:
+    ts = row.get("sent_ts")
+    if ts is None:
+        return (0, 0.0, int(row["id"]))
+    return (1, float(ts), int(row["id"]))
+
+
+def _sort_key_desc(row: dict[str, Any]) -> tuple[int, float, int]:
+    ts = row.get("sent_ts")
+    if ts is None:
+        return (0, 0.0, int(row["id"]))
+    return (1, float(ts), int(row["id"]))
+
+
+def _merge_chat_row(main_row: dict[str, Any] | None, live_row: dict[str, Any] | None, live_only_cnt: int) -> dict[str, Any]:
+    if main_row is None:
+        assert live_row is not None
+        merged = dict(live_row)
+        merged["message_count"] = int(merged.get("message_count") or 0)
+        return merged
+    merged = dict(main_row)
+    if live_row is None:
+        return merged
+    merged["message_count"] = int(merged.get("message_count") or 0) + int(live_only_cnt)
+    for ts_max_col in ("last_post_ts", "last_event_ts"):
+        a = merged.get(ts_max_col)
+        b = live_row.get(ts_max_col)
+        if b is not None and (a is None or float(b) > float(a)):
+            merged[ts_max_col] = b
+    a_first = merged.get("first_post_ts")
+    b_first = live_row.get("first_post_ts")
+    if b_first is not None and (a_first is None or float(b_first) < float(a_first)):
+        merged["first_post_ts"] = b_first
+    for field in ("display_name", "avatar_sha256", "avatar_rel_path", "created_ts", "creator_jid", "owner_jid"):
+        if not merged.get(field) and live_row.get(field):
+            merged[field] = live_row[field]
+    return merged
+
+
+def _msg_base_select(table_prefix: str = "", *, negate_id: bool = False) -> str:
+    m_tbl = f"{table_prefix}messages"
+    id_col = "-m.id AS id" if negate_id else "m.id AS id"
+    q_id_col = "-q.id AS quoted_row_id" if negate_id else "q.id AS quoted_row_id"
+    return f"""
+        SELECT
+            {id_col},
+            m.chat_jid,
+            m.stanza_id,
+            m.sent_ts,
+            m.is_from_me,
+            m.sender_jid,
+            m.sender_name,
+            m.msg_type,
+            m.group_event_type,
+            m.text,
+            m.caption,
+            m.quoted_stanza_id,
+            m.quoted_sender_jid,
+            m.quoted_preview,
+            m.link_title,
+            m.link_summary,
+            m.media_rel_path,
+            m.media_sha256,
+            m.media_mime,
+            m.media_filename,
+            m.media_duration_s,
+            m.media_size,
+            m.is_starred,
+            m.source_id,
+            m.extra_json,
+            {q_id_col},
+            q.sender_name AS quoted_resolved_sender,
+            q.is_from_me AS quoted_is_from_me,
+            q.text AS quoted_text,
+            q.caption AS quoted_caption,
+            q.msg_type AS quoted_msg_type,
+            q.media_sha256 AS quoted_media_sha256,
+            q.media_filename AS quoted_media_filename
+        FROM {m_tbl} m
+        LEFT JOIN {m_tbl} q
+            ON m.quoted_stanza_id IS NOT NULL
+           AND q.chat_jid = m.chat_jid
+           AND q.stanza_id = m.quoted_stanza_id
+    """
+
+
+class LayeredVaultReader:
+    """Strictly read-only unified reader over backup vault.sqlite + live Desktop overlay."""
+
+    def __init__(self, vault_dir: Path, overlay_dir: Path | None = None) -> None:
+        self.vault_dir = vault_dir
+        self.overlay_dir = resolve_overlay_dir(vault_dir, overlay_dir)
+        self.has_main = (self.vault_dir / "vault.sqlite").is_file()
+        self.has_live = (self.overlay_dir / "vault.sqlite").is_file()
+        if not self.has_main and not self.has_live:
+            raise FileNotFoundError(f"No initialized vault or live overlay at {self.vault_dir}")
+
+        self.main_conn: sqlite3.Connection | None = None
+        self.overlay_conn: sqlite3.Connection | None = None
+        if self.has_main:
+            self.main_conn = connect_vault(self.vault_dir, readonly=True)
+            if self.has_live:
+                live_db = self.overlay_dir / "vault.sqlite"
+                self.main_conn.execute(f"ATTACH DATABASE ? AS live", (_ro_uri(live_db),))
+                self.overlay_conn = connect_vault(self.overlay_dir, readonly=True)
+        else:
+            self.overlay_conn = connect_vault(self.overlay_dir, readonly=True)
+
+    def close(self) -> None:
+        if self.overlay_conn is not None:
+            try:
+                self.overlay_conn.close()
+            finally:
+                self.overlay_conn = None
+        if self.main_conn is not None:
+            try:
+                self.main_conn.close()
+            finally:
+                self.main_conn = None
+
+    def __enter__(self) -> "LayeredVaultReader":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def _active_conn(self) -> sqlite3.Connection:
+        if self.main_conn is not None:
+            return self.main_conn
+        assert self.overlay_conn is not None
+        return self.overlay_conn
+
+    def identity_resolver(
+        self,
+        jids: Any = None,
+        chat_jids: Any = None,
+    ) -> IdentityResolver:
+        if self.has_main:
+            assert self.main_conn is not None
+            return IdentityResolver(
+                self.main_conn,
+                jids=jids,
+                chat_jids=chat_jids,
+                fallback_conn=self.overlay_conn,
+            )
+        assert self.overlay_conn is not None
+        return IdentityResolver(self.overlay_conn, jids=jids, chat_jids=chat_jids)
+
+    def _live_only_counts_by_chat(self) -> dict[str, int]:
+        if not self.has_live:
+            return {}
+        if self.has_main:
+            assert self.main_conn is not None
+            return {
+                str(r[0]): int(r[1] or 0)
+                for r in self.main_conn.execute(
+                    """
+                    SELECT lm.chat_jid, COUNT(*)
+                    FROM live.messages lm
+                    LEFT JOIN messages m
+                        ON m.chat_jid = lm.chat_jid AND m.stanza_id = lm.stanza_id
+                    WHERE m.id IS NULL
+                    GROUP BY lm.chat_jid
+                    """
+                ).fetchall()
+            }
+        assert self.overlay_conn is not None
+        return {
+            str(r[0]): int(r[1] or 0)
+            for r in self.overlay_conn.execute(
+                "SELECT chat_jid, COUNT(*) FROM messages GROUP BY chat_jid"
+            ).fetchall()
+        }
+
+    def status_counts(self) -> dict[str, Any]:
+        vault_chats = 0
+        vault_messages = 0
+        sources_count = 0
+        live_chats = 0
+        live_messages = 0
+        desktop_only_messages = 0
+        account_jid: str | None = None
+
+        if self.has_main:
+            assert self.main_conn is not None
+            row = self.main_conn.execute(
+                "SELECT COUNT(*) AS chats, COALESCE(SUM(message_count), 0) AS messages FROM chats"
+            ).fetchone()
+            vault_chats = int(row["chats"] or 0)
+            vault_messages = int(row["messages"] or 0)
+            sources_count = int(self.main_conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
+            a_row = self.main_conn.execute(
+                "SELECT DISTINCT account_jid FROM sources WHERE account_jid IS NOT NULL AND account_jid != ''"
+            ).fetchone()
+            account_jid = str(a_row[0]) if a_row and a_row[0] else None
+
+        if self.has_live:
+            assert self.overlay_conn is not None
+            lrow = self.overlay_conn.execute(
+                "SELECT COUNT(*) AS chats, COUNT(*) AS dummy FROM chats"
+            ).fetchone()
+            live_chats = int(lrow["chats"] or 0)
+            live_messages = int(self.overlay_conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+            if account_jid is None:
+                a_row = self.overlay_conn.execute(
+                    "SELECT DISTINCT account_jid FROM sources WHERE account_jid IS NOT NULL AND account_jid != ''"
+                ).fetchone()
+                account_jid = str(a_row[0]) if a_row and a_row[0] else None
+
+        if self.has_main and self.has_live:
+            assert self.main_conn is not None
+            desktop_only_messages = int(
+                self.main_conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM live.messages lm
+                    LEFT JOIN messages m
+                        ON m.chat_jid = lm.chat_jid AND m.stanza_id = lm.stanza_id
+                    WHERE m.id IS NULL
+                    """
+                ).fetchone()[0]
+                or 0
+            )
+            merged_chats = int(
+                self.main_conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT chat_jid FROM chats UNION SELECT chat_jid FROM live.chats)"
+                ).fetchone()[0]
+                or 0
+            )
+            total_messages = vault_messages + desktop_only_messages
+        elif self.has_live:
+            desktop_only_messages = live_messages
+            merged_chats = live_chats
+            total_messages = live_messages
+        else:
+            merged_chats = vault_chats
+            total_messages = vault_messages
+
+        return {
+            "chats": merged_chats,
+            "messages": total_messages,
+            "sources_count": sources_count + (1 if self.has_live else 0),
+            "vault_chats": vault_chats,
+            "vault_messages": vault_messages,
+            "live_chats": live_chats,
+            "live_messages": live_messages,
+            "desktop_only_messages": desktop_only_messages,
+            "has_main": self.has_main,
+            "has_live": self.has_live,
+            "account_jid": account_jid,
+        }
+
+    def _latest_visible_by_chat(
+        self,
+        conn: sqlite3.Connection,
+        table_prefix: str,
+        visible_sql_fn: Callable[[str], str],
+        *,
+        negate_id: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        m_tbl = f"{table_prefix}messages"
+        id_expr = "-m.id AS id" if negate_id else "m.id AS id"
+        id_order = "ASC" if negate_id else "DESC"
+        rows = conn.execute(
+            f"""
+            SELECT chat_jid, id, sent_ts, is_from_me, sender_jid, sender_name, msg_type, text, caption, media_filename
+            FROM (
+                SELECT
+                    m.chat_jid,
+                    {id_expr},
+                    m.sent_ts,
+                    m.is_from_me,
+                    m.sender_jid,
+                    m.sender_name,
+                    m.msg_type,
+                    m.text,
+                    m.caption,
+                    m.media_filename,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY m.chat_jid
+                        ORDER BY m.sent_ts DESC, m.id {id_order}
+                    ) AS rn
+                FROM {m_tbl} m
+                WHERE m.msg_type NOT IN (6, 10)
+                  AND {visible_sql_fn("m")}
+            )
+            WHERE rn = 1
+            """
+        ).fetchall()
+        return {str(r["chat_jid"]): dict(r) for r in rows}
+
+    def list_chats(
+        self,
+        visible_sql_fn: Callable[[str], str],
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        main_chats: dict[str, dict[str, Any]] = {}
+        live_chats: dict[str, dict[str, Any]] = {}
+        main_last: dict[str, dict[str, Any]] = {}
+        live_last: dict[str, dict[str, Any]] = {}
+        live_only_counts = self._live_only_counts_by_chat() if (self.has_main and self.has_live) else {}
+
+        if self.has_main:
+            assert self.main_conn is not None
+            for r in self.main_conn.execute("SELECT * FROM chats"):
+                main_chats[str(r["chat_jid"])] = dict(r)
+            main_last = self._latest_visible_by_chat(self.main_conn, "", visible_sql_fn, negate_id=False)
+
+        if self.has_live:
+            assert self.overlay_conn is not None
+            for r in self.overlay_conn.execute("SELECT * FROM chats"):
+                live_chats[str(r["chat_jid"])] = dict(r)
+            live_last = self._latest_visible_by_chat(self.overlay_conn, "", visible_sql_fn, negate_id=True)
+
+        all_jids = set(main_chats.keys()) | set(live_chats.keys())
+        merged_chats = [
+            _merge_chat_row(main_chats.get(j), live_chats.get(j), live_only_counts.get(j, 0))
+            for j in all_jids
+        ]
+
+        merged_last: dict[str, dict[str, Any]] = {}
+        for j in set(main_last.keys()) | set(live_last.keys()):
+            a = main_last.get(j)
+            b = live_last.get(j)
+            if a is None:
+                assert b is not None
+                merged_last[j] = b
+            elif b is None:
+                merged_last[j] = a
+            else:
+                merged_last[j] = a if _sort_key_asc(a) >= _sort_key_asc(b) else b
+
+        return merged_chats, merged_last
+
+    def get_chat(self, chat_jid: str) -> dict[str, Any] | None:
+        main_row: dict[str, Any] | None = None
+        live_row: dict[str, Any] | None = None
+        live_only = 0
+
+        if self.has_main:
+            assert self.main_conn is not None
+            r = self.main_conn.execute("SELECT * FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone()
+            main_row = dict(r) if r else None
+        if self.has_live:
+            assert self.overlay_conn is not None
+            r = self.overlay_conn.execute("SELECT * FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone()
+            live_row = dict(r) if r else None
+        if main_row is None and live_row is None:
+            return None
+        if self.has_main and self.has_live:
+            assert self.main_conn is not None
+            live_only = int(
+                self.main_conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM live.messages lm
+                    LEFT JOIN messages m
+                        ON m.chat_jid = lm.chat_jid AND m.stanza_id = lm.stanza_id
+                    WHERE lm.chat_jid = ? AND m.id IS NULL
+                    """,
+                    (chat_jid,),
+                ).fetchone()[0]
+                or 0
+            )
+        return _merge_chat_row(main_row, live_row, live_only)
+
+    def _not_in_main_sql(self, alias: str = "m") -> str:
+        if not self.has_main:
+            return "1=1"
+        return (
+            f"NOT EXISTS (SELECT 1 FROM messages pm "
+            f"WHERE pm.chat_jid = {alias}.chat_jid AND pm.stanza_id = {alias}.stanza_id)"
+        )
+
+    def _lookup_anchor(self, chat_jid: str, signed_id: int) -> tuple[int, float | None] | None:
+        if signed_id > 0:
+            if not self.has_main:
+                return None
+            assert self.main_conn is not None
+            r = self.main_conn.execute(
+                "SELECT id, sent_ts FROM messages WHERE chat_jid = ? AND id = ?",
+                (chat_jid, signed_id),
+            ).fetchone()
+            if not r:
+                return None
+            return int(r["id"]), (float(r["sent_ts"]) if r["sent_ts"] is not None else None)
+        if signed_id < 0:
+            if not self.has_live:
+                return None
+            assert self.overlay_conn is not None
+            r = self.overlay_conn.execute(
+                "SELECT id, sent_ts FROM messages WHERE chat_jid = ? AND id = ?",
+                (chat_jid, -signed_id),
+            ).fetchone()
+            if not r:
+                return None
+            return -int(r["id"]), (float(r["sent_ts"]) if r["sent_ts"] is not None else None)
+        return None
+
+    def _enrich_cross_layer_rows(self, chat_jid: str, rows: list[dict[str, Any]]) -> None:
+        if not (self.has_main and self.has_live) or not rows:
+            return
+        assert self.main_conn is not None
+        assert self.overlay_conn is not None
+
+        # Borrow media blob from live overlay when archive message lacks media_sha256.
+        missing_media_stzs = [
+            str(r["stanza_id"])
+            for r in rows
+            if int(r["id"]) > 0 and not r.get("media_sha256") and r.get("stanza_id")
+        ]
+        if missing_media_stzs:
+            ph = ",".join("?" for _ in missing_media_stzs)
+            found = {
+                str(r["stanza_id"]): r
+                for r in self.overlay_conn.execute(
+                    f"""
+                    SELECT stanza_id, media_sha256, media_size, media_mime
+                    FROM messages
+                    WHERE chat_jid = ? AND stanza_id IN ({ph}) AND media_sha256 IS NOT NULL
+                    """,
+                    (chat_jid, *missing_media_stzs),
+                ).fetchall()
+            }
+            for r in rows:
+                if int(r["id"]) > 0 and not r.get("media_sha256"):
+                    hit = found.get(str(r["stanza_id"]))
+                    if hit:
+                        r["media_sha256"] = hit["media_sha256"]
+                        if r.get("media_size") is None:
+                            r["media_size"] = hit["media_size"]
+                        if not r.get("media_mime"):
+                            r["media_mime"] = hit["media_mime"]
+
+        # Resolve cross-layer quoted_stanza_id (e.g., live reply quoting an archived message).
+        unresolved_quotes = sorted(
+            {
+                str(r["quoted_stanza_id"])
+                for r in rows
+                if r.get("quoted_stanza_id") and r.get("quoted_row_id") is None
+            }
+        )
+        if unresolved_quotes:
+            ph = ",".join("?" for _ in unresolved_quotes)
+            quote_hits: dict[str, tuple[int, Any]] = {}
+            for qr in self.overlay_conn.execute(
+                f"""
+                SELECT -id AS id, stanza_id, sender_name, is_from_me, text, caption,
+                       msg_type, media_sha256, media_filename
+                FROM messages
+                WHERE chat_jid = ? AND stanza_id IN ({ph})
+                """,
+                (chat_jid, *unresolved_quotes),
+            ).fetchall():
+                quote_hits[str(qr["stanza_id"])] = (int(qr["id"]), qr)
+            for qr in self.main_conn.execute(
+                f"""
+                SELECT id, stanza_id, sender_name, is_from_me, text, caption,
+                       msg_type, media_sha256, media_filename
+                FROM messages
+                WHERE chat_jid = ? AND stanza_id IN ({ph})
+                """,
+                (chat_jid, *unresolved_quotes),
+            ).fetchall():
+                quote_hits[str(qr["stanza_id"])] = (int(qr["id"]), qr)
+            for r in rows:
+                q_stz = r.get("quoted_stanza_id")
+                if q_stz and r.get("quoted_row_id") is None and str(q_stz) in quote_hits:
+                    qid, qr = quote_hits[str(q_stz)]
+                    r["quoted_row_id"] = qid
+                    r["quoted_resolved_sender"] = qr["sender_name"]
+                    r["quoted_is_from_me"] = qr["is_from_me"]
+                    r["quoted_text"] = qr["text"]
+                    r["quoted_caption"] = qr["caption"]
+                    r["quoted_msg_type"] = qr["msg_type"]
+                    r["quoted_media_sha256"] = qr["media_sha256"]
+                    r["quoted_media_filename"] = qr["media_filename"]
+
+    def _query_merged_window(
+        self,
+        chat_jid: str,
+        *,
+        limit: int,
+        anchor: tuple[int, float | None] | None,
+        op: str | None,
+        direction: str,
+        visible_sql_fn: Callable[[str], str],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        vis_m = visible_sql_fn("m")
+        order = "ASC" if direction == "asc" else "DESC"
+        fetch_n = limit + 1
+        candidates: list[dict[str, Any]] = []
+
+        if self.has_main:
+            assert self.main_conn is not None
+            extra_where = ""
+            params: list[Any] = [chat_jid]
+            if anchor is not None and op is not None:
+                pred_sql, pred_params = timeline_predicate(anchor[1], anchor[0], op, alias="m", negate_id=False)
+                extra_where = f" AND {pred_sql}"
+                params.extend(pred_params)
+            params.append(fetch_n)
+            m_rows = self.main_conn.execute(
+                _msg_base_select("", negate_id=False)
+                + f" WHERE m.chat_jid = ? AND {vis_m}{extra_where} ORDER BY m.sent_ts {order}, m.id {order} LIMIT ?",
+                params,
+            ).fetchall()
+            candidates.extend(dict(r) for r in m_rows)
+
+        if self.has_live:
+            conn_for_live = self.main_conn if self.has_main else self.overlay_conn
+            assert conn_for_live is not None
+            prefix = "live." if self.has_main else ""
+            not_dup_sql = f" AND {self._not_in_main_sql('m')}" if self.has_main else ""
+            extra_where = ""
+            params = [chat_jid]
+            if anchor is not None and op is not None:
+                pred_sql, pred_params = timeline_predicate(anchor[1], anchor[0], op, alias="m", negate_id=True)
+                extra_where = f" AND {pred_sql}"
+                params.extend(pred_params)
+            params.append(fetch_n)
+            l_rows = conn_for_live.execute(
+                _msg_base_select(prefix, negate_id=True)
+                + f" WHERE m.chat_jid = ? AND {vis_m}{not_dup_sql}{extra_where} ORDER BY m.sent_ts {order}, m.id DESC LIMIT ?"
+                if direction == "asc"
+                else _msg_base_select(prefix, negate_id=True)
+                + f" WHERE m.chat_jid = ? AND {vis_m}{not_dup_sql}{extra_where} ORDER BY m.sent_ts DESC, m.id ASC LIMIT ?",
+                params,
+            ).fetchall()
+            candidates.extend(dict(r) for r in l_rows)
+
+        if direction == "asc":
+            candidates.sort(key=_sort_key_asc)
+        else:
+            candidates.sort(key=_sort_key_desc, reverse=True)
+        has_more = len(candidates) > limit
+        return candidates[:limit], has_more
+
+    def get_messages(
+        self,
+        chat_jid: str,
+        *,
+        limit: int,
+        before_id: str | None,
+        after_id: str | None,
+        around_stanza: str | None,
+        q: str,
+        visible_sql_fn: Callable[[str], str],
+        fts_escape_fn: Callable[[str], str],
+    ) -> tuple[list[dict[str, Any]], bool, bool] | None:
+        vis_m = visible_sql_fn("m")
+        has_more_before = False
+        has_more_after = False
+
+        if q:
+            fts_q = fts_escape_fn(q)
+            seen_stz: set[str] = set()
+            merged: list[dict[str, Any]] = []
+            if self.has_main and fts_q:
+                assert self.main_conn is not None
+                for r in self.main_conn.execute(
+                    _msg_base_select("", negate_id=False)
+                    + " JOIN messages_fts f ON f.rowid = m.id "
+                    + f" WHERE m.chat_jid = ? AND {vis_m} AND messages_fts MATCH ? "
+                    + " ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
+                    (chat_jid, fts_q, limit),
+                ).fetchall():
+                    d = dict(r)
+                    seen_stz.add(str(d["stanza_id"]))
+                    merged.append(d)
+            if self.has_live and fts_q:
+                assert self.overlay_conn is not None
+                for r in self.overlay_conn.execute(
+                    _msg_base_select("", negate_id=True)
+                    + " JOIN messages_fts f ON f.rowid = m.id "
+                    + f" WHERE m.chat_jid = ? AND {vis_m} AND messages_fts MATCH ? "
+                    + " ORDER BY m.sent_ts DESC, m.id ASC LIMIT ?",
+                    (chat_jid, fts_q, limit),
+                ).fetchall():
+                    d = dict(r)
+                    if str(d["stanza_id"]) not in seen_stz:
+                        seen_stz.add(str(d["stanza_id"]))
+                        merged.append(d)
+            merged.sort(key=_sort_key_desc, reverse=True)
+            rows = list(reversed(merged[:limit]))
+        elif around_stanza:
+            pivot: tuple[int, float | None] | None = None
+            if self.has_main:
+                assert self.main_conn is not None
+                pr = self.main_conn.execute(
+                    f"SELECT id, sent_ts FROM messages m WHERE m.chat_jid = ? AND m.stanza_id = ? AND {vis_m}",
+                    (chat_jid, around_stanza),
+                ).fetchone()
+                if pr:
+                    pivot = (int(pr["id"]), float(pr["sent_ts"]) if pr["sent_ts"] is not None else None)
+            if pivot is None and self.has_live:
+                assert self.overlay_conn is not None
+                pr = self.overlay_conn.execute(
+                    f"SELECT id, sent_ts FROM messages m WHERE m.chat_jid = ? AND m.stanza_id = ? AND {vis_m}",
+                    (chat_jid, around_stanza),
+                ).fetchone()
+                if pr:
+                    pivot = (-int(pr["id"]), float(pr["sent_ts"]) if pr["sent_ts"] is not None else None)
+            if pivot is None:
+                return None
+            half = max(10, limit // 2)
+            before_rows, has_more_before = self._query_merged_window(
+                chat_jid, limit=half, anchor=pivot, op="lte", direction="desc", visible_sql_fn=visible_sql_fn
+            )
+            after_rows, has_more_after = self._query_merged_window(
+                chat_jid, limit=half, anchor=pivot, op="gt", direction="asc", visible_sql_fn=visible_sql_fn
+            )
+            rows = list(reversed(before_rows)) + after_rows
+        elif before_id:
+            anchor = self._lookup_anchor(chat_jid, int(before_id))
+            if anchor is None:
+                rows, has_more_before, has_more_after = [], False, False
+            else:
+                desc_rows, has_more_before = self._query_merged_window(
+                    chat_jid, limit=limit, anchor=anchor, op="lt", direction="desc", visible_sql_fn=visible_sql_fn
+                )
+                rows = list(reversed(desc_rows))
+                has_more_after = True
+        elif after_id:
+            anchor = self._lookup_anchor(chat_jid, int(after_id))
+            if anchor is None:
+                rows, has_more_before, has_more_after = [], False, False
+            else:
+                rows, has_more_after = self._query_merged_window(
+                    chat_jid, limit=limit, anchor=anchor, op="gt", direction="asc", visible_sql_fn=visible_sql_fn
+                )
+                has_more_before = True
+        else:
+            desc_rows, has_more_before = self._query_merged_window(
+                chat_jid, limit=limit, anchor=None, op=None, direction="desc", visible_sql_fn=visible_sql_fn
+            )
+            rows = list(reversed(desc_rows))
+
+        self._enrich_cross_layer_rows(chat_jid, rows)
+        return rows, has_more_before, has_more_after
+
+    def get_chat_info_data(
+        self,
+        chat_jid: str,
+        latest_backup_sid: str | None,
+        visible_sql_fn: Callable[[str], str],
+    ) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
+        counts = {
+            "media": 0,
+            "media_vault": 0,
+            "media_backup": 0,
+            "media_not_downloaded": 0,
+            "links": 0,
+            "docs": 0,
+            "docs_vault": 0,
+            "docs_backup": 0,
+            "docs_not_downloaded": 0,
+            "starred": 0,
+        }
+        vis_m = visible_sql_fn("m")
+        if self.has_main:
+            assert self.main_conn is not None
+            cr = self.main_conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS media,
+                    SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS media_vault,
+                    SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS media_backup,
+                    SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS media_not_downloaded,
+                    SUM(CASE WHEN (m.link_title IS NOT NULL OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.caption LIKE '%http://%' OR m.caption LIKE '%https://%') THEN 1 ELSE 0 END) AS links,
+                    SUM(CASE WHEN m.msg_type = 8 AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS docs,
+                    SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS docs_vault,
+                    SUM(CASE WHEN m.msg_type = 8 AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS docs_backup,
+                    SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS docs_not_downloaded,
+                    SUM(CASE WHEN m.is_starred = 1 AND {vis_m} THEN 1 ELSE 0 END) AS starred
+                FROM messages m
+                LEFT JOIN backup_file_index bfi
+                    ON bfi.source_id = ?
+                   AND bfi.domain = ?
+                   AND bfi.relative_path = m.media_rel_path
+                WHERE m.chat_jid = ?
+                """,
+                (latest_backup_sid, WA_SHARED_DOMAIN, chat_jid),
+            ).fetchone()
+            for k in counts:
+                counts[k] = int(cr[k] or 0)
+
+        if self.has_live:
+            conn_l = self.main_conn if self.has_main else self.overlay_conn
+            assert conn_l is not None
+            tbl = "live.messages" if self.has_main else "messages"
+            not_dup = f" AND {self._not_in_main_sql('m')}" if self.has_main else ""
+            lr = conn_l.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS media,
+                    SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS media_vault,
+                    SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS media_not_downloaded,
+                    SUM(CASE WHEN (m.link_title IS NOT NULL OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.caption LIKE '%http://%' OR m.caption LIKE '%https://%') THEN 1 ELSE 0 END) AS links,
+                    SUM(CASE WHEN m.msg_type = 8 AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS docs,
+                    SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS docs_vault,
+                    SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS docs_not_downloaded,
+                    SUM(CASE WHEN m.is_starred = 1 AND {vis_m} THEN 1 ELSE 0 END) AS starred
+                FROM {tbl} m
+                WHERE m.chat_jid = ?{not_dup}
+                """,
+                (chat_jid,),
+            ).fetchone()
+            for k in ("media", "media_vault", "media_not_downloaded", "links", "docs", "docs_vault", "docs_not_downloaded", "starred"):
+                counts[k] += int(lr[k] or 0)
+
+        preview_items, _ = self.get_chat_media(chat_jid, "media", 9, 0)
+        media_preview = [
+            {
+                "id": it["id"],
+                "stanza_id": it["stanza_id"],
+                "msg_type": it["msg_type"],
+                "sent_ts": it["sent_ts"],
+                "media_sha256": it.get("media_sha256"),
+                "media_mime": it.get("media_mime"),
+                "media_duration_s": it.get("media_duration_s"),
+            }
+            for it in preview_items
+        ]
+
+        members_map: dict[str, dict[str, Any]] = {}
+        if self.has_live:
+            assert self.overlay_conn is not None
+            for r in self.overlay_conn.execute(
+                "SELECT member_jid, display_name, member_tag, is_admin, is_active FROM group_members WHERE chat_jid = ?",
+                (chat_jid,),
+            ):
+                members_map[str(r["member_jid"])] = dict(r)
+        if self.has_main:
+            assert self.main_conn is not None
+            for r in self.main_conn.execute(
+                "SELECT member_jid, display_name, member_tag, is_admin, is_active FROM group_members WHERE chat_jid = ?",
+                (chat_jid,),
+            ):
+                members_map[str(r["member_jid"])] = dict(r)
+
+        return counts, media_preview, list(members_map.values())
+
+    def get_chat_media(
+        self,
+        chat_jid: str,
+        tab: str,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if tab == "media":
+            where = f"m.msg_type IN (1, 2, 11) AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL)"
+            cols = "m.stanza_id, m.msg_type, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me, m.caption, m.media_sha256, m.media_mime, m.media_size, m.media_duration_s"
+        elif tab == "docs":
+            where = f"m.msg_type = 8 AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL)"
+            cols = "m.stanza_id, m.msg_type, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me, m.caption, m.media_filename, m.media_sha256, m.media_mime, m.media_size"
+        else:
+            where = (
+                "(m.link_title IS NOT NULL OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' "
+                "OR m.caption LIKE '%http://%' OR m.caption LIKE '%https://%')"
+            )
+            cols = "m.stanza_id, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me, m.link_title, m.link_summary, m.text, m.caption"
+
+        total = 0
+        items: list[dict[str, Any]] = []
+        fetch_n = offset + limit
+
+        if self.has_main:
+            assert self.main_conn is not None
+            total += int(
+                self.main_conn.execute(
+                    f"SELECT COUNT(*) FROM messages m WHERE m.chat_jid = ? AND {where}",
+                    (chat_jid,),
+                ).fetchone()[0]
+                or 0
+            )
+            items.extend(
+                dict(r)
+                for r in self.main_conn.execute(
+                    f"SELECT m.id AS id, {cols} FROM messages m WHERE m.chat_jid = ? AND {where} "
+                    f"ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
+                    (chat_jid, fetch_n),
+                ).fetchall()
+            )
+        if self.has_live:
+            conn_l = self.main_conn if self.has_main else self.overlay_conn
+            assert conn_l is not None
+            tbl = "live.messages" if self.has_main else "messages"
+            not_dup = f" AND {self._not_in_main_sql('m')}" if self.has_main else ""
+            total += int(
+                conn_l.execute(
+                    f"SELECT COUNT(*) FROM {tbl} m WHERE m.chat_jid = ? AND {where}{not_dup}",
+                    (chat_jid,),
+                ).fetchone()[0]
+                or 0
+            )
+            items.extend(
+                dict(r)
+                for r in conn_l.execute(
+                    f"SELECT -m.id AS id, {cols} FROM {tbl} m WHERE m.chat_jid = ? AND {where}{not_dup} "
+                    f"ORDER BY m.sent_ts DESC, m.id ASC LIMIT ?",
+                    (chat_jid, fetch_n),
+                ).fetchall()
+            )
+
+        items.sort(key=_sort_key_desc, reverse=True)
+        return items[offset : offset + limit], total
+
+    def get_chat_starred(
+        self,
+        chat_jid: str,
+        limit: int,
+        offset: int,
+        visible_sql_fn: Callable[[str], str],
+    ) -> tuple[list[dict[str, Any]], int]:
+        vis_m = visible_sql_fn("m")
+        total = 0
+        items: list[dict[str, Any]] = []
+        fetch_n = offset + limit
+
+        if self.has_main:
+            assert self.main_conn is not None
+            total += int(
+                self.main_conn.execute(
+                    f"SELECT COUNT(*) FROM messages m WHERE m.chat_jid = ? AND m.is_starred = 1 AND {vis_m}",
+                    (chat_jid,),
+                ).fetchone()[0]
+                or 0
+            )
+            items.extend(
+                dict(r)
+                for r in self.main_conn.execute(
+                    f"""
+                    SELECT m.id AS id, m.stanza_id, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me,
+                           m.msg_type, m.text, m.caption, m.media_filename, m.media_sha256, m.media_mime
+                    FROM messages m
+                    WHERE m.chat_jid = ? AND m.is_starred = 1 AND {vis_m}
+                    ORDER BY m.sent_ts DESC, m.id DESC
+                    LIMIT ?
+                    """,
+                    (chat_jid, fetch_n),
+                ).fetchall()
+            )
+        if self.has_live:
+            conn_l = self.main_conn if self.has_main else self.overlay_conn
+            assert conn_l is not None
+            tbl = "live.messages" if self.has_main else "messages"
+            not_dup = f" AND {self._not_in_main_sql('m')}" if self.has_main else ""
+            total += int(
+                conn_l.execute(
+                    f"SELECT COUNT(*) FROM {tbl} m WHERE m.chat_jid = ? AND m.is_starred = 1 AND {vis_m}{not_dup}",
+                    (chat_jid,),
+                ).fetchone()[0]
+                or 0
+            )
+            items.extend(
+                dict(r)
+                for r in conn_l.execute(
+                    f"""
+                    SELECT -m.id AS id, m.stanza_id, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me,
+                           m.msg_type, m.text, m.caption, m.media_filename, m.media_sha256, m.media_mime
+                    FROM {tbl} m
+                    WHERE m.chat_jid = ? AND m.is_starred = 1 AND {vis_m}{not_dup}
+                    ORDER BY m.sent_ts DESC, m.id ASC
+                    LIMIT ?
+                    """,
+                    (chat_jid, fetch_n),
+                ).fetchall()
+            )
+
+        items.sort(key=_sort_key_desc, reverse=True)
+        return items[offset : offset + limit], total
+
+    def search(
+        self,
+        fts_q: str,
+        limit: int,
+        visible_sql_fn: Callable[[str], str],
+    ) -> list[dict[str, Any]]:
+        vis_m = visible_sql_fn("m")
+        seen: set[tuple[str, str]] = set()
+        results: list[dict[str, Any]] = []
+
+        if self.has_main:
+            assert self.main_conn is not None
+            for r in self.main_conn.execute(
+                f"""
+                SELECT
+                    m.id AS id,
+                    m.chat_jid,
+                    c.display_name AS chat_name,
+                    c.chat_type AS chat_type,
+                    m.stanza_id,
+                    m.sent_ts,
+                    m.sender_jid,
+                    m.sender_name,
+                    m.is_from_me,
+                    m.text,
+                    m.caption,
+                    m.media_filename
+                FROM messages_fts f
+                JOIN messages m ON m.id = f.rowid
+                JOIN chats c ON c.chat_jid = m.chat_jid
+                WHERE messages_fts MATCH ?
+                  AND {vis_m}
+                ORDER BY m.sent_ts DESC
+                LIMIT ?
+                """,
+                (fts_q, limit),
+            ).fetchall():
+                d = dict(r)
+                seen.add((str(d["chat_jid"]), str(d["stanza_id"])))
+                results.append(d)
+
+        if self.has_live:
+            assert self.overlay_conn is not None
+            for r in self.overlay_conn.execute(
+                f"""
+                SELECT
+                    -m.id AS id,
+                    m.chat_jid,
+                    c.display_name AS chat_name,
+                    c.chat_type AS chat_type,
+                    m.stanza_id,
+                    m.sent_ts,
+                    m.sender_jid,
+                    m.sender_name,
+                    m.is_from_me,
+                    m.text,
+                    m.caption,
+                    m.media_filename
+                FROM messages_fts f
+                JOIN messages m ON m.id = f.rowid
+                JOIN chats c ON c.chat_jid = m.chat_jid
+                WHERE messages_fts MATCH ?
+                  AND {vis_m}
+                ORDER BY m.sent_ts DESC
+                LIMIT ?
+                """,
+                (fts_q, limit),
+            ).fetchall():
+                d = dict(r)
+                key = (str(d["chat_jid"]), str(d["stanza_id"]))
+                if key not in seen:
+                    seen.add(key)
+                    results.append(d)
+
+        results.sort(key=_sort_key_desc, reverse=True)
+        return results[:limit]
+
+    def find_media_blob(self, sha256: str) -> tuple[dict[str, Any], Path, Path] | None:
+        """Return (blob_row, file_path, cache_base_dir) checking archive first then live overlay."""
+        if self.has_main:
+            assert self.main_conn is not None
+            b = self.main_conn.execute(
+                "SELECT sha256, ext, mime, rel_disk_path FROM media_blobs WHERE sha256 = ?",
+                (sha256,),
+            ).fetchone()
+            if b:
+                return dict(b), self.vault_dir / "media" / b["rel_disk_path"], self.vault_dir
+        if self.has_live:
+            assert self.overlay_conn is not None
+            b = self.overlay_conn.execute(
+                "SELECT sha256, ext, mime, rel_disk_path FROM media_blobs WHERE sha256 = ?",
+                (sha256,),
+            ).fetchone()
+            if b:
+                return dict(b), self.overlay_dir / "media" / b["rel_disk_path"], self.overlay_dir
+        return None

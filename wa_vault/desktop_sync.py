@@ -20,8 +20,16 @@ from wa_vault.ingest import (
     WA_SHARED_PLIST_REL,
     AccountMismatchError,
     _normalize_account_jid,
+    detect_whatsapp_account,
+    get_vault_account_jid,
     ingest_from_decrypted_files,
 )
+from wa_vault.layered import (
+    LayeredVaultReader,
+    has_any_layer,
+    resolve_overlay_dir,
+)
+from wa_vault.schema import connect_vault
 
 DESKTOP_GROUP_CONTAINER_NAME = "group.net.whatsapp.WhatsApp.shared"
 _SNAPSHOT_DBS = ("ChatStorage.sqlite", "ContactsV2.sqlite", "LID.sqlite")
@@ -199,14 +207,32 @@ def desktop_source_id(container_dir: Path) -> str:
     return f"desktop:{digest}"
 
 
+def reset_desktop_overlay(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Delete only the live Desktop overlay directory, never touching vault.sqlite."""
+    target_overlay = resolve_overlay_dir(vault_dir, overlay_dir)
+    existed = target_overlay.exists()
+    if existed:
+        shutil.rmtree(target_overlay)
+    return {"ok": True, "overlay_dir": str(target_overlay), "removed": existed}
+
+
 def ingest_from_desktop(
     vault_dir: Path,
     container_dir: Path | None = None,
     *,
+    overlay_dir: Path | None = None,
     label: str = "Mac WhatsApp Desktop",
     account_phone: str | None = None,
 ) -> dict[str, Any]:
-    """Snapshot live macOS WhatsApp Desktop read-only and merge into vault_dir."""
+    """Snapshot live macOS WhatsApp Desktop read-only and merge into live Desktop overlay.
+
+    NEVER writes to vault_dir/vault.sqlite or vault_dir/media/. Only reads the archive's
+    owning account_jid (if vault.sqlite exists) strictly read-only to prevent mixing accounts.
+    """
     base = container_dir if container_dir is not None else default_desktop_container_dir()
     db_path = base / "ChatStorage.sqlite"
     if not base.exists():
@@ -217,6 +243,15 @@ def ingest_from_desktop(
     with open(db_path, "rb") as fh:
         fh.read(16)
 
+    target_overlay = resolve_overlay_dir(vault_dir, overlay_dir)
+    archive_account: str | None = None
+    if (vault_dir / "vault.sqlite").is_file():
+        ro_conn = connect_vault(vault_dir, readonly=True)
+        try:
+            archive_account = get_vault_account_jid(ro_conn)
+        finally:
+            ro_conn.close()
+
     now_iso = dt.datetime.now(tz=dt.timezone.utc).isoformat()
     src_id = desktop_source_id(base)
 
@@ -225,8 +260,30 @@ def ingest_from_desktop(
         chmod_private(snap_dir, is_dir=True)
         snaps = snapshot_desktop_dbs(base, snap_dir)
         assert snaps["chat_db"] is not None
+
+        if archive_account is not None:
+            incoming_account = detect_whatsapp_account(
+                snaps["chat_db"],
+                shared_plist_path=snaps["shared_plist"],
+            ) or (_normalize_account_jid(account_phone) if account_phone else None)
+            if incoming_account is None:
+                raise AccountMismatchError(
+                    f"Could not identify WhatsApp account for Desktop snapshot; "
+                    f"refusing to pair with vault belonging to {format_phone_from_jid(archive_account) or archive_account}.",
+                    vault_account_jid=archive_account,
+                    backup_account_jid=None,
+                )
+            if incoming_account != archive_account:
+                raise AccountMismatchError(
+                    f"Refusing to sync Desktop WhatsApp account "
+                    f"{format_phone_from_jid(incoming_account) or incoming_account} into vault belonging to "
+                    f"{format_phone_from_jid(archive_account) or archive_account}.",
+                    vault_account_jid=archive_account,
+                    backup_account_jid=incoming_account,
+                )
+
         stats = ingest_from_decrypted_files(
-            vault_dir=vault_dir,
+            vault_dir=target_overlay,
             source_id=src_id,
             label=label,
             source_uri=str(base.resolve()),
@@ -249,6 +306,7 @@ def ingest_from_desktop(
     return {
         "source_id": src_id,
         "source_type": LIVE_DESKTOP_SOURCE_TYPE,
+        "overlay_dir": str(target_overlay),
         "synced_at": now_iso,
         **stats,
     }
@@ -266,10 +324,12 @@ class DesktopSyncManager:
         vault_dir: Path,
         *,
         container_dir: Path | None = None,
+        overlay_dir: Path | None = None,
         interval_s: int = DEFAULT_SYNC_INTERVAL_S,
         is_busy_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.vault_dir = vault_dir
+        self.overlay_dir = resolve_overlay_dir(vault_dir, overlay_dir)
         self.container_dir = (
             container_dir if container_dir is not None else default_desktop_container_dir()
         )
@@ -358,7 +418,11 @@ class DesktopSyncManager:
                 self._syncing = True
 
             try:
-                result = ingest_from_desktop(self.vault_dir, self.container_dir)
+                result = ingest_from_desktop(
+                    self.vault_dir,
+                    self.container_dir,
+                    overlay_dir=self.overlay_dir,
+                )
             except AccountMismatchError as exc:
                 with self._lock:
                     self._last_error = str(exc)
@@ -393,11 +457,38 @@ class DesktopSyncManager:
         finally:
             self._sync_lock.release()
 
+    def reset(self) -> dict[str, Any]:
+        """Safely clear only the live Desktop overlay cache, never touching vault.sqlite."""
+        with self._sync_lock:
+            res = reset_desktop_overlay(self.vault_dir, overlay_dir=self.overlay_dir)
+            with self._lock:
+                self._last_fp = None
+                self._last_sync_at = None
+                self._last_result = None
+                self._last_error = None
+                self._last_error_code = None
+            return res
+
     def status(self) -> dict[str, Any]:
         info = discover_whatsapp_desktop(self.container_dir)
+        overlay_exists = (self.overlay_dir / "vault.sqlite").is_file()
+        live_messages = 0
+        desktop_only_messages = 0
+        if has_any_layer(self.vault_dir, self.overlay_dir) and overlay_exists:
+            try:
+                with LayeredVaultReader(self.vault_dir, self.overlay_dir) as reader:
+                    counts = reader.status_counts()
+                    live_messages = int(counts.get("live_messages") or 0)
+                    desktop_only_messages = int(counts.get("desktop_only_messages") or 0)
+            except Exception:
+                pass
         with self._lock:
             return {
                 **info,
+                "overlay_dir": str(self.overlay_dir),
+                "overlay_exists": overlay_exists,
+                "live_messages": live_messages,
+                "desktop_only_messages": desktop_only_messages,
                 "enabled": self._enabled,
                 "interval_s": self._interval_s,
                 "syncing": self._syncing,

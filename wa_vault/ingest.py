@@ -343,28 +343,19 @@ def query_storage_breakdown(
     *,
     reminder_days: int = DEFAULT_BACKUP_REMINDER_DAYS,
 ) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]], dict[str, int]]:
-    """Compute 3-bucket media breakdown from messages + latest iOS backup_file_index (Structural SSOT)."""
-    ios_ph = ",".join("?" for _ in IOS_BACKUP_SOURCE_TYPES)
+    """Compute 3-bucket media breakdown from messages + latest backup_file_index (Structural SSOT)."""
     latest_row = conn.execute(
-        f"""
+        """
         SELECT source_id, label, device_name, device_udid, snapshot_date, ingested_at
         FROM sources
-        WHERE source_type IN ({ios_ph})
         ORDER BY COALESCE(snapshot_date, ingested_at) DESC, ingested_at DESC
         LIMIT 1
-        """,
-        IOS_BACKUP_SOURCE_TYPES,
+        """
     ).fetchone()
     latest_backup: dict[str, Any] | None = None
     latest_source_id: str | None = None
     if latest_row:
-        source_count = int(
-            conn.execute(
-                f"SELECT COUNT(*) FROM sources WHERE source_type IN ({ios_ph})",
-                IOS_BACKUP_SOURCE_TYPES,
-            ).fetchone()[0]
-            or 0
-        )
+        source_count = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
         latest_source_id = str(latest_row["source_id"])
         snap_ref = latest_row["snapshot_date"] or latest_row["ingested_at"]
         age_days = compute_backup_age_days(snap_ref)
@@ -478,16 +469,13 @@ def query_maintenance_stats(
     reminder_days: int = DEFAULT_BACKUP_REMINDER_DAYS,
 ) -> dict[str, Any]:
     """Compute backup freshness and cross-chat media deduplication stats directly from DB (SSOT)."""
-    ios_ph = ",".join("?" for _ in IOS_BACKUP_SOURCE_TYPES)
     latest_row = conn.execute(
-        f"""
+        """
         SELECT source_id, label, device_name, device_udid, snapshot_date, ingested_at
         FROM sources
-        WHERE source_type IN ({ios_ph})
         ORDER BY COALESCE(snapshot_date, ingested_at) DESC, ingested_at DESC
         LIMIT 1
-        """,
-        IOS_BACKUP_SOURCE_TYPES,
+        """
     ).fetchone()
     latest_backup: dict[str, Any] | None = None
     age_days: int | None = None
@@ -1187,40 +1175,6 @@ def ingest_from_decrypted_files(
             lid_map.setdefault(lid_k, pn_v)
             lid_map.setdefault(pn_v, lid_k)
 
-        # Seed lower-priority LID mappings from existing vault so manifest-less/Desktop syncs
-        # keep canonical identities identical to earlier iPhone Finder backups.
-        existing_vault_contacts: list[tuple[str, str | None, str | None, str | None, str | None, str | None]] = []
-        existing_dm_names: dict[str, str] = {}
-        if (vault_dir / "vault.sqlite").is_file():
-            er_conn = connect_vault(vault_dir, readonly=True)
-            try:
-                for lid_k, pn_v in er_conn.execute("SELECT lid_jid, canonical_jid FROM lid_mappings"):
-                    if lid_k and pn_v and str(lid_k).endswith("@lid") and str(pn_v).endswith("@s.whatsapp.net"):
-                        lid_to_pn.setdefault(str(lid_k), str(pn_v))
-                        lid_map.setdefault(str(lid_k), str(pn_v))
-                        lid_map.setdefault(str(pn_v), str(lid_k))
-                existing_vault_contacts = [
-                    (
-                        str(r["jid"]),
-                        r["display_name"],
-                        r["push_name"],
-                        r["phone_number"],
-                        r["about_text"],
-                        r["avatar_rel_path"],
-                    )
-                    for r in er_conn.execute(
-                        "SELECT jid, display_name, push_name, phone_number, about_text, avatar_rel_path FROM contacts"
-                    )
-                ]
-                for r in er_conn.execute(
-                    "SELECT chat_jid, display_name FROM chats WHERE chat_type = 'dm' AND display_name IS NOT NULL"
-                ):
-                    existing_dm_names[str(r["chat_jid"])] = str(r["display_name"])
-            except sqlite3.OperationalError:
-                pass
-            finally:
-                er_conn.close()
-
         # Select target chats (earliest_n by first human post if requested).
         sys_ph = ",".join("?" for _ in SYSTEM_MSG_TYPES)
         if earliest_n is not None:
@@ -1377,18 +1331,6 @@ def ingest_from_decrypted_files(
             jid = str(s["ZCONTACTJID"])
             if not jid.endswith("@g.us"):
                 touch_contact(jid, display_name=_clean_text(s["partner_name"]))
-
-        # Lower-priority fallback from existing vault contacts (preserves iOS AddressBook names
-        # when a subsequent live Desktop sync has an empty ContactsV2.sqlite).
-        for e_jid, e_disp, e_push, e_phone, e_about, e_av in existing_vault_contacts:
-            touch_contact(
-                e_jid,
-                display_name=e_disp,
-                push_name=e_push,
-                phone=e_phone,
-                about_text=e_about,
-                avatar_rel_path=e_av,
-            )
 
         # Propagate names/phones/avatars across linked @lid <-> @s.whatsapp.net pairs.
         for jid in list(contacts.keys()):
@@ -1692,21 +1634,6 @@ def ingest_from_decrypted_files(
                     else:
                         resolved = resolve_name(canon_jid)
                         display = resolved if (resolved and not _is_phone_like(resolved)) else (_strip_bidi(pname) if pname else (resolved or canon_jid))
-                    # Preserve an existing rich non-phone, non-JID DM name on incremental merges.
-                    prev_dm = existing_dm_names.get(jid)
-                    if (
-                        prev_dm
-                        and not _is_phone_like(prev_dm)
-                        and not prev_dm.endswith(("@lid", "@s.whatsapp.net"))
-                        and prev_dm != "WhatsApp Member"
-                        and (
-                            not display
-                            or _is_phone_like(display)
-                            or display.endswith(("@lid", "@s.whatsapp.net"))
-                            or display == "WhatsApp Member"
-                        )
-                    ):
-                        display = prev_dm
                     created_ts = None
                     creator_jid = None
                     owner_jid = None
@@ -2231,15 +2158,7 @@ def _upsert_messages_batch(conn: sqlite3.Connection, batch: list[tuple]) -> None
         ON CONFLICT(chat_jid, stanza_id) DO UPDATE SET
             sent_ts = COALESCE(messages.sent_ts, excluded.sent_ts),
             sender_jid = COALESCE(messages.sender_jid, excluded.sender_jid),
-            sender_name = CASE
-                WHEN excluded.sender_name IS NOT NULL
-                     AND excluded.sender_name NOT LIKE '+%'
-                     AND excluded.sender_name NOT LIKE '%@lid'
-                     AND excluded.sender_name NOT LIKE '%@s.whatsapp.net'
-                     AND excluded.sender_name != 'WhatsApp Member'
-                    THEN excluded.sender_name
-                ELSE COALESCE(messages.sender_name, excluded.sender_name)
-            END,
+            sender_name = COALESCE(excluded.sender_name, messages.sender_name),
             text = COALESCE(messages.text, excluded.text),
             caption = COALESCE(messages.caption, excluded.caption),
             quoted_stanza_id = COALESCE(messages.quoted_stanza_id, excluded.quoted_stanza_id),
@@ -4246,15 +4165,12 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
     watch_rows: list[dict[str, Any]] = []
 
     if db_path.is_file():
-        ios_ph = ",".join("?" for _ in IOS_BACKUP_SOURCE_TYPES)
         conn = connect_vault(vault_dir, readonly=True)
         try:
             sources_rows = [
                 dict(r)
                 for r in conn.execute(
-                    f"SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at "
-                    f"FROM sources WHERE source_type IN ({ios_ph})",
-                    IOS_BACKUP_SOURCE_TYPES,
+                    "SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at FROM sources"
                 ).fetchall()
             ]
             watch_rows = [
@@ -4268,9 +4184,7 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
             sources_rows = [
                 dict(r)
                 for r in conn.execute(
-                    f"SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at "
-                    f"FROM sources WHERE source_type IN ({ios_ph})",
-                    IOS_BACKUP_SOURCE_TYPES,
+                    "SELECT source_id, uri, device_udid, snapshot_date, backup_fingerprint, ingested_at FROM sources"
                 ).fetchall()
             ]
             watch_rows = [

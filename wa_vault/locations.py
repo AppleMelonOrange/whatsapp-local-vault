@@ -89,7 +89,7 @@ def _remove_vault_artifacts(vault_dir: Path) -> None:
     """Remove only known vault artifacts inside vault_dir, never unrelated files."""
     for db_name in ("vault.sqlite", "vault.sqlite-wal", "vault.sqlite-shm"):
         (vault_dir / db_name).unlink(missing_ok=True)
-    for sub_name in ("media", "media_cache"):
+    for sub_name in ("media", "media_cache", "live_desktop"):
         sub = vault_dir / sub_name
         if sub.is_dir():
             shutil.rmtree(sub)
@@ -312,7 +312,10 @@ def inspect_location(path: Path, active_path: Path | None = None) -> dict[str, A
     is_active = active_path is not None and canon == canonical_path(active_path)
     online = canon.is_dir()
     db_path = canon / "vault.sqlite"
-    initialized = online and db_path.is_file()
+    overlay_db_path = canon / "live_desktop" / "vault.sqlite"
+    has_live_overlay = online and overlay_db_path.is_file()
+    initialized = online and (db_path.is_file() or has_live_overlay)
+    inspect_db_path = db_path if (online and db_path.is_file()) else overlay_db_path
 
     account_jid: str | None = None
     chats = 0
@@ -326,7 +329,7 @@ def inspect_location(path: Path, active_path: Path | None = None) -> dict[str, A
     if initialized:
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            conn = sqlite3.connect(f"file:{inspect_db_path}?mode=ro", uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
             chats = int(conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0] or 0)
             messages = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
@@ -359,6 +362,7 @@ def inspect_location(path: Path, active_path: Path | None = None) -> dict[str, A
         "name": canon.name or str(canon),
         "online": online,
         "initialized": initialized,
+        "has_live_overlay": has_live_overlay,
         "has_data": has_data,
         "is_active": is_active,
         "account_jid": account_jid,
@@ -971,7 +975,7 @@ class VaultMoveManager:
                         if sub_p.is_dir():
                             sub_p.rmdir()
 
-                    for name in ("vault.sqlite", "media", "media_cache"):
+                    for name in ("vault.sqlite", "media", "media_cache", "live_desktop"):
                         item = src / name
                         if item.exists():
                             shutil.move(str(item), str(dst / name))
@@ -1115,19 +1119,20 @@ class VaultMoveManager:
             tmp_db.unlink(missing_ok=True)
             raise
 
-        src_cache = src / "media_cache"
-        if src_cache.is_dir():
-            for root, _dirs, files in os.walk(src_cache):
-                for fn in files:
-                    if fn.startswith(".tmp_"):
-                        continue
-                    if self._cancel_event.is_set():
-                        raise _MoveCancelledError()
-                    sp = Path(root) / fn
-                    rel = sp.relative_to(src_cache)
-                    _stream_copy_verified(
-                        sp,
-                        dst / "media_cache" / rel,
-                        expected_sha256=None,
-                        cancel_event=self._cancel_event,
-                    )
+        for sub_name in ("media_cache", "live_desktop"):
+            src_sub = src / sub_name
+            if src_sub.is_dir():
+                for root, _dirs, files in os.walk(src_sub):
+                    for fn in files:
+                        if fn.startswith(".tmp_"):
+                            continue
+                        if self._cancel_event.is_set():
+                            raise _MoveCancelledError()
+                        sp = Path(root) / fn
+                        rel = sp.relative_to(src_sub)
+                        _stream_copy_verified(
+                            sp,
+                            dst / sub_name / rel,
+                            expected_sha256=None,
+                            cancel_event=self._cancel_event,
+                        )

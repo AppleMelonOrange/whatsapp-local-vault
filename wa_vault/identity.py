@@ -284,29 +284,21 @@ class IdentityResolver:
         conn: sqlite3.Connection,
         jids: Iterable[str | None] | None = None,
         chat_jids: Iterable[str | None] | None = None,
+        *,
+        fallback_conn: sqlite3.Connection | None = None,
     ) -> None:
         self._conn = conn
+        self._fallback_conn = fallback_conn
         self._lid_map: dict[str, str] = {}
         self._contacts: dict[str, tuple[str | None, str | None, str | None]] = {}
         self._contacts_queried: set[str] = set()
         self._group_members: dict[tuple[str, str], str] = {}
         self._gm_chats_queried: set[tuple[str, str]] = set()
 
-        has_lid_table = (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lid_mappings'"
-            ).fetchone()
-            is not None
-        )
-        if has_lid_table:
-            for row in conn.execute(
-                "SELECT lid_jid, canonical_jid FROM lid_mappings "
-                "WHERE lid_jid IS NOT NULL AND canonical_jid IS NOT NULL AND canonical_jid != ''"
-            ).fetchall():
-                lid_k = strip_device_suffix(str(row[0]).strip())
-                canon_v = strip_device_suffix(str(row[1]).strip())
-                if lid_k and canon_v:
-                    self._lid_map[lid_k] = canon_v
+        # Load fallback (live overlay) mappings first so primary archive always wins.
+        if fallback_conn is not None:
+            self._load_lid_mappings(fallback_conn)
+        self._load_lid_mappings(conn)
 
         init_jids = self._expand_jids(jids or ())
         if init_jids:
@@ -316,6 +308,23 @@ class IdentityResolver:
                 {str(c) for c in chat_jids if c},
                 init_jids,
             )
+
+    def _load_lid_mappings(self, target_conn: sqlite3.Connection) -> None:
+        has_lid_table = (
+            target_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lid_mappings'"
+            ).fetchone()
+            is not None
+        )
+        if has_lid_table:
+            for row in target_conn.execute(
+                "SELECT lid_jid, canonical_jid FROM lid_mappings "
+                "WHERE lid_jid IS NOT NULL AND canonical_jid IS NOT NULL AND canonical_jid != ''"
+            ).fetchall():
+                lid_k = strip_device_suffix(str(row[0]).strip())
+                canon_v = strip_device_suffix(str(row[1]).strip())
+                if lid_k and canon_v:
+                    self._lid_map[lid_k] = canon_v
 
     def _expand_jids(self, jids: Iterable[str | None]) -> set[str]:
         expanded: set[str] = set()
@@ -339,11 +348,26 @@ class IdentityResolver:
         for idx in range(0, len(missing), 500):
             chunk = missing[idx : idx + 500]
             ph = ",".join("?" for _ in chunk)
+            if self._fallback_conn is not None:
+                for cr in self._fallback_conn.execute(
+                    f"SELECT jid, display_name, push_name, phone_number FROM contacts WHERE jid IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    self._contacts[str(cr[0])] = (cr[1], cr[2], cr[3])
             for cr in self._conn.execute(
                 f"SELECT jid, display_name, push_name, phone_number FROM contacts WHERE jid IN ({ph})",
                 chunk,
             ).fetchall():
-                self._contacts[str(cr[0])] = (cr[1], cr[2], cr[3])
+                key = str(cr[0])
+                prev = self._contacts.get(key)
+                if prev is None:
+                    self._contacts[key] = (cr[1], cr[2], cr[3])
+                else:
+                    self._contacts[key] = (
+                        cr[1] if cr[1] else prev[0],
+                        cr[2] if cr[2] else prev[1],
+                        cr[3] if cr[3] else prev[2],
+                    )
 
     def _ensure_group_members(self, chat_jids: set[str], member_jids: set[str]) -> None:
         if not chat_jids or not member_jids:
@@ -368,6 +392,14 @@ class IdentityResolver:
             for m_idx in range(0, len(sorted_members), 400):
                 m_chunk = sorted_members[m_idx : m_idx + 400]
                 m_ph = ",".join("?" for _ in m_chunk)
+                if self._fallback_conn is not None:
+                    for gr in self._fallback_conn.execute(
+                        f"SELECT chat_jid, member_jid, display_name FROM group_members "
+                        f"WHERE chat_jid IN ({c_ph}) AND member_jid IN ({m_ph}) "
+                        f"AND display_name IS NOT NULL AND display_name != ''",
+                        [*c_chunk, *m_chunk],
+                    ).fetchall():
+                        self._group_members[(str(gr[0]), str(gr[1]))] = str(gr[2])
                 for gr in self._conn.execute(
                     f"SELECT chat_jid, member_jid, display_name FROM group_members "
                     f"WHERE chat_jid IN ({c_ph}) AND member_jid IN ({m_ph}) "

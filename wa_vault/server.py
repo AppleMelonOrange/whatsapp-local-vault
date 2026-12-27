@@ -50,6 +50,12 @@ from wa_vault.ingest import (
     query_maintenance_stats,
     query_storage_breakdown,
 )
+from wa_vault.layered import (
+    LayeredVaultReader,
+    has_any_layer,
+    has_vault_db,
+    resolve_overlay_dir,
+)
 from wa_vault.settings import AppSettings
 from wa_vault.locations import (
     LocationRegistry,
@@ -355,40 +361,6 @@ def _format_date(ts: float | None) -> str:
         return "-"
 
 
-def _timeline_predicate(
-    anchor_ts: float | None,
-    anchor_id: int,
-    op: str,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build SQLite keyset predicate for canonical (sent_ts, id) ordering.
-
-    NULL sent_ts values sort oldest in SQLite ASC (and last in DESC), so this
-    matches ORDER BY m.sent_ts ASC/DESC, m.id ASC/DESC identically.
-    """
-    if op == "lt":
-        if anchor_ts is not None:
-            return (
-                "((m.sent_ts < ?) OR (m.sent_ts = ? AND m.id < ?) OR m.sent_ts IS NULL)",
-                (anchor_ts, anchor_ts, anchor_id),
-            )
-        return ("(m.sent_ts IS NULL AND m.id < ?)", (anchor_id,))
-    if op == "lte":
-        if anchor_ts is not None:
-            return (
-                "((m.sent_ts < ?) OR (m.sent_ts = ? AND m.id <= ?) OR m.sent_ts IS NULL)",
-                (anchor_ts, anchor_ts, anchor_id),
-            )
-        return ("(m.sent_ts IS NULL AND m.id <= ?)", (anchor_id,))
-    if op == "gt":
-        if anchor_ts is not None:
-            return (
-                "((m.sent_ts > ?) OR (m.sent_ts = ? AND m.id > ?))",
-                (anchor_ts, anchor_ts, anchor_id),
-            )
-        return ("(m.sent_ts IS NOT NULL OR m.id > ?)", (anchor_id,))
-    raise ValueError(f"Unsupported timeline predicate op: {op!r}")
-
-
 class VaultApp:
     """Shared in-process state for HTTP handlers."""
 
@@ -398,9 +370,11 @@ class VaultApp:
         *,
         registry_path: Path | None = None,
         settings: AppSettings | None = None,
+        overlay_dir: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.settings = settings
+        self.overlay_dir = overlay_dir.expanduser().resolve() if overlay_dir is not None else None
         self.registry = LocationRegistry(
             registry_path=registry_path,
             initial_locations=[vault_dir] if vault_dir is not None else None,
@@ -410,6 +384,15 @@ class VaultApp:
         self._desktop_syncs: dict[str, DesktopSyncManager] = {}
         self.mover = VaultMoveManager()
         self._transcode_lock = threading.Lock()
+
+    def overlay_dir_for(self, vault_dir: Path | None = None) -> Path | None:
+        target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target is None:
+            return None
+        active = self.vault_dir
+        if self.overlay_dir is not None and active is not None and target == canonical_path(active):
+            return self.overlay_dir
+        return resolve_overlay_dir(target)
 
     def reminder_days(self) -> int:
         if self.settings is not None:
@@ -447,6 +430,7 @@ class VaultApp:
 
                 mgr = DesktopSyncManager(
                     target,
+                    overlay_dir=self.overlay_dir_for(target),
                     interval_s=DEFAULT_SYNC_INTERVAL_S,
                     is_busy_fn=_is_busy,
                 )
@@ -720,6 +704,8 @@ def _make_handler(app: VaultApp):
                 return self._handle_desktop_sync_run(qs)
             if path == "/api/desktop-sync/config":
                 return self._handle_desktop_sync_config(qs)
+            if path == "/api/desktop-sync/reset":
+                return self._handle_desktop_sync_reset(qs)
             return self._send_json({"error": "Not found"}, 404)
 
         def _resolve_registered_target(self, body: dict[str, Any]) -> tuple[Path | None, bool]:
@@ -913,7 +899,8 @@ def _make_handler(app: VaultApp):
             imp_status = imp.status() if imp is not None else dict(_IDLE_IMPORT_STATUS)
             move_status = app.mover.status()
 
-            if vdir is None or not vdir.is_dir() or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not vdir.is_dir() or not has_any_layer(vdir, odir):
                 return self._send_json(
                     {
                         "ok": True,
@@ -928,6 +915,9 @@ def _make_handler(app: VaultApp):
                         "account_phone": None,
                         "chats": 0,
                         "messages": 0,
+                        "vault_messages": 0,
+                        "live_messages": 0,
+                        "desktop_only_messages": 0,
                         "storage": dict(_EMPTY_STORAGE),
                         "latest_backup": None,
                         "import": imp_status,
@@ -935,25 +925,19 @@ def _make_handler(app: VaultApp):
                     }
                 )
 
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                totals = conn.execute(
-                    """
-                    SELECT
-                        COUNT(*) AS chats,
-                        COALESCE(SUM(message_count), 0) AS messages
-                    FROM chats
-                    """
-                ).fetchone()
-                sources_count = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
-                latest_backup, _, vault_totals = query_storage_breakdown(
-                    conn, reminder_days=app.reminder_days()
-                )
-                acct_jid = get_vault_account_jid(conn)
-            finally:
-                conn.close()
+            with LayeredVaultReader(vdir, odir) as reader:
+                counts = reader.status_counts()
+                if reader.has_main:
+                    assert reader.main_conn is not None
+                    latest_backup, _, vault_totals = query_storage_breakdown(
+                        reader.main_conn, reminder_days=app.reminder_days()
+                    )
+                else:
+                    latest_backup, vault_totals = None, dict(_EMPTY_STORAGE)
+                acct_jid = counts["account_jid"]
 
-            chat_count = int(totals["chats"] or 0)
+            chat_count = int(counts["chats"] or 0)
+            sources_count = int(counts["sources_count"] or 0)
             self._send_json(
                 {
                     "ok": True,
@@ -967,7 +951,10 @@ def _make_handler(app: VaultApp):
                     "account_jid": acct_jid,
                     "account_phone": format_phone_from_jid(acct_jid),
                     "chats": chat_count,
-                    "messages": totals["messages"],
+                    "messages": counts["messages"],
+                    "vault_messages": counts["vault_messages"],
+                    "live_messages": counts["live_messages"],
+                    "desktop_only_messages": counts["desktop_only_messages"],
                     "storage": vault_totals,
                     "latest_backup": latest_backup,
                     "import": imp_status,
@@ -1063,6 +1050,17 @@ def _make_handler(app: VaultApp):
             status["backup_reminder_days"] = app.reminder_days()
             self._send_json(status)
 
+        def _handle_desktop_sync_reset(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No active vault location selected."}, 400)
+            mgr = app.get_desktop_sync(vdir)
+            assert mgr is not None
+            res = mgr.reset()
+            self._send_json({**res, "status": mgr.status()})
+
         def _handle_storage_maintenance(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
@@ -1113,7 +1111,8 @@ def _make_handler(app: VaultApp):
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json(
                     {
                         "vault_account_phone": None,
@@ -1122,60 +1121,85 @@ def _make_handler(app: VaultApp):
                         "needs_location": vdir is None,
                     }
                 )
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                vault_acct_jid = get_vault_account_jid(conn)
-                src_rows = conn.execute(
-                    """
-                    SELECT source_id, label, source_type, uri, is_encrypted,
-                           device_name, device_udid, snapshot_date, account_jid, ingested_at
-                    FROM sources
-                    ORDER BY ingested_at DESC
-                    """
-                ).fetchall()
-                msg_counts = dict(
-                    conn.execute(
-                        "SELECT source_id, COUNT(*) FROM messages WHERE source_id IS NOT NULL GROUP BY source_id"
-                    ).fetchall()
-                )
-                idx_counts = dict(
-                    conn.execute(
-                        "SELECT source_id, COUNT(*) FROM backup_file_index GROUP BY source_id"
-                    ).fetchall()
-                )
-
-                sources = []
-                for r in src_rows:
-                    d = dict(r)
-                    sid = d["source_id"]
-                    d["account_phone"] = format_phone_from_jid(d.get("account_jid"))
-                    d["is_encrypted"] = bool(d["is_encrypted"])
-                    d["message_count"] = int(msg_counts.get(sid, 0))
-                    d["indexed_files"] = int(idx_counts.get(sid, 0))
-
-                    # Fast non-correlated JOIN matching ImportManager's exact pending file set (SSOT).
-                    pend_row = conn.execute(
+            sources = []
+            vault_acct_jid: str | None = None
+            with LayeredVaultReader(vdir, odir) as reader:
+                if reader.has_main:
+                    assert reader.main_conn is not None
+                    conn = reader.main_conn
+                    vault_acct_jid = get_vault_account_jid(conn)
+                    src_rows = conn.execute(
                         """
-                        SELECT COUNT(*), COALESCE(SUM(b.size), 0)
-                        FROM backup_file_index b
-                        JOIN (
-                            SELECT DISTINCT media_rel_path AS rel
-                            FROM messages
-                            WHERE media_rel_path IS NOT NULL AND media_sha256 IS NULL
-                            UNION
-                            SELECT DISTINCT avatar_rel_path AS rel
-                            FROM chats
-                            WHERE avatar_rel_path IS NOT NULL AND avatar_sha256 IS NULL
-                        ) p ON p.rel = b.relative_path
-                        WHERE b.source_id = ? AND b.domain = ?
-                        """,
-                        (sid, WA_SHARED_DOMAIN),
-                    ).fetchone()
-                    d["pending_media_files"] = int(pend_row[0] or 0)
-                    d["pending_media_bytes"] = int(pend_row[1] or 0)
-                    sources.append(d)
-            finally:
-                conn.close()
+                        SELECT source_id, label, source_type, uri, is_encrypted,
+                               device_name, device_udid, snapshot_date, account_jid, ingested_at
+                        FROM sources
+                        ORDER BY ingested_at DESC
+                        """
+                    ).fetchall()
+                    msg_counts = dict(
+                        conn.execute(
+                            "SELECT source_id, COUNT(*) FROM messages WHERE source_id IS NOT NULL GROUP BY source_id"
+                        ).fetchall()
+                    )
+                    idx_counts = dict(
+                        conn.execute(
+                            "SELECT source_id, COUNT(*) FROM backup_file_index GROUP BY source_id"
+                        ).fetchall()
+                    )
+
+                    for r in src_rows:
+                        d = dict(r)
+                        sid = d["source_id"]
+                        d["account_phone"] = format_phone_from_jid(d.get("account_jid"))
+                        d["is_encrypted"] = bool(d["is_encrypted"])
+                        d["message_count"] = int(msg_counts.get(sid, 0))
+                        d["indexed_files"] = int(idx_counts.get(sid, 0))
+
+                        # Fast non-correlated JOIN matching ImportManager's exact pending file set (SSOT).
+                        pend_row = conn.execute(
+                            """
+                            SELECT COUNT(*), COALESCE(SUM(b.size), 0)
+                            FROM backup_file_index b
+                            JOIN (
+                                SELECT DISTINCT media_rel_path AS rel
+                                FROM messages
+                                WHERE media_rel_path IS NOT NULL AND media_sha256 IS NULL
+                                UNION
+                                SELECT DISTINCT avatar_rel_path AS rel
+                                FROM chats
+                                WHERE avatar_rel_path IS NOT NULL AND avatar_sha256 IS NULL
+                            ) p ON p.rel = b.relative_path
+                            WHERE b.source_id = ? AND b.domain = ?
+                            """,
+                            (sid, WA_SHARED_DOMAIN),
+                        ).fetchone()
+                        d["pending_media_files"] = int(pend_row[0] or 0)
+                        d["pending_media_bytes"] = int(pend_row[1] or 0)
+                        sources.append(d)
+
+                if reader.has_live:
+                    assert reader.overlay_conn is not None
+                    lconn = reader.overlay_conn
+                    l_rows = lconn.execute(
+                        """
+                        SELECT source_id, label, source_type, uri, is_encrypted,
+                               device_name, device_udid, snapshot_date, account_jid, ingested_at
+                        FROM sources
+                        ORDER BY ingested_at DESC
+                        """
+                    ).fetchall()
+                    l_msg_cnt = int(lconn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+                    for r in l_rows:
+                        d = dict(r)
+                        if vault_acct_jid is None and d.get("account_jid"):
+                            vault_acct_jid = str(d["account_jid"])
+                        d["account_phone"] = format_phone_from_jid(d.get("account_jid"))
+                        d["is_encrypted"] = False
+                        d["message_count"] = l_msg_cnt
+                        d["indexed_files"] = 0
+                        d["pending_media_files"] = 0
+                        d["pending_media_bytes"] = 0
+                        sources.append(d)
 
             self._send_json(
                 {
@@ -1341,7 +1365,8 @@ def _make_handler(app: VaultApp):
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json(
                     {
                         "chats": [],
@@ -1367,39 +1392,16 @@ def _make_handler(app: VaultApp):
                 except ValueError:
                     pass
 
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                rows = [dict(r) for r in conn.execute("SELECT * FROM chats")]
-                latest_backup, breakdown_map, vault_totals = query_storage_breakdown(
-                    conn, reminder_days=app.reminder_days()
-                )
-                last_msg_rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        f"""
-                        SELECT chat_jid, is_from_me, sender_jid, sender_name, msg_type, text, caption, media_filename
-                        FROM (
-                            SELECT
-                                m.chat_jid,
-                                m.is_from_me,
-                                m.sender_jid,
-                                m.sender_name,
-                                m.msg_type,
-                                m.text,
-                                m.caption,
-                                m.media_filename,
-                                ROW_NUMBER() OVER (
-                                    PARTITION BY m.chat_jid
-                                    ORDER BY m.sent_ts DESC, m.id DESC
-                                ) AS rn
-                            FROM messages m
-                            WHERE m.msg_type NOT IN (6, 10)
-                              AND {visible_message_sql("m")}
-                        )
-                        WHERE rn = 1
-                        """
-                    ).fetchall()
-                ]
+            with LayeredVaultReader(vdir, odir) as reader:
+                rows, last_msg_map = reader.list_chats(visible_message_sql)
+                last_msg_rows = list(last_msg_map.values())
+                if reader.has_main:
+                    assert reader.main_conn is not None
+                    latest_backup, breakdown_map, vault_totals = query_storage_breakdown(
+                        reader.main_conn, reminder_days=app.reminder_days()
+                    )
+                else:
+                    latest_backup, breakdown_map, vault_totals = None, {}, dict(_EMPTY_STORAGE)
                 chat_jids_for_res: set[str] = set()
                 jids_for_res: set[str] = set()
                 for r in rows:
@@ -1413,18 +1415,15 @@ def _make_handler(app: VaultApp):
                     chat_jids_for_res.add(str(lm["chat_jid"]))
                     if lm.get("sender_jid"):
                         jids_for_res.add(str(lm["sender_jid"]))
-                resolver = IdentityResolver(conn, jids=jids_for_res, chat_jids=chat_jids_for_res)
+                resolver = reader.identity_resolver(jids=jids_for_res, chat_jids=chat_jids_for_res)
                 last_msg_mentions_list = resolver.resolve_tokens_batch(
                     [(r["chat_jid"], [r.get("text"), r.get("caption")]) for r in last_msg_rows]
                 )
-                last_msg_map = {str(r["chat_jid"]): r for r in last_msg_rows}
                 last_msg_mentions = {
                     str(r["chat_jid"]): m_map
                     for r, m_map in zip(last_msg_rows, last_msg_mentions_list)
                     if m_map
                 }
-            finally:
-                conn.close()
 
             out = []
             for r in rows:
@@ -1539,78 +1538,37 @@ def _make_handler(app: VaultApp):
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json({"error": "No initialized vault at location."}, 404)
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                chat_row = conn.execute("SELECT * FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone()
-                if not chat_row:
+            with LayeredVaultReader(vdir, odir) as reader:
+                chat = reader.get_chat(chat_jid)
+                if not chat:
                     return self._send_json({"error": "Chat not found."}, 404)
-                chat = dict(chat_row)
-                latest_backup, breakdown_map, _ = query_storage_breakdown(conn)
+                if reader.has_main:
+                    assert reader.main_conn is not None
+                    latest_backup, breakdown_map, _ = query_storage_breakdown(reader.main_conn)
+                else:
+                    latest_backup, breakdown_map = None, {}
                 _attach_storage_breakdown(chat, breakdown_map)
 
                 latest_sid = latest_backup["source_id"] if latest_backup else None
-                counts_row = conn.execute(
-                    f"""
-                    SELECT
-                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS media,
-                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS media_vault,
-                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS media_backup,
-                        SUM(CASE WHEN m.msg_type IN (1, 2, 11) AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS media_not_downloaded,
-                        SUM(CASE WHEN (m.link_title IS NOT NULL OR m.text LIKE '%http://%' OR m.text LIKE '%https://%' OR m.caption LIKE '%http://%' OR m.caption LIKE '%https://%') THEN 1 ELSE 0 END) AS links,
-                        SUM(CASE WHEN m.msg_type = 8 AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL) THEN 1 ELSE 0 END) AS docs,
-                        SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NOT NULL THEN 1 ELSE 0 END) AS docs_vault,
-                        SUM(CASE WHEN m.msg_type = 8 AND bfi.relative_path IS NOT NULL THEN 1 ELSE 0 END) AS docs_backup,
-                        SUM(CASE WHEN m.msg_type = 8 AND m.media_sha256 IS NULL AND m.media_rel_path IS NULL THEN 1 ELSE 0 END) AS docs_not_downloaded,
-                        SUM(CASE WHEN m.is_starred = 1 AND {visible_message_sql("m")} THEN 1 ELSE 0 END) AS starred
-                    FROM messages m
-                    LEFT JOIN backup_file_index bfi
-                        ON bfi.source_id = ?
-                       AND bfi.domain = ?
-                       AND bfi.relative_path = m.media_rel_path
-                    WHERE m.chat_jid = ?
-                    """,
-                    (latest_sid, WA_SHARED_DOMAIN, chat_jid),
-                ).fetchone()
-                counts = {
-                    "media": int(counts_row["media"] or 0),
-                    "media_vault": int(counts_row["media_vault"] or 0),
-                    "media_backup": int(counts_row["media_backup"] or 0),
-                    "media_not_downloaded": int(counts_row["media_not_downloaded"] or 0),
-                    "links": int(counts_row["links"] or 0),
-                    "docs": int(counts_row["docs"] or 0),
-                    "docs_vault": int(counts_row["docs_vault"] or 0),
-                    "docs_backup": int(counts_row["docs_backup"] or 0),
-                    "docs_not_downloaded": int(counts_row["docs_not_downloaded"] or 0),
-                    "starred": int(counts_row["starred"] or 0),
-                }
-                media_preview = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT id, stanza_id, msg_type, sent_ts, media_sha256, media_mime, media_duration_s
-                        FROM messages
-                        WHERE chat_jid = ?
-                          AND msg_type IN (1, 2, 11)
-                          AND media_sha256 IS NOT NULL
-                        ORDER BY sent_ts DESC, id DESC
-                        LIMIT 6
-                        """,
-                        (chat_jid,),
-                    ).fetchall()
-                ]
+                counts, media_preview, member_rows_raw = reader.get_chat_info_data(
+                    chat_jid, latest_sid, visible_message_sql
+                )
+                primary_conn = reader._active_conn()
 
                 if chat["chat_type"] == "group":
-                    member_rows = conn.execute(
-                        """
-                        SELECT gm.member_jid, gm.display_name AS gm_name, gm.member_tag,
-                               gm.is_admin, gm.is_active
-                        FROM group_members gm
-                        WHERE gm.chat_jid = ?
-                        """,
-                        (chat_jid,),
-                    ).fetchall()
+                    member_rows = [
+                        {
+                            "member_jid": mr["member_jid"],
+                            "gm_name": mr["display_name"],
+                            "member_tag": mr["member_tag"],
+                            "is_admin": mr["is_admin"],
+                            "is_active": mr["is_active"],
+                        }
+                        for mr in member_rows_raw
+                    ]
                     info_jids = {chat_jid}
                     if chat.get("creator_jid"):
                         info_jids.add(str(chat["creator_jid"]))
@@ -1618,7 +1576,7 @@ def _make_handler(app: VaultApp):
                         info_jids.add(str(chat["owner_jid"]))
                     for mr in member_rows:
                         info_jids.add(str(mr["member_jid"]))
-                    resolver = IdentityResolver(conn, jids=info_jids, chat_jids=[chat_jid])
+                    resolver = reader.identity_resolver(jids=info_jids, chat_jids=[chat_jid])
 
                     chat["canonical_jid"] = resolver.canonical_jid(chat_jid)
                     chat["phone_number"] = None
@@ -1642,13 +1600,29 @@ def _make_handler(app: VaultApp):
                         "media_preview": media_preview,
                     }
                     msg_counts = dict(
-                        conn.execute(
+                        primary_conn.execute(
                             "SELECT sender_jid, COUNT(*) FROM messages "
                             "WHERE chat_jid = ? AND sender_jid IS NOT NULL GROUP BY sender_jid",
                             (chat_jid,),
                         ).fetchall()
                     )
-                    dm_jids = {r[0] for r in conn.execute("SELECT chat_jid FROM chats WHERE chat_type = 'dm'")}
+                    if reader.has_main and reader.has_live:
+                        assert reader.main_conn is not None
+                        for sj, sc in reader.main_conn.execute(
+                            """
+                            SELECT lm.sender_jid, COUNT(*)
+                            FROM live.messages lm
+                            LEFT JOIN messages m
+                                ON m.chat_jid = lm.chat_jid AND m.stanza_id = lm.stanza_id
+                            WHERE lm.chat_jid = ? AND lm.sender_jid IS NOT NULL AND m.id IS NULL
+                            GROUP BY lm.sender_jid
+                            """,
+                            (chat_jid,),
+                        ).fetchall():
+                            msg_counts[sj] = int(msg_counts.get(sj, 0)) + int(sc or 0)
+                    dm_jids = {r[0] for r in primary_conn.execute("SELECT chat_jid FROM chats WHERE chat_type = 'dm'")}
+                    if reader.has_main and reader.has_live and reader.overlay_conn is not None:
+                        dm_jids.update(r[0] for r in reader.overlay_conn.execute("SELECT chat_jid FROM chats WHERE chat_type = 'dm'"))
                     profile_jids = sorted(
                         {
                             j
@@ -1661,11 +1635,19 @@ def _make_handler(app: VaultApp):
                     for idx in range(0, len(profile_jids), 500):
                         chunk = profile_jids[idx : idx + 500]
                         ph = ",".join("?" for _ in chunk)
-                        for pr in conn.execute(
+                        if reader.has_main and reader.has_live and reader.overlay_conn is not None:
+                            for pr in reader.overlay_conn.execute(
+                                f"SELECT jid, about_text, avatar_sha256 FROM contacts WHERE jid IN ({ph})",
+                                chunk,
+                            ).fetchall():
+                                profiles[str(pr["jid"])] = (pr["about_text"], pr["avatar_sha256"])
+                        for pr in primary_conn.execute(
                             f"SELECT jid, about_text, avatar_sha256 FROM contacts WHERE jid IN ({ph})",
                             chunk,
                         ).fetchall():
-                            profiles[str(pr["jid"])] = (pr["about_text"], pr["avatar_sha256"])
+                            key = str(pr["jid"])
+                            prev = profiles.get(key) or (None, None)
+                            profiles[key] = (pr["about_text"] or prev[0], pr["avatar_sha256"] or prev[1])
                     members = []
                     for mr in member_rows:
                         mjid = str(mr["member_jid"])
@@ -1703,7 +1685,7 @@ def _make_handler(app: VaultApp):
                         info_jids.add(str(chat["creator_jid"]))
                     if chat.get("owner_jid"):
                         info_jids.add(str(chat["owner_jid"]))
-                    resolver = IdentityResolver(conn, jids=info_jids)
+                    resolver = reader.identity_resolver(jids=info_jids)
                     dm_res = resolver.resolve(chat_jid, fallback_name=chat.get("display_name"))
                     canon_jid = dm_res["canonical_jid"]
                     chat["canonical_jid"] = canon_jid
@@ -1728,7 +1710,7 @@ def _make_handler(app: VaultApp):
                         "media_preview": media_preview,
                     }
                     c_canon = (
-                        conn.execute(
+                        primary_conn.execute(
                             "SELECT about_text, avatar_sha256 FROM contacts WHERE jid = ?",
                             (canon_jid,),
                         ).fetchone()
@@ -1736,7 +1718,7 @@ def _make_handler(app: VaultApp):
                         else None
                     )
                     c_orig = (
-                        conn.execute(
+                        primary_conn.execute(
                             "SELECT about_text, avatar_sha256 FROM contacts WHERE jid = ?",
                             (chat_jid,),
                         ).fetchone()
@@ -1763,7 +1745,7 @@ def _make_handler(app: VaultApp):
                     lj_ph = ",".join("?" for _ in lookup_jids)
                     payload["shared_groups"] = [
                         dict(r)
-                        for r in conn.execute(
+                        for r in primary_conn.execute(
                             f"""
                             SELECT DISTINCT c.chat_jid, c.display_name, c.post_count, c.avatar_sha256, gm.is_admin, gm.is_active
                             FROM group_members gm
@@ -1774,15 +1756,14 @@ def _make_handler(app: VaultApp):
                             lookup_jids,
                         ).fetchall()
                     ]
-            finally:
-                conn.close()
             self._send_json(payload)
 
         def _handle_chat_media(self, chat_jid: str, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json({"error": "No initialized vault at location."}, 404)
             tab = (qs.get("tab", ["media"])[0] or "media").strip()
             if tab not in ("media", "links", "docs"):
@@ -1790,41 +1771,11 @@ def _make_handler(app: VaultApp):
             limit = min(500, max(1, int(qs.get("limit", ["120"])[0])))
             offset = max(0, int(qs.get("offset", ["0"])[0]))
 
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                if not conn.execute("SELECT 1 FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone():
+            with LayeredVaultReader(vdir, odir) as reader:
+                if not reader.get_chat(chat_jid):
                     return self._send_json({"error": "Chat not found."}, 404)
-
-                if tab == "media":
-                    where = f"msg_type IN (1, 2, 11) AND {_HAS_MEDIA_FILE}"
-                    cols = "id, stanza_id, msg_type, sent_ts, sender_jid, sender_name, is_from_me, caption, media_sha256, media_mime, media_size, media_duration_s"
-                elif tab == "docs":
-                    where = f"msg_type = 8 AND {_HAS_MEDIA_FILE}"
-                    cols = "id, stanza_id, msg_type, sent_ts, sender_jid, sender_name, is_from_me, caption, media_filename, media_sha256, media_mime, media_size"
-                else:
-                    where = _LINKS_WHERE
-                    cols = "id, stanza_id, sent_ts, sender_jid, sender_name, is_from_me, link_title, link_summary, text, caption"
-
-                total = int(
-                    conn.execute(
-                        f"SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND {where}",
-                        (chat_jid,),
-                    ).fetchone()[0]
-                    or 0
-                )
-                rows = conn.execute(
-                    f"""
-                    SELECT {cols}
-                    FROM messages
-                    WHERE chat_jid = ? AND {where}
-                    ORDER BY sent_ts DESC, id DESC
-                    LIMIT ? OFFSET ?
-                    """,
-                    (chat_jid, limit, offset),
-                ).fetchall()
-                items = [dict(r) for r in rows]
-                resolver = IdentityResolver(
-                    conn,
+                items, total = reader.get_chat_media(chat_jid, tab, limit, offset)
+                resolver = reader.identity_resolver(
                     jids=[it.get("sender_jid") for it in items],
                     chat_jids=[chat_jid],
                 )
@@ -1855,8 +1806,6 @@ def _make_handler(app: VaultApp):
                         d["url"] = m.group(0) if m else None
                     if m_map:
                         d["mentions"] = m_map
-            finally:
-                conn.close()
 
             self._send_json(
                 {
@@ -1871,36 +1820,16 @@ def _make_handler(app: VaultApp):
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json({"error": "No initialized vault at location."}, 404)
             limit = min(500, max(1, int(qs.get("limit", ["120"])[0])))
             offset = max(0, int(qs.get("offset", ["0"])[0]))
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                if not conn.execute("SELECT 1 FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone():
+            with LayeredVaultReader(vdir, odir) as reader:
+                if not reader.get_chat(chat_jid):
                     return self._send_json({"error": "Chat not found."}, 404)
-                vis_sql = visible_message_sql("messages")
-                total = int(
-                    conn.execute(
-                        f"SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND is_starred = 1 AND {vis_sql}",
-                        (chat_jid,),
-                    ).fetchone()[0]
-                    or 0
-                )
-                rows = conn.execute(
-                    f"""
-                    SELECT id, stanza_id, sent_ts, sender_jid, sender_name, is_from_me, msg_type,
-                           text, caption, media_filename, media_sha256, media_mime
-                    FROM messages
-                    WHERE chat_jid = ? AND is_starred = 1 AND {vis_sql}
-                    ORDER BY sent_ts DESC, id DESC
-                    LIMIT ? OFFSET ?
-                    """,
-                    (chat_jid, limit, offset),
-                ).fetchall()
-                items = [dict(r) for r in rows]
-                resolver = IdentityResolver(
-                    conn,
+                items, total = reader.get_chat_starred(chat_jid, limit, offset, visible_message_sql)
+                resolver = reader.identity_resolver(
                     jids=[it.get("sender_jid") for it in items],
                     chat_jids=[chat_jid],
                 )
@@ -1920,8 +1849,6 @@ def _make_handler(app: VaultApp):
                     )
                     if m_map:
                         it["mentions"] = m_map
-            finally:
-                conn.close()
             self._send_json(
                 {
                     "items": items,
@@ -1934,7 +1861,8 @@ def _make_handler(app: VaultApp):
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json({"error": "No initialized vault at location."}, 404)
             limit = min(300, max(1, int(qs.get("limit", ["80"])[0])))
             before_id = qs.get("before_id", [None])[0]
@@ -1942,118 +1870,30 @@ def _make_handler(app: VaultApp):
             around_stanza = qs.get("around_stanza_id", [None])[0]
             q = (qs.get("q", [""])[0] or "").strip()
 
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                chat_row = conn.execute("SELECT * FROM chats WHERE chat_jid = ?", (chat_jid,)).fetchone()
-                if not chat_row:
+            with LayeredVaultReader(vdir, odir) as reader:
+                chat = reader.get_chat(chat_jid)
+                if not chat:
                     return self._send_json({"error": "Chat not found."}, 404)
-                chat = dict(chat_row)
-                _, breakdown_map, _ = query_storage_breakdown(conn)
+                if reader.has_main:
+                    assert reader.main_conn is not None
+                    _, breakdown_map, _ = query_storage_breakdown(reader.main_conn)
+                else:
+                    breakdown_map = {}
                 _attach_storage_breakdown(chat, breakdown_map)
 
-                base_select = """
-                    SELECT
-                        m.*,
-                        q.id AS quoted_row_id,
-                        q.sender_name AS quoted_resolved_sender,
-                        q.is_from_me AS quoted_is_from_me,
-                        q.text AS quoted_text,
-                        q.caption AS quoted_caption,
-                        q.msg_type AS quoted_msg_type,
-                        q.media_sha256 AS quoted_media_sha256,
-                        q.media_filename AS quoted_media_filename
-                    FROM messages m
-                    LEFT JOIN messages q
-                        ON m.quoted_stanza_id IS NOT NULL
-                       AND q.chat_jid = m.chat_jid
-                       AND q.stanza_id = m.quoted_stanza_id
-                """
-
-                vis_m = visible_message_sql("m")
-                has_more_before = False
-                has_more_after = False
-                if q:
-                    fts_q = _fts_escape_query(q)
-                    rows = conn.execute(
-                        base_select
-                        + " JOIN messages_fts f ON f.rowid = m.id "
-                        + f" WHERE m.chat_jid = ? AND {vis_m} AND messages_fts MATCH ? "
-                        + " ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
-                        (chat_jid, fts_q, limit),
-                    ).fetchall()
-                    rows = list(reversed(rows))
-                elif around_stanza:
-                    pivot = conn.execute(
-                        f"SELECT id, sent_ts FROM messages m WHERE m.chat_jid = ? AND m.stanza_id = ? AND {vis_m}",
-                        (chat_jid, around_stanza),
-                    ).fetchone()
-                    if not pivot:
-                        return self._send_json({"error": "Quoted message not found in chat."}, 404)
-                    pid = int(pivot["id"])
-                    pts = float(pivot["sent_ts"]) if pivot["sent_ts"] is not None else None
-                    half = max(10, limit // 2)
-                    lte_sql, lte_params = _timeline_predicate(pts, pid, "lte")
-                    gt_sql, gt_params = _timeline_predicate(pts, pid, "gt")
-                    before_rows = conn.execute(
-                        base_select
-                        + f" WHERE m.chat_jid = ? AND {vis_m} AND {lte_sql} ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
-                        (chat_jid, *lte_params, half + 1),
-                    ).fetchall()
-                    after_rows = conn.execute(
-                        base_select
-                        + f" WHERE m.chat_jid = ? AND {vis_m} AND {gt_sql} ORDER BY m.sent_ts ASC, m.id ASC LIMIT ?",
-                        (chat_jid, *gt_params, half + 1),
-                    ).fetchall()
-                    has_more_before = len(before_rows) > half
-                    has_more_after = len(after_rows) > half
-                    rows = list(reversed(before_rows[:half])) + after_rows[:half]
-                elif before_id:
-                    anchor = conn.execute(
-                        "SELECT id, sent_ts FROM messages WHERE chat_jid = ? AND id = ?",
-                        (chat_jid, int(before_id)),
-                    ).fetchone()
-                    if not anchor:
-                        rows = []
-                        has_more_before = False
-                        has_more_after = False
-                    else:
-                        a_ts = float(anchor["sent_ts"]) if anchor["sent_ts"] is not None else None
-                        lt_sql, lt_params = _timeline_predicate(a_ts, int(anchor["id"]), "lt")
-                        rows = conn.execute(
-                            base_select
-                            + f" WHERE m.chat_jid = ? AND {vis_m} AND {lt_sql} ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
-                            (chat_jid, *lt_params, limit + 1),
-                        ).fetchall()
-                        has_more_before = len(rows) > limit
-                        rows = list(reversed(rows[:limit]))
-                        has_more_after = True
-                elif after_id:
-                    anchor = conn.execute(
-                        "SELECT id, sent_ts FROM messages WHERE chat_jid = ? AND id = ?",
-                        (chat_jid, int(after_id)),
-                    ).fetchone()
-                    if not anchor:
-                        rows = []
-                        has_more_before = False
-                        has_more_after = False
-                    else:
-                        a_ts = float(anchor["sent_ts"]) if anchor["sent_ts"] is not None else None
-                        gt_sql, gt_params = _timeline_predicate(a_ts, int(anchor["id"]), "gt")
-                        rows = conn.execute(
-                            base_select
-                            + f" WHERE m.chat_jid = ? AND {vis_m} AND {gt_sql} ORDER BY m.sent_ts ASC, m.id ASC LIMIT ?",
-                            (chat_jid, *gt_params, limit + 1),
-                        ).fetchall()
-                        has_more_after = len(rows) > limit
-                        rows = rows[:limit]
-                        has_more_before = True
-                else:
-                    rows = conn.execute(
-                        base_select + f" WHERE m.chat_jid = ? AND {vis_m} ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
-                        (chat_jid, limit + 1),
-                    ).fetchall()
-                    has_more_before = len(rows) > limit
-                    rows = list(reversed(rows[:limit]))
+                res = reader.get_messages(
+                    chat_jid,
+                    limit=limit,
+                    before_id=before_id,
+                    after_id=after_id,
+                    around_stanza=around_stanza,
+                    q=q,
+                    visible_sql_fn=visible_message_sql,
+                    fts_escape_fn=_fts_escape_query,
+                )
+                if res is None:
+                    return self._send_json({"error": "Quoted message not found in chat."}, 404)
+                rows, has_more_before, has_more_after = res
 
                 parsed_extras: list[dict[str, Any] | None] = []
                 all_jids: set[str] = set()
@@ -2082,7 +1922,7 @@ def _make_handler(app: VaultApp):
                                     if vj:
                                         all_jids.add(str(vj))
 
-                resolver = IdentityResolver(conn, jids=all_jids, chat_jids=[chat_jid])
+                resolver = reader.identity_resolver(jids=all_jids, chat_jids=[chat_jid])
                 chat["canonical_jid"] = resolver.canonical_jid(chat_jid)
                 if chat.get("chat_type") == "dm":
                     dm_res = resolver.resolve(chat_jid, fallback_name=chat.get("display_name"))
@@ -2225,8 +2065,6 @@ def _make_handler(app: VaultApp):
                 for d, m_map in zip(msgs, msg_mentions):
                     if m_map:
                         d["mentions"] = m_map
-            finally:
-                conn.close()
 
             self._send_json(
                 {
@@ -2241,50 +2079,25 @@ def _make_handler(app: VaultApp):
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json({"results": []})
             raw_q = (qs.get("q", [""])[0] or "").strip()
             limit = min(100, max(1, int(qs.get("limit", ["40"])[0])))
             fts_q = _fts_escape_query(raw_q)
             if not fts_q:
                 return self._send_json({"results": []})
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                rows = conn.execute(
-                    f"""
-                    SELECT
-                        m.id,
-                        m.chat_jid,
-                        c.display_name AS chat_name,
-                        c.chat_type AS chat_type,
-                        m.stanza_id,
-                        m.sent_ts,
-                        m.sender_jid,
-                        m.sender_name,
-                        m.is_from_me,
-                        m.text,
-                        m.caption,
-                        m.media_filename
-                    FROM messages_fts f
-                    JOIN messages m ON m.id = f.rowid
-                    JOIN chats c ON c.chat_jid = m.chat_jid
-                    WHERE messages_fts MATCH ?
-                      AND {visible_message_sql("m")}
-                    ORDER BY m.sent_ts DESC
-                    LIMIT ?
-                    """,
-                    (fts_q, limit),
-                ).fetchall()
+            with LayeredVaultReader(vdir, odir) as reader:
+                results = reader.search(fts_q, limit, visible_message_sql)
                 search_jids: set[str] = set()
                 search_chats: set[str] = set()
-                results = [dict(r) for r in rows]
                 for d in results:
                     search_chats.add(str(d["chat_jid"]))
                     if d.get("chat_type") == "dm":
                         search_jids.add(str(d["chat_jid"]))
                     if d.get("sender_jid"):
                         search_jids.add(str(d["sender_jid"]))
-                resolver = IdentityResolver(conn, jids=search_jids, chat_jids=search_chats)
+                resolver = reader.identity_resolver(jids=search_jids, chat_jids=search_chats)
                 mention_inputs = [
                     (d.get("chat_jid"), [d.get("text"), d.get("caption")])
                     for d in results
@@ -2309,8 +2122,6 @@ def _make_handler(app: VaultApp):
                     )
                     if m_map:
                         d["mentions"] = m_map
-            finally:
-                conn.close()
             self._send_json({"results": results})
 
         def _handle_export_checklist(self, qs: dict[str, list[str]]) -> None:
@@ -2385,23 +2196,24 @@ def _make_handler(app: VaultApp):
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
-            if vdir is None or not (vdir / "vault.sqlite").is_file():
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json({"error": "No initialized vault at location."}, 404)
-            conn = connect_vault(vdir, readonly=True)
-            try:
-                blob = conn.execute(
-                    "SELECT sha256, ext, mime, rel_disk_path FROM media_blobs WHERE sha256 = ?",
-                    (sha256,),
-                ).fetchone()
-            finally:
-                conn.close()
-            if not blob:
+            with LayeredVaultReader(vdir, odir) as reader:
+                found = reader.find_media_blob(sha256)
+            if not found:
                 return self._send_json({"error": "Media not extracted"}, 404)
-            file_path = vdir / "media" / blob["rel_disk_path"]
+            blob, file_path, cache_base = found
             mime = blob["mime"] or "application/octet-stream"
             compat = qs.get("compat", [""])[0]
             if compat == "m4a" and (blob["ext"] in (".opus", ".ogg") or "ogg" in mime):
-                m4a = app.ensure_m4a_compat(sha256, file_path, vault_dir=vdir)
+                # When an external read-only preview overlay_dir is configured, keep transcode cache out of vdir.
+                cache_target = (
+                    odir
+                    if (app.overlay_dir is not None and odir is not None and odir != resolve_overlay_dir(vdir))
+                    else cache_base
+                )
+                m4a = app.ensure_m4a_compat(sha256, file_path, vault_dir=cache_target)
                 if m4a:
                     file_path = m4a
                     mime = "audio/mp4"
@@ -2417,9 +2229,15 @@ def create_server(
     *,
     registry_path: Path | None = None,
     settings: AppSettings | None = None,
+    overlay_dir: Path | None = None,
 ) -> ThreadingHTTPServer:
     """Create the local HTTP server bound strictly to host:port."""
-    app = VaultApp(vault_dir, registry_path=registry_path, settings=settings)
+    app = VaultApp(
+        vault_dir,
+        registry_path=registry_path,
+        settings=settings,
+        overlay_dir=overlay_dir,
+    )
     handler = _make_handler(app)
     server = ThreadingHTTPServer((host, port), handler)
     server.vault_app = app  # type: ignore[attr-defined]
@@ -2433,6 +2251,7 @@ def serve(
     *,
     registry_path: Path | None = None,
     settings: AppSettings | None = None,
+    overlay_dir: Path | None = None,
 ) -> None:
     server = create_server(
         vault_dir,
@@ -2440,6 +2259,7 @@ def serve(
         port=port,
         registry_path=registry_path,
         settings=settings,
+        overlay_dir=overlay_dir,
     )
     active = server.vault_app.vault_dir  # type: ignore[attr-defined]
     print(f"WhatsApp Vault Alpha serving at http://{host}:{port} (vault: {active})", flush=True)
