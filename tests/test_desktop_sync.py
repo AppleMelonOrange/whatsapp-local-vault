@@ -1131,6 +1131,18 @@ class DesktopSyncLayeredTests(unittest.TestCase):
         self.assertNotIn("desktop-sync-reset-btn", js_txt)
         self.assertNotIn("/api/desktop-sync/reset", js_txt)
 
+    def test_sync_now_handler_uses_valid_refresh_helpers(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        js_txt = (repo_root / "wa_vault" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("loadChats(", js_txt)
+        self.assertIn("async function loadSidebarChats(", js_txt)
+        self.assertIn("async function refreshStatus(", js_txt)
+        marker = '$("#desktop-sync-now-btn")?.addEventListener("click"'
+        start = js_txt.index(marker)
+        handler = js_txt[start : start + 1000]
+        self.assertIn("loadSidebarChats()", handler)
+        self.assertIn("refreshStatus()", handler)
+
 
 if __name__ == "__main__":
     unittest.main()

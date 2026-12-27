@@ -2367,7 +2367,10 @@
       const res = await api("/api/desktop-sync/sync", { method: "POST" });
       if (res.ok) {
         showToast(`Desktop synced: ${Number(res.messages || 0).toLocaleString()} msgs, ${Number(res.media_vaulted || 0).toLocaleString()} new media.`);
-        await Promise.all([loadDesktopSyncStatus(), loadSources(), loadChats()]);
+        state.allChats = [];
+        state.sourcesCache = [];
+        await Promise.all([loadDesktopSyncStatus(), refreshStatus(), loadSources(), loadSidebarChats()]);
+        if (state.activeChatJid) openChat(state.activeChatJid);
       } else {
         showToast(res.error || "Sync skipped.");
         await loadDesktopSyncStatus();
