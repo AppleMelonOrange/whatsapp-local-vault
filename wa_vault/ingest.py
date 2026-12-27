@@ -36,6 +36,14 @@ from wa_vault.crypto import (
     read_backup_metadata,
     unwrap_file_key,
 )
+from wa_vault.identity import (
+    canonicalize_jid,
+    format_phone_from_jid,
+    is_lid_jid,
+    is_phone_like,
+    is_protobuf_b64_blob,
+    strip_bidi,
+)
 from wa_vault.proto import (
     decode_wire_fields,
     extract_call_metadata,
@@ -83,24 +91,12 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
-_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _BASE64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=_-]{10,}$")
-
-
-def _strip_bidi(s: str) -> str:
-    return _BIDI_RE.sub("", s).replace("\xa0", " ").strip()
-
-
-def _is_phone_like(s: str | None) -> bool:
-    if not s:
-        return True
-    cleaned = _strip_bidi(s)
-    if not cleaned:
-        return True
-    if cleaned.endswith(("@s.whatsapp.net", "@lid", "@g.us")):
-        return True
-    stripped = re.sub(r"[\s+\-\u2010-\u2015\u2212()]", "", cleaned)
-    return bool(stripped) and stripped.isdigit()
+_strip_bidi = strip_bidi
+_is_phone_like = is_phone_like
+_is_protobuf_b64_blob = is_protobuf_b64_blob
+_format_phone_from_jid = format_phone_from_jid
+_canonicalize_jid = canonicalize_jid
 
 
 def _decode_encoded_name(s: str | None) -> str | None:
@@ -169,89 +165,6 @@ def _is_encoded_member_tag(val: str | None) -> bool:
     return False
 
 
-def _is_protobuf_b64_blob(val: str) -> bool:
-    """Return True if val is a raw base64-encoded protobuf blob (no spaces)."""
-    if not val or " " in val or len(val) < 4:
-        return False
-    if not re.match(r"^[A-Za-z0-9+/=_-]{4,}$", val):
-        return False
-    if (
-        re.match(r"^[a-z0-9]+$", val)
-        or re.match(r"^[A-Z][a-z]+$", val)
-        or re.match(r"^[A-Z]+$", val)
-    ):
-        return False
-    blob: bytes | None = None
-    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-        try:
-            blob = decoder(val, validate=True)
-            break
-        except Exception:
-            continue
-    if not blob or len(blob) < 2:
-        return False
-    pos = 0
-    end = len(blob)
-    fields = 0
-    while pos < end:
-        tag = 0
-        shift = 0
-        ok = False
-        while pos < end and shift < 64:
-            b = blob[pos]
-            pos += 1
-            tag |= (b & 0x7F) << shift
-            if not (b & 0x80):
-                ok = True
-                break
-            shift += 7
-        if not ok or tag == 0:
-            return False
-        field_num = tag >> 3
-        wire_type = tag & 0x07
-        if field_num == 0 or field_num > 1000:
-            return False
-        if wire_type == 0:
-            ok = False
-            shift = 0
-            while pos < end and shift < 64:
-                b = blob[pos]
-                pos += 1
-                if not (b & 0x80):
-                    ok = True
-                    break
-                shift += 7
-            if not ok:
-                return False
-        elif wire_type == 1:
-            if pos + 8 > end:
-                return False
-            pos += 8
-        elif wire_type == 2:
-            length = 0
-            shift = 0
-            ok = False
-            while pos < end and shift < 64:
-                b = blob[pos]
-                pos += 1
-                length |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    ok = True
-                    break
-                shift += 7
-            if not ok or pos + length > end:
-                return False
-            pos += length
-        elif wire_type == 5:
-            if pos + 4 > end:
-                return False
-            pos += 4
-        else:
-            return False
-        fields += 1
-    return fields > 0 and pos == end
-
-
 class AccountMismatchError(ValueError):
     """Raised when attempting to merge or seed backups from different WhatsApp accounts."""
 
@@ -265,22 +178,6 @@ class AccountMismatchError(ValueError):
         super().__init__(message)
         self.vault_account_jid = vault_account_jid
         self.backup_account_jid = backup_account_jid
-
-
-def _format_phone_from_jid(jid: str | None) -> str | None:
-    if not jid or not jid.endswith("@s.whatsapp.net"):
-        return None
-    num = jid.split("@", 1)[0]
-    if not num.isdigit():
-        return None
-    if num.startswith("852") and len(num) == 11:
-        return f"+852 {num[3:7]} {num[7:]}"
-    if num.startswith("86") and len(num) == 13:
-        return f"+86 {num[2:5]} {num[5:9]} {num[9:]}"
-    return f"+{num}"
-
-
-format_phone_from_jid = _format_phone_from_jid
 
 
 def _normalize_account_jid(raw: str | None) -> str | None:
@@ -617,18 +514,35 @@ _LID_JID_RE = re.compile(r"^(\d+)(?::\d+)?@lid$")
 _PN_JID_RE = re.compile(r"^(\d+)(?::\d+)?@s\.whatsapp\.net$")
 
 
-def _canonicalize_jid(jid: str | None, lid_to_pn: dict[str, str]) -> str | None:
-    """Resolve a JID (stripping :device suffix on @lid/@s.whatsapp.net) to its canonical PN JID."""
-    if not jid:
-        return None
-    s = str(jid).strip()
-    if not s:
-        return None
-    if "@" in s:
-        local, domain = s.split("@", 1)
-        if ":" in local and domain in ("lid", "s.whatsapp.net"):
-            s = f"{local.split(':', 1)[0]}@{domain}"
-    return lid_to_pn.get(s, s)
+def _extract_contactsv2_lid_map(contacts_db_path: Path) -> dict[str, str]:
+    """Extract @lid -> @s.whatsapp.net mappings from ContactsV2.sqlite read-only."""
+    if not contacts_db_path or not contacts_db_path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    c2 = sqlite3.connect(f"file:{contacts_db_path}?mode=ro", uri=True)
+    try:
+        c2_tables = {
+            r[0]
+            for r in c2.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "ZWAADDRESSBOOKCONTACT" not in c2_tables:
+            return {}
+        c2_cols = _table_columns(c2, "ZWAADDRESSBOOKCONTACT")
+        if "ZLID" not in c2_cols or "ZWHATSAPPID" not in c2_cols:
+            return {}
+        for lid, wa_jid in c2.execute(
+            "SELECT ZLID, ZWHATSAPPID FROM ZWAADDRESSBOOKCONTACT "
+            "WHERE ZLID IS NOT NULL AND ZWHATSAPPID IS NOT NULL"
+        ):
+            lid_s = str(lid).strip()
+            wa_s = str(wa_jid).strip()
+            if lid_s.endswith("@lid") and wa_s.endswith("@s.whatsapp.net"):
+                out.setdefault(lid_s, wa_s)
+    except sqlite3.Error:
+        return out
+    finally:
+        c2.close()
+    return out
 
 
 def _extract_chatstorage_lid_map(chat_conn: sqlite3.Connection) -> dict[str, str]:
@@ -1187,7 +1101,12 @@ def ingest_from_decrypted_files(
                     return ab_name
             if _is_valid_pushname(fallback_push):
                 return _strip_bidi(str(fallback_push))
-            return _format_phone_from_jid(phone_jid or jid) or jid
+            formatted = format_phone_from_jid(phone_jid or jid)
+            if formatted:
+                return formatted
+            if is_lid_jid(jid):
+                return "WhatsApp Member"
+            return jid
 
         # Group metadata (created_ts, creator, owner, group picture) for target chats.
         group_info_map: dict[str, dict[str, Any]] = {}
@@ -1783,6 +1702,17 @@ def apply_contact_enrichment(
     if not lid_map and not ab_contacts:
         return 0
 
+    lid_to_pn = {
+        k: v
+        for k, v in lid_map.items()
+        if isinstance(k, str)
+        and isinstance(v, str)
+        and k.endswith("@lid")
+        and v.endswith("@s.whatsapp.net")
+    }
+    if lid_to_pn:
+        _persist_lid_mappings(vconn, lid_to_pn)
+
     c_map: dict[str, dict[str, Any]] = {}
     for row in vconn.execute(
         "SELECT jid, display_name, push_name, phone_number, about_text, avatar_rel_path, avatar_sha256 FROM contacts"
@@ -2268,6 +2198,7 @@ def refresh_vault_metadata_from_chatstorage(
     vault_dir: Path,
     chat_db_path: Path,
     lid_db_path: Path | None = None,
+    contacts_db_path: Path | None = None,
 ) -> dict[str, int]:
     """Non-destructively canonicalize @lid identities and refresh member_tag, push_names, polls, and reactions.
 
@@ -2304,7 +2235,31 @@ def refresh_vault_metadata_from_chatstorage(
         msg_cols = _table_columns(cconn, "ZWAMESSAGE") if "ZWAMESSAGE" in tables else set()
 
         # 0. Unified canonical identity resolution (@lid -> @s.whatsapp.net)
-        lid_to_pn = _extract_chatstorage_lid_map(cconn)
+        lid_to_pn: dict[str, str] = {}
+        has_lid_table = (
+            vconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lid_mappings'"
+            ).fetchone()
+            is not None
+        )
+        if has_lid_table:
+            for row in vconn.execute(
+                "SELECT lid_jid, canonical_jid FROM lid_mappings "
+                "WHERE lid_jid IS NOT NULL AND canonical_jid IS NOT NULL"
+            ):
+                lk, cv = str(row[0]).strip(), str(row[1]).strip()
+                if lk.endswith("@lid") and cv.endswith("@s.whatsapp.net"):
+                    lid_to_pn[lk] = cv
+        for k, v in _extract_chatstorage_lid_map(cconn).items():
+            lid_to_pn.setdefault(k, v)
+        c2_path = contacts_db_path
+        if c2_path is None:
+            sibling = chat_db_path.parent / "ContactsV2.sqlite"
+            if sibling.is_file():
+                c2_path = sibling
+        if c2_path is not None:
+            for k, v in _extract_contactsv2_lid_map(c2_path).items():
+                lid_to_pn.setdefault(k, v)
         if lid_db_path:
             for k, v in _load_lid_map(lid_db_path).items():
                 if k.endswith("@lid") and v.endswith("@s.whatsapp.net"):
@@ -2514,7 +2469,7 @@ def refresh_vault_metadata_from_chatstorage(
                 or c_entry.get("phone_number")
                 or _format_phone_from_jid(canon_jid)
                 or _format_phone_from_jid(chat_jid)
-                or canon_jid
+                or ("WhatsApp Member" if is_lid_jid(canon_jid) else canon_jid)
             )
             if new_dn != cur_dn:
                 vconn.execute(

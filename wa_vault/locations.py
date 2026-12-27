@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from wa_vault.crypto import chmod_private
+from wa_vault.identity import format_phone_from_jid
 from wa_vault.ingest import (
     AccountMismatchError,
-    format_phone_from_jid,
     get_vault_account_jid,
     recompute_chat_stats,
 )
@@ -610,6 +610,22 @@ def merge_vaults(
                     """,
                     tuple(r),
                 )
+
+            has_src_lid_map = (
+                sconn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lid_mappings'"
+                ).fetchone()
+                is not None
+            )
+            if has_src_lid_map:
+                for r in sconn.execute(
+                    "SELECT lid_jid, canonical_jid FROM lid_mappings "
+                    "WHERE lid_jid IS NOT NULL AND canonical_jid IS NOT NULL AND canonical_jid != ''"
+                ):
+                    tconn.execute(
+                        "INSERT OR IGNORE INTO lid_mappings (lid_jid, canonical_jid) VALUES (?, ?)",
+                        tuple(r),
+                    )
 
             for r in sconn.execute(
                 "SELECT source_id, domain, relative_path, file_id, size, file_blob FROM backup_file_index"

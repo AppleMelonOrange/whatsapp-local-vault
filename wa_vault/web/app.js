@@ -8,12 +8,14 @@
   function deriveWhatsAppLinks(target) {
     const info = target && typeof target === "object" ? target : {};
     const jid = typeof info.chat_jid === "string" ? info.chat_jid.trim() : "";
+    const canonJid = typeof info.canonical_jid === "string" ? info.canonical_jid.trim() : "";
     const rawPhone = typeof info.phone_number === "string" ? info.phone_number : "";
     const displayName = typeof info.display_name === "string" ? info.display_name.trim() : "";
 
-    const jidMatch = /^(\d+)@s\.whatsapp\.net$/.exec(jid);
+    const effectiveJid = canonJid || jid;
+    const jidMatch = /^(\d+)@s\.whatsapp\.net$/.exec(effectiveJid);
     let digits = jidMatch ? jidMatch[1] : "";
-    if (!digits && !jid.endsWith("@g.us") && rawPhone) {
+    if (!digits && !jid.endsWith("@g.us") && !canonJid.endsWith("@g.us") && rawPhone) {
       const cleaned = rawPhone.replace(/\D+/g, "");
       if (cleaned.length >= 5) {
         digits = cleaned;
@@ -53,7 +55,7 @@
     const raw = String(text || "");
     if (!raw) return "";
     const mentionMap = mentions && typeof mentions === "object" ? mentions : null;
-    const tokenRe = /https?:\/\/[^\s<"]+|@(\d{8,})/g;
+    const tokenRe = /https?:\/\/[^\s<>"]+|(\d{10,16}(?::\d+)?@lid)\b|@(\d{8,})/g;
     let out = "";
     let lastIdx = 0;
     let m;
@@ -61,20 +63,30 @@
       if (m.index > lastIdx) {
         out += escapeHtml(raw.slice(lastIdx, m.index));
       }
-      if (!m[1]) {
-        const safeUrl = escapeHtml(m[0]);
-        out += `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>`;
-      } else {
+      if (m[1]) {
+        const lidToken = m[1];
+        const name = mentionMap && Object.prototype.hasOwnProperty.call(mentionMap, lidToken)
+          ? mentionMap[lidToken]
+          : null;
+        if (name) {
+          out += `<span class="mention">${escapeHtml(name)}</span>`;
+        } else {
+          out += escapeHtml(m[0]);
+        }
+      } else if (m[2]) {
         const prev = m.index > 0 ? raw[m.index - 1] : "";
         const validBoundary = !prev || !/[A-Za-z0-9/.\-]/.test(prev);
-        const name = validBoundary && mentionMap && Object.prototype.hasOwnProperty.call(mentionMap, m[1])
-          ? mentionMap[m[1]]
+        const name = validBoundary && mentionMap && Object.prototype.hasOwnProperty.call(mentionMap, m[2])
+          ? mentionMap[m[2]]
           : null;
         if (name) {
           out += `<span class="mention">@${escapeHtml(name)}</span>`;
         } else {
           out += escapeHtml(m[0]);
         }
+      } else {
+        const safeUrl = escapeHtml(m[0]);
+        out += `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>`;
       }
       lastIdx = tokenRe.lastIndex;
     }
@@ -167,10 +179,6 @@
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
-
-  function isRawLid(s) {
-    return typeof s === "string" && s.endsWith("@lid");
-  }
 
   function fmtBytes(bytes) {
     let val = Number(bytes || 0);
@@ -916,8 +924,7 @@
         byEmoji.set(r.emoji, g);
       }
       g.count += 1;
-      const rawSender = r.is_from_me ? "You" : (r.sender_name || r.sender_jid || "Member");
-      const sender = isRawLid(rawSender) ? "WhatsApp Member" : rawSender;
+      const sender = r.is_from_me ? "You" : (r.sender_name || "WhatsApp Member");
       if (!g.senders.includes(sender)) g.senders.push(sender);
       if (r.is_from_me || r.reacted_by_me) g.reacted_by_me = true;
     }
@@ -944,10 +951,8 @@
 
       if (m.msg_type === 6 || m.msg_type === 10) {
         lastSenderKey = null;
-        const label = m.text
-          ? m.text
-          : (m.msg_type === 10 ? "System / security code or chat status event" : "Group event");
-        parts.push(`<div class="system-pill" data-stanza="${escapeHtml(m.stanza_id)}">${escapeHtml(label)}</div>`);
+        const fallbackLabel = m.msg_type === 10 ? "System / security code or chat status event" : "Group event";
+        parts.push(`<div class="system-pill" data-stanza="${escapeHtml(m.stanza_id)}">${m.text ? renderRichText(m.text, m.mentions) : escapeHtml(fallbackLabel)}</div>`);
         continue;
       }
 
@@ -958,13 +963,12 @@
 
       let senderHtml = "";
       if (isGroup && !m.is_from_me && m.sender_name) {
-        const senderLabel = isRawLid(m.sender_name) ? "WhatsApp Member" : m.sender_name;
-        senderHtml = `<div class="sender-name" style="color:${colorFor(m.sender_jid || senderLabel)}">${escapeHtml(senderLabel)}</div>`;
+        senderHtml = `<div class="sender-name" style="color:${colorFor(m.sender_jid || m.sender_name)}">${escapeHtml(m.sender_name)}</div>`;
       }
 
       let quoteHtml = "";
       if (m.quote) {
-        const qSender = isRawLid(m.quote.sender_name) ? "WhatsApp Member" : (m.quote.sender_name || "Quoted message");
+        const qSender = m.quote.sender_name || "Quoted message";
         const qText = m.quote.preview || (m.quote.msg_type ? `[${mediaTypeLabel(m.quote.msg_type)}]` : "(message unavailable)");
         const clickAttr = m.quote.stanza_id ? `data-jump-stanza="${escapeHtml(m.quote.stanza_id)}"` : "";
         quoteHtml = `
@@ -1119,7 +1123,7 @@
       const hasReactions = reactionGroups.length > 0;
       const reactionsHtml = hasReactions
         ? `<div class="bubble-reactions">${reactionGroups.map((g) => {
-            const senders = (Array.isArray(g.senders) ? g.senders : []).map((s) => (isRawLid(s) ? "WhatsApp Member" : s));
+            const senders = Array.isArray(g.senders) ? g.senders : [];
             const sendersText = senders.join(", ");
             const countHtml = Number(g.count || 0) > 1 ? `<span class="reaction-count">${Number(g.count).toLocaleString()}</span>` : "";
             const mineCls = g.reacted_by_me ? " reacted-by-me" : "";
@@ -1151,13 +1155,17 @@
     list.querySelectorAll("[data-reaction-toast]").forEach((el) => {
       el.addEventListener("click", () => showToast(el.dataset.reactionToast));
     });
+    const msgByStanza = new Map(state.messages.map((m) => [m.stanza_id, m]));
     const lbEls = Array.from(list.querySelectorAll("[data-lightbox]"));
     const lbItems = lbEls.map((el) => {
       const row = el.closest(".msg-row");
+      const stanzaId = row ? row.dataset.stanza : null;
+      const msg = stanzaId ? msgByStanza.get(stanzaId) : null;
       return {
         src: el.dataset.lightbox,
         caption: el.dataset.caption || "",
-        stanzaId: row ? row.dataset.stanza : null,
+        stanzaId,
+        mentions: msg ? (msg.mentions || null) : null,
       };
     });
     lbEls.forEach((img, idx) => {
@@ -1253,17 +1261,13 @@
       return `<div class="muted small">${q ? "No matching members." : "No member records in backup."}</div>`;
     }
     return filtered.map((m) => {
-      const cleanPhone = m.phone_number && !isRawLid(m.phone_number) ? m.phone_number : "";
-      const title = isRawLid(m.display_name)
-        ? (m.push_name ? `~${m.push_name}` : (cleanPhone || "WhatsApp Member"))
-        : (m.display_name || "WhatsApp Member");
+      const cleanPhone = m.phone_number || "";
+      const title = m.display_name || "WhatsApp Member";
       const subParts = [];
       if (cleanPhone && cleanPhone !== title) subParts.push(cleanPhone);
       if (m.about_text) subParts.push(m.about_text);
       if (m.message_count > 0) subParts.push(`${m.message_count.toLocaleString()} msgs`);
-      const subText = subParts.length
-        ? subParts.join(" · ")
-        : (!isRawLid(m.member_jid) ? (m.member_jid || "") : "");
+      const subText = subParts.join(" · ");
       const subHtml = subText ? `<div class="member-sub">${escapeHtml(subText)}</div>` : "";
       const tagBadge = m.member_tag ? ` <span class="member-tag-badge">${escapeHtml(m.member_tag)}</span>` : "";
       const badges = tagBadge +
@@ -1308,7 +1312,7 @@
     const subtitleHtml = c.chat_type === "group"
       ? `<div class="muted small">Group · ${members.length.toLocaleString()} members${members.length ? ` (${activeCount.toLocaleString()} active)` : ""}</div>`
       : `${ct.phone_number ? `<div class="muted small">${escapeHtml(ct.phone_number)}</div>` : ""}` +
-        `${ct.push_name && ct.push_name !== c.display_name ? `<div class="muted small">~${escapeHtml(ct.push_name)}</div>` : ""}`;
+        `${ct.push_name && ct.push_name !== c.display_name && `~${ct.push_name}` !== c.display_name ? `<div class="muted small">~${escapeHtml(ct.push_name)}</div>` : ""}`;
 
     const detailsSection = c.chat_type === "group"
       ? `
@@ -1443,12 +1447,14 @@
 
     const waTarget = {
       chat_jid: c.chat_jid,
+      canonical_jid: ct.canonical_jid || c.canonical_jid || "",
       phone_number: ct.phone_number || c.phone_number,
       display_name: c.display_name || ct.display_name || "",
     };
     renderWhatsAppActions(body.querySelector("[data-wa-actions]"), waTarget, "tiles");
-    if (ct.phone_number && state.activeChat && state.activeChat.chat_jid === c.chat_jid && !state.activeChat.phone_number) {
-      state.activeChat.phone_number = ct.phone_number;
+    if ((ct.phone_number || ct.canonical_jid) && state.activeChat && state.activeChat.chat_jid === c.chat_jid) {
+      if (ct.phone_number && !state.activeChat.phone_number) state.activeChat.phone_number = ct.phone_number;
+      if (ct.canonical_jid && !state.activeChat.canonical_jid) state.activeChat.canonical_jid = ct.canonical_jid;
       const hasWaActions = renderWhatsAppActions($("#conv-wa-actions"), state.activeChat, "bar");
       $("#conv-footer")?.classList.toggle("hidden", !hasWaActions);
     }
@@ -1592,7 +1598,7 @@
               <span class="muted small">${fmtDate(item.sent_ts)}</span>
             </div>
             ${url ? `<a class="drawer-card-url" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>` : ""}
-            ${snippet ? `<div class="muted small" style="margin-top:3px">${escapeHtml(snippet)}</div>` : ""}
+            ${snippet ? `<div class="muted small" style="margin-top:3px">${renderRichText(snippet, item.mentions)}</div>` : ""}
             ${item.stanza_id ? `<div style="margin-top:6px"><button class="link-btn" data-jump-stanza="${escapeHtml(item.stanza_id)}">Jump to message ↗</button></div>` : ""}
           </div>
         `;
@@ -1630,12 +1636,18 @@
     body.querySelectorAll(".drawer-tab").forEach((btn) => {
       btn.addEventListener("click", () => openInfoMedia(btn.dataset.tab));
     });
+    const mediaByStanza = new Map(state.infoMediaItems.map((it) => [it.stanza_id, it]));
     const tileEls = Array.from(body.querySelectorAll("[data-tile-lightbox]"));
-    const tileItems = tileEls.map((el) => ({
-      src: el.dataset.tileLightbox,
-      caption: el.dataset.caption || "",
-      stanzaId: el.dataset.stanza || null,
-    }));
+    const tileItems = tileEls.map((el) => {
+      const stanzaId = el.dataset.stanza || null;
+      const mediaItem = stanzaId ? mediaByStanza.get(stanzaId) : null;
+      return {
+        src: el.dataset.tileLightbox,
+        caption: el.dataset.caption || "",
+        stanzaId,
+        mentions: mediaItem ? (mediaItem.mentions || null) : null,
+      };
+    });
     tileEls.forEach((tile, idx) => {
       tile.addEventListener("click", () => openLightbox(tile.dataset.tileLightbox, tile.dataset.caption, tile.dataset.stanza || null, tileItems, idx));
     });
@@ -1737,9 +1749,9 @@
   });
 
   // Lightbox
-  function applyLightboxItem(src, caption, stanzaId) {
+  function applyLightboxItem(src, caption, stanzaId, mentions = null) {
     $("#lightbox-img").src = src;
-    $("#lightbox-caption").textContent = caption || "";
+    $("#lightbox-caption").innerHTML = renderRichText(caption || "", mentions);
     state.lightboxStanzaId = stanzaId || null;
     $("#lightbox-jump").classList.toggle("hidden", !state.lightboxStanzaId);
   }
@@ -1747,11 +1759,12 @@
     if (Array.isArray(items) && items.length && index >= 0 && index < items.length) {
       state.lightboxItems = items;
       state.lightboxIndex = index;
+      applyLightboxItem(src, caption, stanzaId, items[index].mentions || null);
     } else {
-      state.lightboxItems = [{ src, caption: caption || "", stanzaId: stanzaId || null }];
+      state.lightboxItems = [{ src, caption: caption || "", stanzaId: stanzaId || null, mentions: null }];
       state.lightboxIndex = 0;
+      applyLightboxItem(src, caption, stanzaId, null);
     }
-    applyLightboxItem(src, caption, stanzaId);
     $("#lightbox").classList.remove("hidden");
   }
   function stepLightbox(delta) {
@@ -1760,7 +1773,7 @@
     if (next < 0 || next >= state.lightboxItems.length) return;
     state.lightboxIndex = next;
     const item = state.lightboxItems[next];
-    applyLightboxItem(item.src, item.caption, item.stanzaId);
+    applyLightboxItem(item.src, item.caption, item.stanzaId, item.mentions || null);
   }
   function closeLightbox() {
     $("#lightbox").classList.add("hidden");

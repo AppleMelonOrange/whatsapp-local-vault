@@ -28,13 +28,17 @@ from wa_vault.crypto import (
     discover_local_backups,
     read_backup_metadata,
 )
+from wa_vault.identity import (
+    IdentityResolver,
+    clean_person_field,
+    format_phone_from_jid,
+    replace_tokens_plain,
+)
 from wa_vault.ingest import (
     WA_SHARED_DOMAIN,
     AccountMismatchError,
     ImportManager,
-    _is_protobuf_b64_blob,
     check_watched_backups,
-    format_phone_from_jid,
     get_vault_account_jid,
     ingest_from_backup_uri,
     query_storage_breakdown,
@@ -166,7 +170,6 @@ WEB_DIR = _resolve_web_dir()
 SECONDS_PER_MONTH = 30.4375 * 86400
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _URL_RE = re.compile(r'https?://[^\s<>"]+')
-_MENTION_TOKEN_RE = re.compile(r'https?://[^\s<>"]+|(?<![A-Za-z0-9/.\-])@(\d{8,})')
 _EMPTY_STORAGE = {
     "vault_only_count": 0,
     "vault_only_bytes": 0,
@@ -228,71 +231,6 @@ def _attach_storage_breakdown(
     return chat
 
 
-def _clean_person_field(val: str | None) -> str | None:
-    """Reject empty strings, raw JIDs, and protobuf blobs."""
-    if not val:
-        return None
-    s = str(val).strip()
-    if (
-        not s
-        or s.endswith(("@lid", "@s.whatsapp.net", "@g.us"))
-        or _is_protobuf_b64_blob(s)
-    ):
-        return None
-    return s
-
-
-def _resolve_contact_label(
-    display_name: str | None,
-    push_name: str | None,
-) -> str | None:
-    """Resolve display_name or ~push_name using canonical person-name rules."""
-    dn = _clean_person_field(display_name)
-    if dn:
-        return dn
-    pn = _clean_person_field(push_name)
-    if pn:
-        return pn if pn.startswith("~") else f"~{pn}"
-    return None
-
-
-def _resolve_person_name(
-    display_name: str | None,
-    push_name: str | None,
-    phone_number: str | None,
-    jid: str | None,
-) -> str:
-    """Resolve a human-readable person name, never returning raw @lid/@s.whatsapp.net JIDs or protobuf blobs."""
-    label = _resolve_contact_label(display_name, push_name)
-    if label:
-        return label
-    ph = _clean_person_field(phone_number)
-    if ph:
-        return ph
-    if jid:
-        formatted = format_phone_from_jid(str(jid))
-        if formatted:
-            return formatted
-    return "WhatsApp Member"
-
-
-def _resolve_message_sender_name(row: dict[str, Any]) -> str:
-    """Resolve a message's sender_name, always preferring joined contacts over m.sender_name."""
-    if row.get("is_from_me"):
-        return "You"
-    if row.get("sc_jid") is not None:
-        return _resolve_person_name(
-            row.get("sc_display_name"),
-            row.get("sc_push_name"),
-            row.get("sc_phone_number"),
-            row.get("sender_jid"),
-        )
-    cleaned_sn = _clean_person_field(row.get("sender_name"))
-    if cleaned_sn:
-        return cleaned_sn
-    return _resolve_person_name(None, None, None, row.get("sender_jid"))
-
-
 def visible_message_sql(alias: str = "m") -> str:
     """Return SQL predicate identifying visible messages (Structural SSOT, hides ghost rows)."""
     p = f"{alias}." if alias else ""
@@ -314,171 +252,19 @@ def visible_message_sql(alias: str = "m") -> str:
     )
 
 
-def _extract_mention_digits(texts: list[str | None]) -> list[str]:
-    """Extract unique @<8+digits> IDs in appearance order, skipping URLs and invalid boundaries."""
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for txt in texts:
-        if not txt or "@" not in txt:
-            continue
-        for match in _MENTION_TOKEN_RE.finditer(txt):
-            digits = match.group(1)
-            if digits and digits not in seen:
-                seen.add(digits)
-                ordered.append(digits)
-    return ordered
-
-
-def _replace_mentions_plain(text: str, mentions: dict[str, str] | None) -> str:
-    """Replace resolvable @<digits> in plain text using the shared mention boundary regex."""
-    if not text or not mentions or "@" not in text:
-        return text
-
-    def _sub(match: re.Match[str]) -> str:
-        digits = match.group(1)
-        if not digits:
-            return match.group(0)
-        name = mentions.get(digits)
-        return f"@{name}" if name else match.group(0)
-
-    return _MENTION_TOKEN_RE.sub(_sub, text)
-
-
 def resolve_mentions_for_batch(
     conn: Any,
     items: list[tuple[str | None, list[str | None]]],
 ) -> list[dict[str, str]]:
-    """Resolve @<8+digits> mentions for a batch of (chat_jid, texts) pairs (Structural SSOT)."""
-    extracted: list[tuple[str | None, list[str]]] = []
-    all_digits: set[str] = set()
-    chat_jids: set[str] = set()
-    for chat_jid, texts in items:
-        digits_list = _extract_mention_digits(texts)
-        extracted.append((chat_jid, digits_list))
-        if digits_list:
-            all_digits.update(digits_list)
-            if chat_jid:
-                chat_jids.add(chat_jid)
-
-    if not all_digits:
-        return [{} for _ in items]
-
-    has_lid_mappings = (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lid_mappings'"
-        ).fetchone()
-        is not None
-    )
-
-    lid_jids = sorted(f"{d}@lid" for d in all_digits)
-    lid_to_canon: dict[str, str] = {}
-    if has_lid_mappings:
-        for idx in range(0, len(lid_jids), 500):
-            chunk = lid_jids[idx : idx + 500]
-            ph = ",".join("?" for _ in chunk)
-            for row in conn.execute(
-                f"SELECT lid_jid, canonical_jid FROM lid_mappings WHERE lid_jid IN ({ph})",
-                chunk,
-            ).fetchall():
-                if row["canonical_jid"]:
-                    lid_to_canon[str(row["lid_jid"])] = str(row["canonical_jid"])
-
-    candidate_jids_set: set[str] = set(lid_to_canon.values())
-    for d in all_digits:
-        candidate_jids_set.add(f"{d}@s.whatsapp.net")
-        candidate_jids_set.add(f"{d}@lid")
-
-    contacts_by_jid: dict[str, tuple[str | None, str | None, str | None]] = {}
-    candidate_jids = sorted(candidate_jids_set)
-    for idx in range(0, len(candidate_jids), 500):
-        chunk = candidate_jids[idx : idx + 500]
-        ph = ",".join("?" for _ in chunk)
-        for cr in conn.execute(
-            f"SELECT jid, display_name, push_name, phone_number FROM contacts WHERE jid IN ({ph})",
-            chunk,
-        ).fetchall():
-            contacts_by_jid[str(cr["jid"])] = (
-                cr["display_name"],
-                cr["push_name"],
-                cr["phone_number"],
-            )
-
-    gm_names: dict[tuple[str, str], str] = {}
-    if chat_jids and candidate_jids:
-        sorted_chats = sorted(chat_jids)
-        c_ph = ",".join("?" for _ in sorted_chats)
-        for idx in range(0, len(candidate_jids), 400):
-            chunk = candidate_jids[idx : idx + 400]
-            m_ph = ",".join("?" for _ in chunk)
-            for gr in conn.execute(
-                f"SELECT chat_jid, member_jid, display_name FROM group_members "
-                f"WHERE chat_jid IN ({c_ph}) AND member_jid IN ({m_ph}) "
-                f"AND display_name IS NOT NULL AND display_name != ''",
-                [*sorted_chats, *chunk],
-            ).fetchall():
-                gm_names[(str(gr["chat_jid"]), str(gr["member_jid"]))] = str(gr["display_name"])
-
-    cache: dict[tuple[str | None, str], str | None] = {}
-
-    def _resolve_one(chat_jid: str | None, digits: str) -> str | None:
-        key = (chat_jid, digits)
-        if key in cache:
-            return cache[key]
-
-        lid_jid = f"{digits}@lid"
-        pn_jid = f"{digits}@s.whatsapp.net"
-        canon_jid = lid_to_canon.get(lid_jid)
-        candidates = [j for j in (canon_jid, pn_jid, lid_jid) if j]
-
-        resolved: str | None = None
-        for cj in candidates:
-            c_row = contacts_by_jid.get(cj)
-            if c_row is not None:
-                label = _resolve_contact_label(c_row[0], c_row[1])
-                if label:
-                    resolved = label
-                    break
-
-        if resolved is None and chat_jid:
-            for cj in candidates:
-                gm_dn = _clean_person_field(gm_names.get((chat_jid, cj)))
-                if gm_dn:
-                    resolved = gm_dn
-                    break
-
-        if resolved is None:
-            for cj in candidates:
-                c_row = contacts_by_jid.get(cj)
-                if c_row is not None:
-                    ph = _clean_person_field(c_row[2])
-                    if ph:
-                        if ph.isdigit():
-                            resolved = format_phone_from_jid(f"{ph}@s.whatsapp.net") or f"+{ph}"
-                        else:
-                            resolved = ph
-                        break
-
-        cache[key] = resolved
-        return resolved
-
-    results: list[dict[str, str]] = []
-    for chat_jid, digits_list in extracted:
-        if not digits_list:
-            results.append({})
-            continue
-        mapping: dict[str, str] = {}
-        for d in digits_list:
-            name = _resolve_one(chat_jid, d)
-            if name:
-                mapping[d] = name
-        results.append(mapping)
-    return results
+    """Backwards-compatible wrapper over IdentityResolver.resolve_tokens_batch."""
+    return IdentityResolver(conn).resolve_tokens_batch(items)
 
 
 def _format_last_message_preview(
     row: dict[str, Any],
     chat_type: str,
     mentions: dict[str, str] | None = None,
+    resolver: IdentityResolver | None = None,
 ) -> str:
     msg_type = int(row.get("msg_type") or 0)
     text = (row.get("text") or "").strip().replace("\n", " ")
@@ -514,15 +300,24 @@ def _format_last_message_preview(
         body = caption
     if not body:
         return ""
-    body = _replace_mentions_plain(body, mentions)
+    body = replace_tokens_plain(body, mentions)
     if len(body) > 100:
         body = body[:97] + "..."
     if row.get("is_from_me"):
         return f"You: {body}"
-    if chat_type == "group" and (
-        row.get("sender_name") or row.get("sc_jid") is not None or row.get("sender_jid")
-    ):
-        sn = _resolve_message_sender_name(row)
+    if chat_type == "group" and (row.get("sender_name") or row.get("sender_jid")):
+        if resolver is not None:
+            sn = resolver.resolve(
+                row.get("sender_jid"),
+                chat_jid=row.get("chat_jid"),
+                fallback_name=row.get("sender_name"),
+            )["display_name"]
+        else:
+            sn = (
+                clean_person_field(row.get("sender_name"))
+                or format_phone_from_jid(row.get("sender_jid"))
+                or "WhatsApp Member"
+            )
         return f"{sn}: {body}"
     return body
 
@@ -1388,8 +1183,7 @@ def _make_handler(app: VaultApp):
                     dict(r)
                     for r in conn.execute(
                         f"""
-                        SELECT m.chat_jid, m.is_from_me, m.sender_jid, m.sender_name, m.msg_type, m.text, m.caption, m.media_filename,
-                               sc.jid AS sc_jid, sc.display_name AS sc_display_name, sc.push_name AS sc_push_name, sc.phone_number AS sc_phone_number
+                        SELECT m.chat_jid, m.is_from_me, m.sender_jid, m.sender_name, m.msg_type, m.text, m.caption, m.media_filename
                         FROM messages m
                         JOIN (
                             SELECT chat_jid, MAX(id) AS max_id
@@ -1398,15 +1192,25 @@ def _make_handler(app: VaultApp):
                               AND {visible_message_sql("messages")}
                             GROUP BY chat_jid
                         ) lm ON lm.max_id = m.id
-                        LEFT JOIN contacts sc
-                            ON m.sender_jid IS NOT NULL
-                           AND sc.jid = m.sender_jid
                         """
                     ).fetchall()
                 ]
-                last_msg_mentions_list = resolve_mentions_for_batch(
-                    conn,
-                    [(r["chat_jid"], [r.get("text"), r.get("caption")]) for r in last_msg_rows],
+                chat_jids_for_res: set[str] = set()
+                jids_for_res: set[str] = set()
+                for r in rows:
+                    if r.get("chat_type") == "dm":
+                        jids_for_res.add(str(r["chat_jid"]))
+                    if r.get("creator_jid"):
+                        jids_for_res.add(str(r["creator_jid"]))
+                    if r.get("owner_jid"):
+                        jids_for_res.add(str(r["owner_jid"]))
+                for lm in last_msg_rows:
+                    chat_jids_for_res.add(str(lm["chat_jid"]))
+                    if lm.get("sender_jid"):
+                        jids_for_res.add(str(lm["sender_jid"]))
+                resolver = IdentityResolver(conn, jids=jids_for_res, chat_jids=chat_jids_for_res)
+                last_msg_mentions_list = resolver.resolve_tokens_batch(
+                    [(r["chat_jid"], [r.get("text"), r.get("caption")]) for r in last_msg_rows]
                 )
                 last_msg_map = {str(r["chat_jid"]): r for r in last_msg_rows}
                 last_msg_mentions = {
@@ -1420,17 +1224,43 @@ def _make_handler(app: VaultApp):
             out = []
             for r in rows:
                 _attach_storage_breakdown(r, breakdown_map)
+                r["canonical_jid"] = resolver.canonical_jid(r["chat_jid"])
+                if r.get("chat_type") == "dm":
+                    dm_res = resolver.resolve(r["chat_jid"], fallback_name=r.get("display_name"))
+                    r["display_name"] = dm_res["display_name"]
+                    r["phone_number"] = dm_res["phone_number"]
+                else:
+                    r["phone_number"] = None
+                if r.get("creator_jid"):
+                    cr_res = resolver.resolve(r["creator_jid"])
+                    r["creator_name"] = cr_res["display_name"]
+                    r["creator_jid"] = cr_res["canonical_jid"]
+                else:
+                    r["creator_name"] = None
+                if r.get("owner_jid"):
+                    ow_res = resolver.resolve(r["owner_jid"])
+                    r["owner_name"] = ow_res["display_name"]
+                    r["owner_jid"] = ow_res["canonical_jid"]
+                else:
+                    r["owner_name"] = None
                 lm = last_msg_map.get(r["chat_jid"])
                 r["last_message_preview"] = (
                     _format_last_message_preview(
                         lm,
                         r["chat_type"],
                         last_msg_mentions.get(r["chat_jid"]),
+                        resolver=resolver,
                     )
                     if lm
                     else ""
                 )
-                if q and q not in (r["display_name"] or "").lower() and q not in (r["chat_jid"] or "").lower():
+                if (
+                    q
+                    and q not in (r["display_name"] or "").lower()
+                    and q not in (r["chat_jid"] or "").lower()
+                    and q not in (r["canonical_jid"] or "").lower()
+                    and q not in (r["phone_number"] or "").lower()
+                ):
                     continue
                 if storage_status_filter and r["storage_status"] != storage_status_filter:
                     continue
@@ -1566,29 +1396,46 @@ def _make_handler(app: VaultApp):
                     ).fetchall()
                 ]
 
-                def lookup_name(jid: str | None) -> str | None:
-                    if not jid:
-                        return None
-                    r = conn.execute(
-                        "SELECT display_name, push_name, phone_number FROM contacts WHERE jid = ?",
-                        (jid,),
-                    ).fetchone()
-                    if r:
-                        return _resolve_person_name(
-                            r["display_name"], r["push_name"], r["phone_number"], jid
-                        )
-                    return _resolve_person_name(None, None, None, jid)
-
-                chat["creator_name"] = lookup_name(chat.get("creator_jid"))
-                chat["owner_name"] = lookup_name(chat.get("owner_jid"))
-
-                payload: dict[str, Any] = {
-                    "chat": chat,
-                    "latest_backup": latest_backup,
-                    "counts": counts,
-                    "media_preview": media_preview,
-                }
                 if chat["chat_type"] == "group":
+                    member_rows = conn.execute(
+                        """
+                        SELECT gm.member_jid, gm.display_name AS gm_name, gm.member_tag,
+                               gm.is_admin, gm.is_active
+                        FROM group_members gm
+                        WHERE gm.chat_jid = ?
+                        """,
+                        (chat_jid,),
+                    ).fetchall()
+                    info_jids = {chat_jid}
+                    if chat.get("creator_jid"):
+                        info_jids.add(str(chat["creator_jid"]))
+                    if chat.get("owner_jid"):
+                        info_jids.add(str(chat["owner_jid"]))
+                    for mr in member_rows:
+                        info_jids.add(str(mr["member_jid"]))
+                    resolver = IdentityResolver(conn, jids=info_jids, chat_jids=[chat_jid])
+
+                    chat["canonical_jid"] = resolver.canonical_jid(chat_jid)
+                    chat["phone_number"] = None
+                    if chat.get("creator_jid"):
+                        cr_res = resolver.resolve(chat["creator_jid"])
+                        chat["creator_name"] = cr_res["display_name"]
+                        chat["creator_jid"] = cr_res["canonical_jid"]
+                    else:
+                        chat["creator_name"] = None
+                    if chat.get("owner_jid"):
+                        ow_res = resolver.resolve(chat["owner_jid"])
+                        chat["owner_name"] = ow_res["display_name"]
+                        chat["owner_jid"] = ow_res["canonical_jid"]
+                    else:
+                        chat["owner_name"] = None
+
+                    payload: dict[str, Any] = {
+                        "chat": chat,
+                        "latest_backup": latest_backup,
+                        "counts": counts,
+                        "media_preview": media_preview,
+                    }
                     msg_counts = dict(
                         conn.execute(
                             "SELECT sender_jid, COUNT(*) FROM messages "
@@ -1597,45 +1444,47 @@ def _make_handler(app: VaultApp):
                         ).fetchall()
                     )
                     dm_jids = {r[0] for r in conn.execute("SELECT chat_jid FROM chats WHERE chat_type = 'dm'")}
+                    profile_jids = sorted(
+                        {
+                            j
+                            for mr in member_rows
+                            for j in (str(mr["member_jid"]), resolver.canonical_jid(str(mr["member_jid"])))
+                            if j
+                        }
+                    )
+                    profiles: dict[str, tuple[str | None, str | None]] = {}
+                    for idx in range(0, len(profile_jids), 500):
+                        chunk = profile_jids[idx : idx + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        for pr in conn.execute(
+                            f"SELECT jid, about_text, avatar_sha256 FROM contacts WHERE jid IN ({ph})",
+                            chunk,
+                        ).fetchall():
+                            profiles[str(pr["jid"])] = (pr["about_text"], pr["avatar_sha256"])
                     members = []
-                    for mr in conn.execute(
-                        """
-                        SELECT gm.member_jid, gm.display_name AS gm_name, gm.member_tag,
-                               gm.is_admin, gm.is_active,
-                               c.display_name AS c_name, c.push_name, c.phone_number,
-                               c.about_text, c.avatar_sha256
-                        FROM group_members gm
-                        LEFT JOIN contacts c ON c.jid = gm.member_jid
-                        WHERE gm.chat_jid = ?
-                        """,
-                        (chat_jid,),
-                    ).fetchall():
-                        mjid = mr["member_jid"]
-                        c_name = mr["c_name"]
-                        gm_name = mr["gm_name"]
-                        if gm_name and mr["push_name"] and gm_name == mr["push_name"]:
-                            gm_name = None
-                        primary_name = (
-                            c_name
-                            if (c_name and not str(c_name).strip().endswith(("@lid", "@s.whatsapp.net")))
-                            else gm_name
-                        )
-                        resolved_display = _resolve_person_name(
-                            primary_name, mr["push_name"], mr["phone_number"], mjid
-                        )
+                    for mr in member_rows:
+                        mjid = str(mr["member_jid"])
+                        m_res = resolver.resolve(mjid, chat_jid=chat_jid, group_display=mr["gm_name"])
+                        canon_mjid = m_res["canonical_jid"]
+                        c_prof = profiles.get(canon_mjid or "") or (None, None)
+                        o_prof = profiles.get(mjid) or (None, None)
+                        msg_cnt = int(msg_counts.get(mjid, 0))
+                        if canon_mjid and canon_mjid != mjid:
+                            msg_cnt += int(msg_counts.get(canon_mjid, 0))
                         members.append(
                             {
                                 "member_jid": mjid,
-                                "display_name": resolved_display,
+                                "canonical_jid": canon_mjid,
+                                "display_name": m_res["display_name"],
                                 "member_tag": mr["member_tag"],
-                                "is_lid": str(mjid).endswith("@lid"),
-                                "push_name": mr["push_name"],
-                                "phone_number": mr["phone_number"],
-                                "about_text": mr["about_text"],
-                                "avatar_sha256": mr["avatar_sha256"],
+                                "is_lid": m_res["is_unresolved_lid"],
+                                "push_name": m_res["push_name"],
+                                "phone_number": m_res["phone_number"],
+                                "about_text": c_prof[0] or o_prof[0],
+                                "avatar_sha256": c_prof[1] or o_prof[1],
                                 "is_admin": bool(mr["is_admin"]),
                                 "is_active": bool(mr["is_active"]),
-                                "message_count": int(msg_counts.get(mjid, 0)),
+                                "message_count": msg_cnt,
                                 "has_dm": mjid in dm_jids,
                             }
                         )
@@ -1644,26 +1493,80 @@ def _make_handler(app: VaultApp):
                     )
                     payload["members"] = members
                 else:
-                    crow = conn.execute("SELECT * FROM contacts WHERE jid = ?", (chat_jid,)).fetchone()
-                    payload["contact"] = dict(crow) if crow else {
-                        "jid": chat_jid,
-                        "display_name": chat["display_name"],
-                        "push_name": None,
-                        "phone_number": None,
-                        "about_text": None,
-                        "avatar_sha256": chat.get("avatar_sha256"),
+                    info_jids = {chat_jid}
+                    if chat.get("creator_jid"):
+                        info_jids.add(str(chat["creator_jid"]))
+                    if chat.get("owner_jid"):
+                        info_jids.add(str(chat["owner_jid"]))
+                    resolver = IdentityResolver(conn, jids=info_jids)
+                    dm_res = resolver.resolve(chat_jid, fallback_name=chat.get("display_name"))
+                    canon_jid = dm_res["canonical_jid"]
+                    chat["canonical_jid"] = canon_jid
+                    chat["display_name"] = dm_res["display_name"]
+                    chat["phone_number"] = dm_res["phone_number"]
+                    if chat.get("creator_jid"):
+                        cr_res = resolver.resolve(chat["creator_jid"])
+                        chat["creator_name"] = cr_res["display_name"]
+                        chat["creator_jid"] = cr_res["canonical_jid"]
+                    else:
+                        chat["creator_name"] = None
+                    if chat.get("owner_jid"):
+                        ow_res = resolver.resolve(chat["owner_jid"])
+                        chat["owner_name"] = ow_res["display_name"]
+                        chat["owner_jid"] = ow_res["canonical_jid"]
+                    else:
+                        chat["owner_name"] = None
+                    payload = {
+                        "chat": chat,
+                        "latest_backup": latest_backup,
+                        "counts": counts,
+                        "media_preview": media_preview,
                     }
+                    c_canon = (
+                        conn.execute(
+                            "SELECT about_text, avatar_sha256 FROM contacts WHERE jid = ?",
+                            (canon_jid,),
+                        ).fetchone()
+                        if canon_jid
+                        else None
+                    )
+                    c_orig = (
+                        conn.execute(
+                            "SELECT about_text, avatar_sha256 FROM contacts WHERE jid = ?",
+                            (chat_jid,),
+                        ).fetchone()
+                        if canon_jid != chat_jid
+                        else c_canon
+                    )
+                    payload["contact"] = {
+                        "jid": chat_jid,
+                        "canonical_jid": canon_jid,
+                        "display_name": dm_res["display_name"],
+                        "push_name": dm_res["push_name"],
+                        "phone_number": dm_res["phone_number"],
+                        "about_text": (
+                            (c_canon["about_text"] if c_canon else None)
+                            or (c_orig["about_text"] if c_orig else None)
+                        ),
+                        "avatar_sha256": (
+                            (c_canon["avatar_sha256"] if c_canon else None)
+                            or (c_orig["avatar_sha256"] if c_orig else None)
+                            or chat.get("avatar_sha256")
+                        ),
+                    }
+                    lookup_jids = [chat_jid] if (not canon_jid or canon_jid == chat_jid) else [chat_jid, canon_jid]
+                    lj_ph = ",".join("?" for _ in lookup_jids)
                     payload["shared_groups"] = [
                         dict(r)
                         for r in conn.execute(
-                            """
-                            SELECT c.chat_jid, c.display_name, c.post_count, c.avatar_sha256, gm.is_admin, gm.is_active
+                            f"""
+                            SELECT DISTINCT c.chat_jid, c.display_name, c.post_count, c.avatar_sha256, gm.is_admin, gm.is_active
                             FROM group_members gm
                             JOIN chats c ON c.chat_jid = gm.chat_jid
-                            WHERE gm.member_jid = ?
+                            WHERE gm.member_jid IN ({lj_ph})
                             ORDER BY c.last_post_ts DESC
                             """,
-                            (chat_jid,),
+                            lookup_jids,
                         ).fetchall()
                     ]
             finally:
@@ -1689,13 +1592,13 @@ def _make_handler(app: VaultApp):
 
                 if tab == "media":
                     where = f"msg_type IN (1, 2, 11) AND {_HAS_MEDIA_FILE}"
-                    cols = "id, stanza_id, msg_type, sent_ts, sender_name, is_from_me, caption, media_sha256, media_mime, media_size, media_duration_s"
+                    cols = "id, stanza_id, msg_type, sent_ts, sender_jid, sender_name, is_from_me, caption, media_sha256, media_mime, media_size, media_duration_s"
                 elif tab == "docs":
                     where = f"msg_type = 8 AND {_HAS_MEDIA_FILE}"
-                    cols = "id, stanza_id, msg_type, sent_ts, sender_name, is_from_me, caption, media_filename, media_sha256, media_mime, media_size"
+                    cols = "id, stanza_id, msg_type, sent_ts, sender_jid, sender_name, is_from_me, caption, media_filename, media_sha256, media_mime, media_size"
                 else:
                     where = _LINKS_WHERE
-                    cols = "id, stanza_id, sent_ts, sender_name, is_from_me, link_title, link_summary, text, caption"
+                    cols = "id, stanza_id, sent_ts, sender_jid, sender_name, is_from_me, link_title, link_summary, text, caption"
 
                 total = int(
                     conn.execute(
@@ -1714,17 +1617,41 @@ def _make_handler(app: VaultApp):
                     """,
                     (chat_jid, limit, offset),
                 ).fetchall()
+                items = [dict(r) for r in rows]
+                resolver = IdentityResolver(
+                    conn,
+                    jids=[it.get("sender_jid") for it in items],
+                    chat_jids=[chat_jid],
+                )
+                token_inputs = [
+                    (
+                        chat_jid,
+                        [it.get("link_summary"), it.get("text"), it.get("caption")]
+                        if tab == "links"
+                        else [it.get("caption")],
+                    )
+                    for it in items
+                ]
+                item_mentions = resolver.resolve_tokens_batch(token_inputs)
+                for d, m_map in zip(items, item_mentions):
+                    raw_sjid = d.pop("sender_jid", None)
+                    d["sender_name"] = (
+                        "You"
+                        if d.get("is_from_me")
+                        else resolver.resolve(
+                            raw_sjid,
+                            chat_jid=chat_jid,
+                            fallback_name=d.get("sender_name"),
+                        )["display_name"]
+                    )
+                    if tab == "links":
+                        caption_val = d.pop("caption", None)
+                        m = _URL_RE.search(d.get("text") or "") or _URL_RE.search(caption_val or "")
+                        d["url"] = m.group(0) if m else None
+                    if m_map:
+                        d["mentions"] = m_map
             finally:
                 conn.close()
-
-            items = []
-            for r in rows:
-                d = dict(r)
-                if tab == "links":
-                    caption_val = d.pop("caption", None)
-                    m = _URL_RE.search(d.get("text") or "") or _URL_RE.search(caption_val or "")
-                    d["url"] = m.group(0) if m else None
-                items.append(d)
 
             self._send_json(
                 {
@@ -1757,7 +1684,7 @@ def _make_handler(app: VaultApp):
                 )
                 rows = conn.execute(
                     f"""
-                    SELECT id, stanza_id, sent_ts, sender_name, is_from_me, msg_type,
+                    SELECT id, stanza_id, sent_ts, sender_jid, sender_name, is_from_me, msg_type,
                            text, caption, media_filename, media_sha256, media_mime
                     FROM messages
                     WHERE chat_jid = ? AND is_starred = 1 AND {vis_sql}
@@ -1767,11 +1694,25 @@ def _make_handler(app: VaultApp):
                     (chat_jid, limit, offset),
                 ).fetchall()
                 items = [dict(r) for r in rows]
-                item_mentions = resolve_mentions_for_batch(
+                resolver = IdentityResolver(
                     conn,
-                    [(chat_jid, [it.get("text"), it.get("caption")]) for it in items],
+                    jids=[it.get("sender_jid") for it in items],
+                    chat_jids=[chat_jid],
+                )
+                item_mentions = resolver.resolve_tokens_batch(
+                    [(chat_jid, [it.get("text"), it.get("caption")]) for it in items]
                 )
                 for it, m_map in zip(items, item_mentions):
+                    raw_sjid = it.pop("sender_jid", None)
+                    it["sender_name"] = (
+                        "You"
+                        if it.get("is_from_me")
+                        else resolver.resolve(
+                            raw_sjid,
+                            chat_jid=chat_jid,
+                            fallback_name=it.get("sender_name"),
+                        )["display_name"]
+                    )
                     if m_map:
                         it["mentions"] = m_map
             finally:
@@ -1808,10 +1749,6 @@ def _make_handler(app: VaultApp):
                 base_select = """
                     SELECT
                         m.*,
-                        sc.jid AS sc_jid,
-                        sc.display_name AS sc_display_name,
-                        sc.push_name AS sc_push_name,
-                        sc.phone_number AS sc_phone_number,
                         q.id AS quoted_row_id,
                         q.sender_name AS quoted_resolved_sender,
                         q.is_from_me AS quoted_is_from_me,
@@ -1819,21 +1756,12 @@ def _make_handler(app: VaultApp):
                         q.caption AS quoted_caption,
                         q.msg_type AS quoted_msg_type,
                         q.media_sha256 AS quoted_media_sha256,
-                        q.media_filename AS quoted_media_filename,
-                        qc.display_name AS quoted_contact_name,
-                        qc.push_name AS quoted_contact_push_name,
-                        qc.phone_number AS quoted_contact_phone
+                        q.media_filename AS quoted_media_filename
                     FROM messages m
-                    LEFT JOIN contacts sc
-                        ON m.sender_jid IS NOT NULL
-                       AND sc.jid = m.sender_jid
                     LEFT JOIN messages q
                         ON m.quoted_stanza_id IS NOT NULL
                        AND q.chat_jid = m.chat_jid
                        AND q.stanza_id = m.quoted_stanza_id
-                    LEFT JOIN contacts qc
-                        ON m.quoted_sender_jid IS NOT NULL
-                       AND qc.jid = m.quoted_sender_jid
                 """
 
                 vis_m = visible_message_sql("m")
@@ -1894,72 +1822,81 @@ def _make_handler(app: VaultApp):
                     rows = list(reversed(rows[:limit]))
 
                 parsed_extras: list[dict[str, Any] | None] = []
-                extra_jids: set[str] = set()
+                all_jids: set[str] = set()
+                if chat.get("chat_type") == "dm":
+                    all_jids.add(chat_jid)
+                if chat.get("creator_jid"):
+                    all_jids.add(str(chat["creator_jid"]))
+                if chat.get("owner_jid"):
+                    all_jids.add(str(chat["owner_jid"]))
                 for r in rows:
+                    if r["sender_jid"]:
+                        all_jids.add(str(r["sender_jid"]))
+                    if r["quoted_sender_jid"]:
+                        all_jids.add(str(r["quoted_sender_jid"]))
                     raw_extra = r["extra_json"]
                     extra = json.loads(raw_extra) if raw_extra else None
                     parsed_extras.append(extra)
                     if isinstance(extra, dict):
                         for rx in extra.get("reactions") or []:
                             if not rx.get("from_me") and rx.get("sender_jid"):
-                                extra_jids.add(str(rx["sender_jid"]))
+                                all_jids.add(str(rx["sender_jid"]))
                         poll_obj = extra.get("poll")
                         if isinstance(poll_obj, dict):
                             for opt in poll_obj.get("options") or []:
                                 for vj in opt.get("voters") or []:
                                     if vj:
-                                        extra_jids.add(str(vj))
+                                        all_jids.add(str(vj))
 
-                extra_contacts: dict[str, tuple[str | None, str | None, str | None]] = {}
-                if extra_jids:
-                    ph = ",".join("?" for _ in extra_jids)
-                    for cr in conn.execute(
-                        f"SELECT jid, display_name, push_name, phone_number FROM contacts WHERE jid IN ({ph})",
-                        sorted(extra_jids),
-                    ).fetchall():
-                        extra_contacts[str(cr["jid"])] = (
-                            cr["display_name"],
-                            cr["push_name"],
-                            cr["phone_number"],
-                        )
-
-                def _resolve_extra_jid(jid: str | None) -> str:
-                    if not jid:
-                        return "WhatsApp Member"
-                    dn, pn, ph = extra_contacts.get(jid, (None, None, None))
-                    return _resolve_person_name(dn, pn, ph, jid)
+                resolver = IdentityResolver(conn, jids=all_jids, chat_jids=[chat_jid])
+                chat["canonical_jid"] = resolver.canonical_jid(chat_jid)
+                if chat.get("chat_type") == "dm":
+                    dm_res = resolver.resolve(chat_jid, fallback_name=chat.get("display_name"))
+                    chat["display_name"] = dm_res["display_name"]
+                    chat["phone_number"] = dm_res["phone_number"]
+                else:
+                    chat["phone_number"] = None
+                if chat.get("creator_jid"):
+                    cr_res = resolver.resolve(chat["creator_jid"])
+                    chat["creator_name"] = cr_res["display_name"]
+                    chat["creator_jid"] = cr_res["canonical_jid"]
+                else:
+                    chat["creator_name"] = None
+                if chat.get("owner_jid"):
+                    ow_res = resolver.resolve(chat["owner_jid"])
+                    chat["owner_name"] = ow_res["display_name"]
+                    chat["owner_jid"] = ow_res["canonical_jid"]
+                else:
+                    chat["owner_name"] = None
 
                 msgs = []
                 mention_inputs: list[tuple[str | None, list[str | None]]] = []
                 for r, extra in zip(rows, parsed_extras):
                     d = dict(r)
-                    d["sender_name"] = _resolve_message_sender_name(d)
+                    raw_sender_jid = d.get("sender_jid")
+                    if d.get("is_from_me"):
+                        d["sender_name"] = "You"
+                        d["sender_jid"] = resolver.canonical_jid(raw_sender_jid)
+                    else:
+                        s_res = resolver.resolve(
+                            raw_sender_jid,
+                            chat_jid=chat_jid,
+                            fallback_name=d.get("sender_name"),
+                        )
+                        d["sender_name"] = s_res["display_name"]
+                        d["sender_jid"] = s_res["canonical_jid"]
 
-                    if d.get("quoted_stanza_id") or d.get("quoted_sender_jid") or d.get("quoted_preview"):
+                    raw_q_jid = d.get("quoted_sender_jid")
+                    d["quoted_sender_jid"] = resolver.canonical_jid(raw_q_jid)
+                    if d.get("quoted_stanza_id") or raw_q_jid or d.get("quoted_preview"):
                         if d.get("quoted_is_from_me"):
                             q_sender = "You"
                         else:
-                            q_raw = d.get("quoted_resolved_sender")
-                            q_clean_raw = (
-                                q_raw
-                                if (
-                                    q_raw
-                                    and not str(q_raw).strip().endswith(("@lid", "@s.whatsapp.net"))
-                                    and not _is_protobuf_b64_blob(str(q_raw).strip())
-                                )
-                                else None
-                            )
-                            q_has_contact = any(
-                                d.get(k)
-                                for k in ("quoted_contact_name", "quoted_contact_push_name", "quoted_contact_phone")
-                            )
-                            q_primary = d.get("quoted_contact_name") or (None if q_has_contact else q_clean_raw)
-                            q_sender = _resolve_person_name(
-                                q_primary,
-                                d.get("quoted_contact_push_name"),
-                                d.get("quoted_contact_phone"),
-                                d.get("quoted_sender_jid"),
-                            )
+                            q_sender = resolver.resolve(
+                                raw_q_jid,
+                                chat_jid=chat_jid,
+                                fallback_name=d.get("quoted_resolved_sender"),
+                            )["display_name"]
                         q_text = (
                             d.get("quoted_preview")
                             or d.get("quoted_text")
@@ -1977,10 +1914,6 @@ def _make_handler(app: VaultApp):
                     else:
                         d["quote"] = None
                     for k in (
-                        "sc_jid",
-                        "sc_display_name",
-                        "sc_push_name",
-                        "sc_phone_number",
                         "quoted_row_id",
                         "quoted_resolved_sender",
                         "quoted_is_from_me",
@@ -1989,9 +1922,6 @@ def _make_handler(app: VaultApp):
                         "quoted_msg_type",
                         "quoted_media_sha256",
                         "quoted_media_filename",
-                        "quoted_contact_name",
-                        "quoted_contact_push_name",
-                        "quoted_contact_phone",
                     ):
                         d.pop(k, None)
                     d.pop("extra_json", None)
@@ -2000,7 +1930,13 @@ def _make_handler(app: VaultApp):
                         if isinstance(reactions, list):
                             groups_map: dict[str, dict[str, Any]] = {}
                             for rx in reactions:
-                                sname = "You" if rx.get("from_me") else _resolve_extra_jid(rx.get("sender_jid"))
+                                if rx.get("from_me"):
+                                    sname = "You"
+                                else:
+                                    rx_res = resolver.resolve(rx.get("sender_jid"), chat_jid=chat_jid)
+                                    sname = rx_res["display_name"]
+                                    if rx.get("sender_jid"):
+                                        rx["sender_jid"] = rx_res["canonical_jid"]
                                 rx["sender_name"] = sname
                                 emoji = rx.get("emoji") or ""
                                 if emoji:
@@ -2023,8 +1959,20 @@ def _make_handler(app: VaultApp):
                         if isinstance(poll_obj, dict):
                             for opt in poll_obj.get("options") or []:
                                 voter_names = ["You"] if opt.get("voted_by_me") else []
+                                seen_voters: set[str] = set()
+                                canon_voters: list[str] = []
                                 for vj in opt.get("voters") or []:
-                                    voter_names.append(_resolve_extra_jid(vj))
+                                    if not vj:
+                                        continue
+                                    v_res = resolver.resolve(str(vj), chat_jid=chat_jid)
+                                    canon_vj = v_res["canonical_jid"] or str(vj)
+                                    if canon_vj in seen_voters:
+                                        continue
+                                    seen_voters.add(canon_vj)
+                                    canon_voters.append(canon_vj)
+                                    voter_names.append(v_res["display_name"])
+                                if "voters" in opt and isinstance(opt["voters"], list):
+                                    opt["voters"] = canon_voters
                                 opt["voter_names"] = voter_names
                     d["extra"] = extra
                     mention_inputs.append(
@@ -2039,7 +1987,7 @@ def _make_handler(app: VaultApp):
                     )
                     msgs.append(d)
 
-                msg_mentions = resolve_mentions_for_batch(conn, mention_inputs)
+                msg_mentions = resolver.resolve_tokens_batch(mention_inputs)
                 for d, m_map in zip(msgs, msg_mentions):
                     if m_map:
                         d["mentions"] = m_map
@@ -2074,6 +2022,7 @@ def _make_handler(app: VaultApp):
                         m.id,
                         m.chat_jid,
                         c.display_name AS chat_name,
+                        c.chat_type AS chat_type,
                         m.stanza_id,
                         m.sent_ts,
                         m.sender_jid,
@@ -2081,17 +2030,10 @@ def _make_handler(app: VaultApp):
                         m.is_from_me,
                         m.text,
                         m.caption,
-                        m.media_filename,
-                        sc.jid AS sc_jid,
-                        sc.display_name AS sc_display_name,
-                        sc.push_name AS sc_push_name,
-                        sc.phone_number AS sc_phone_number
+                        m.media_filename
                     FROM messages_fts f
                     JOIN messages m ON m.id = f.rowid
                     JOIN chats c ON c.chat_jid = m.chat_jid
-                    LEFT JOIN contacts sc
-                        ON m.sender_jid IS NOT NULL
-                       AND sc.jid = m.sender_jid
                     WHERE messages_fts MATCH ?
                       AND {visible_message_sql("m")}
                     ORDER BY m.sent_ts DESC
@@ -2099,17 +2041,38 @@ def _make_handler(app: VaultApp):
                     """,
                     (fts_q, limit),
                 ).fetchall()
-                results = []
-                mention_inputs: list[tuple[str | None, list[str | None]]] = []
-                for r in rows:
-                    d = dict(r)
-                    d["sender_name"] = _resolve_message_sender_name(d)
-                    for k in ("sender_jid", "sc_jid", "sc_display_name", "sc_push_name", "sc_phone_number"):
-                        d.pop(k, None)
-                    mention_inputs.append((d.get("chat_jid"), [d.get("text"), d.get("caption")]))
-                    results.append(d)
-                search_mentions = resolve_mentions_for_batch(conn, mention_inputs)
+                search_jids: set[str] = set()
+                search_chats: set[str] = set()
+                results = [dict(r) for r in rows]
+                for d in results:
+                    search_chats.add(str(d["chat_jid"]))
+                    if d.get("chat_type") == "dm":
+                        search_jids.add(str(d["chat_jid"]))
+                    if d.get("sender_jid"):
+                        search_jids.add(str(d["sender_jid"]))
+                resolver = IdentityResolver(conn, jids=search_jids, chat_jids=search_chats)
+                mention_inputs = [
+                    (d.get("chat_jid"), [d.get("text"), d.get("caption")])
+                    for d in results
+                ]
+                search_mentions = resolver.resolve_tokens_batch(mention_inputs)
                 for d, m_map in zip(results, search_mentions):
+                    raw_sjid = d.pop("sender_jid", None)
+                    ctype = d.pop("chat_type", None)
+                    if ctype == "dm":
+                        d["chat_name"] = resolver.resolve(
+                            d["chat_jid"],
+                            fallback_name=d.get("chat_name"),
+                        )["display_name"]
+                    d["sender_name"] = (
+                        "You"
+                        if d.get("is_from_me")
+                        else resolver.resolve(
+                            raw_sjid,
+                            chat_jid=d.get("chat_jid"),
+                            fallback_name=d.get("sender_name"),
+                        )["display_name"]
+                    )
                     if m_map:
                         d["mentions"] = m_map
             finally:
@@ -2136,12 +2099,18 @@ def _make_handler(app: VaultApp):
             try:
                 all_rows = [dict(r) for r in conn.execute("SELECT * FROM chats")]
                 latest_backup, breakdown_map, _ = query_storage_breakdown(conn)
+                dm_jids = [r["chat_jid"] for r in all_rows if r.get("chat_type") == "dm"]
+                resolver = IdentityResolver(conn, jids=dm_jids)
             finally:
                 conn.close()
 
             rows = []
             for r in all_rows:
                 _attach_storage_breakdown(r, breakdown_map)
+                if r.get("chat_type") == "dm":
+                    r["display_name"] = resolver.resolve(
+                        r["chat_jid"], fallback_name=r.get("display_name")
+                    )["display_name"]
                 if r["storage_status"] != "safe_to_clear":
                     continue
                 if cutoff_ts is not None and r["last_post_ts"] is not None and float(r["last_post_ts"]) >= cutoff_ts:
