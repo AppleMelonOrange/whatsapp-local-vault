@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import struct
 import tempfile
@@ -22,6 +23,7 @@ from wa_vault.crypto import chmod_private
 SNAPSHOT_DIR_NAME = "snapshots"
 
 _SQLITE_HEADER = b"SQLite format 3\x00"
+_PACK_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DEFAULT_WA_SHARED_DOMAIN = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared"
 _DEFAULT_HOME_DOMAIN = "HomeDomain"
 _DEFAULT_ADDRESSBOOK_REL_PATH = "Library/AddressBook/AddressBook.sqlitedb"
@@ -393,7 +395,9 @@ def save_reparse_snapshot(
                         new_chunk_entries[expected_hash] = (offset, length)
 
             if new_chunk_entries:
-                safe_pack_name = snapshot_id.replace("/", "_")
+                stem = _PACK_SAFE_RE.sub("_", snapshot_id).strip("._-")[:48] or "snapshot"
+                sid_hash = hashlib.sha256(snapshot_id.encode("utf-8")).hexdigest()[:12]
+                safe_pack_name = f"{stem}-{sid_hash}"
                 pack_rel: str | None = f"packs/{safe_pack_name}.pack"
                 pack_path = snapshots_dir / pack_rel
                 tmp_pack = packs_dir / f"{safe_pack_name}.pack.tmp"

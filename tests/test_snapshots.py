@@ -582,6 +582,31 @@ class SnapshotArchiveTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(mgr2.status()["phase"], "done")
 
+    def test_pack_filename_collision_and_path_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = root / "vault"
+            init_vault_db(vault_dir)
+            manifest_db = root / "Manifest.db"
+            _make_manifest_db(manifest_db)
+
+            chat_a = root / "chat_a.sqlite"
+            chat_b = root / "chat_b.sqlite"
+            chat_c = root / "chat_c.sqlite"
+            _make_chat_db(chat_a, message_count=10)
+            _make_chat_db(chat_b, message_count=12)
+            _make_chat_db(chat_c, message_count=14)
+
+            s1 = save_reparse_snapshot(vault_dir, source_id="a/b", manifest_db_path=manifest_db, chat_db_path=chat_a)
+            s2 = save_reparse_snapshot(vault_dir, source_id="a_b", manifest_db_path=manifest_db, chat_db_path=chat_b)
+            s3 = save_reparse_snapshot(vault_dir, source_id="../escape:1", manifest_db_path=manifest_db, chat_db_path=chat_c)
+
+            packs_dir = (vault_dir / "snapshots" / "packs").resolve()
+            pack_rels = [s["pack_rel"] for s in (s1, s2, s3)]
+            self.assertEqual(len(set(pack_rels)), 3)
+            for rel in pack_rels:
+                self.assertTrue((vault_dir / "snapshots" / rel).resolve().is_relative_to(packs_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
