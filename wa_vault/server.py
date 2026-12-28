@@ -25,7 +25,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 from wa_vault.crypto import (
     WrongPasswordError,
     chmod_private,
-    discover_local_backups,
     read_backup_metadata,
 )
 from wa_vault.desktop_sync import (
@@ -1112,7 +1111,6 @@ def _make_handler(app: VaultApp):
                     {
                         "vault_account_phone": None,
                         "sources": [],
-                        "discovered_local": discover_local_backups(),
                         "needs_location": vdir is None,
                     }
                 )
@@ -1200,7 +1198,6 @@ def _make_handler(app: VaultApp):
                 {
                     "vault_account_phone": format_phone_from_jid(vault_acct_jid),
                     "sources": sources,
-                    "discovered_local": discover_local_backups(),
                 }
             )
 

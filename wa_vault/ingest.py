@@ -1661,11 +1661,8 @@ def ingest_from_decrypted_files(
                         backup_account_jid=incoming_account,
                     )
 
-            backup_fingerprint = (
-                f"{device_udid}:{snapshot_date}"
-                if (device_udid and snapshot_date)
-                else f"{source_uri}:{snapshot_date or ''}"
-            )
+            norm_uri = _normalize_watch_uri(source_uri)
+            backup_fingerprint = _backup_fingerprint(device_udid, snapshot_date, norm_uri)
             vconn.execute(
                 """
                 INSERT INTO sources (
@@ -1690,7 +1687,7 @@ def ingest_from_decrypted_files(
                     source_id,
                     label,
                     source_type,
-                    source_uri,
+                    norm_uri,
                     is_encrypted,
                     device_name,
                     device_udid,
@@ -1709,7 +1706,7 @@ def ingest_from_decrypted_files(
                     ON CONFLICT(uri) DO UPDATE SET
                         label = COALESCE(excluded.label, watch_paths.label)
                     """,
-                    (source_uri, label, now_iso),
+                    (norm_uri, label, now_iso),
                 )
             _persist_lid_mappings(vconn, lid_to_pn)
 
@@ -4253,6 +4250,60 @@ def _normalize_watch_uri(uri: str) -> str:
         return uri.rstrip("/")
 
 
+def _backup_fingerprint(
+    device_udid: str | None,
+    snapshot_date: str | None,
+    norm_uri: str,
+) -> str:
+    return (
+        f"{device_udid}:{snapshot_date}"
+        if (device_udid and snapshot_date)
+        else f"{norm_uri}:{snapshot_date or ''}"
+    )
+
+
+def _parse_iso_to_backup_ts(raw_val: Any) -> str | None:
+    if not raw_val:
+        return None
+    if isinstance(raw_val, dt.datetime):
+        return format_backup_timestamp(raw_val)
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    try:
+        iso_norm = f"{s[:-1]}+00:00" if s.endswith("Z") else s
+        return format_backup_timestamp(dt.datetime.fromisoformat(iso_norm))
+    except ValueError:
+        return format_backup_timestamp(s)
+
+
+def _classify_snapshot_state(raw_state: Any, raw_date: Any = None) -> dict[str, Any]:
+    state = raw_state.strip() if isinstance(raw_state, str) else ""
+    if state and state.lower() != "finished":
+        return {
+            "in_progress": True,
+            "snapshot_state": state,
+            "in_progress_date": _parse_iso_to_backup_ts(raw_date),
+        }
+    return {
+        "in_progress": False,
+        "snapshot_state": state or None,
+        "in_progress_date": None,
+    }
+
+
+def _extract_status_fields(status_bytes: bytes | None) -> dict[str, Any]:
+    if not status_bytes:
+        return _classify_snapshot_state(None, None)
+    try:
+        loaded = plistlib.loads(status_bytes)
+    except Exception:
+        return _classify_snapshot_state(None, None)
+    if not isinstance(loaded, dict):
+        return _classify_snapshot_state(None, None)
+    return _classify_snapshot_state(loaded.get("SnapshotState"), loaded.get("Date"))
+
+
 def _extract_backup_info_fields(
     manifest_bytes: bytes | None,
     info_bytes: bytes | None,
@@ -4300,22 +4351,76 @@ def _inspect_local_backup_dir(bdir: Path) -> dict[str, Any]:
         "device_name": meta.get("device_name"),
         "device_udid": None,
         "snapshot_date": meta.get("last_backup_date"),
+        "in_progress": False,
+        "snapshot_state": None,
+        "in_progress_date": None,
         "error": meta.get("error"),
     }
     manifest_p = bdir / "Manifest.plist"
     info_p = bdir / "Info.plist"
+    status_p = bdir / "Status.plist"
     try:
         m_bytes = manifest_p.read_bytes() if manifest_p.is_file() else None
         i_bytes = info_p.read_bytes() if info_p.is_file() else None
+        s_bytes = status_p.read_bytes() if status_p.is_file() else None
         parsed = _extract_backup_info_fields(m_bytes, i_bytes)
         for k in ("is_encrypted", "device_name", "device_udid", "snapshot_date"):
             if parsed.get(k) is not None and out.get(k) is None:
                 out[k] = parsed[k]
+        out.update(_extract_status_fields(s_bytes))
     except PermissionError:
         out["error"] = "Permission denied"
     except Exception as exc:
         out["error"] = out.get("error") or str(exc)
     return out
+
+
+_SSH_INSPECT_SCRIPT = (
+    "import json,os,plistlib,sys\n"
+    "d=sys.argv[1]\n"
+    "out={'is_encrypted':None,'device_name':None,'device_udid':None,"
+    "'snapshot_date_iso':None,'info_exists':False,'info_error':None,"
+    "'snapshot_state':None,'status_date_iso':None,'manifest_error':None}\n"
+    "def iso(v):\n"
+    " return v.isoformat() if hasattr(v,'isoformat') else (str(v) if v else None)\n"
+    "mp=os.path.join(d,'Manifest.plist')\n"
+    "m={}\n"
+    "try:\n"
+    " with open(mp,'rb') as f: m=plistlib.load(f)\n"
+    " if not isinstance(m,dict): raise ValueError('Manifest.plist is not a dict')\n"
+    " out['is_encrypted']=bool(m.get('IsEncrypted'))\n"
+    "except Exception as e:\n"
+    " out['manifest_error']=str(e)\n"
+    " print(json.dumps(out)); sys.exit(0)\n"
+    "ld=m.get('Lockdown')\n"
+    "ld_udid=ld.get('UniqueDeviceID') if isinstance(ld,dict) else None\n"
+    "ip=os.path.join(d,'Info.plist')\n"
+    "if os.path.exists(ip):\n"
+    " out['info_exists']=True\n"
+    " try:\n"
+    "  with open(ip,'rb') as f: info=plistlib.load(f)\n"
+    "  if not isinstance(info,dict): raise ValueError('Info.plist is not a dict')\n"
+    "  dn=info.get('Device Name')\n"
+    "  if dn: out['device_name']=str(dn).strip() or None\n"
+    "  u=info.get('Unique Identifier') or ld_udid\n"
+    "  if u: out['device_udid']=str(u).strip() or None\n"
+    "  out['snapshot_date_iso']=iso(info.get('Last Backup Date'))\n"
+    " except Exception as e:\n"
+    "  out['info_error']=str(e)\n"
+    "elif ld_udid:\n"
+    " out['device_udid']=str(ld_udid).strip() or None\n"
+    "sp=os.path.join(d,'Status.plist')\n"
+    "if os.path.exists(sp):\n"
+    " try:\n"
+    "  with open(sp,'rb') as f: st=plistlib.load(f)\n"
+    "  if isinstance(st,dict):\n"
+    "   ss=st.get('SnapshotState')\n"
+    "   out['snapshot_state']=ss.strip() if isinstance(ss,str) and ss.strip() else None\n"
+    "   out['status_date_iso']=iso(st.get('Date'))\n"
+    " except Exception:\n"
+    "  pass\n"
+    "print(json.dumps(out))\n"
+)
 
 
 def _inspect_ssh_backup_uri(uri: str) -> dict[str, Any]:
@@ -4324,33 +4429,36 @@ def _inspect_ssh_backup_uri(uri: str) -> dict[str, Any]:
     remote_dir = unquote(parsed.path).rstrip("/")
     if not host or not remote_dir:
         return {"error": f"Invalid SSH backup URI: {uri!r}"}
-    m_path = shlex.quote(f"{remote_dir}/Manifest.plist")
-    i_path = shlex.quote(f"{remote_dir}/Info.plist")
-    base_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host]
+    remote_cmd = f"python3 -c {shlex.quote(_SSH_INSPECT_SCRIPT)} {shlex.quote(remote_dir)}"
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote_cmd]
     try:
-        m_res = subprocess.run(
-            [*base_cmd, f"cat -- {m_path}"],
-            capture_output=True,
-            timeout=8,
-        )
+        res = subprocess.run(cmd, capture_output=True, timeout=15)
     except Exception as exc:
         return {"error": str(exc)}
-    if m_res.returncode != 0 or not m_res.stdout:
-        err = m_res.stderr.decode("utf-8", errors="replace").strip() if m_res.stderr else ""
-        return {"error": err or f"Unreachable ({m_res.returncode})"}
-
-    i_bytes: bytes | None = None
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip() if res.stderr else ""
+        return {"error": err or f"Unreachable ({res.returncode})"}
+    if not res.stdout:
+        return {"error": "Empty response from remote backup inspection"}
     try:
-        i_res = subprocess.run(
-            [*base_cmd, f"cat -- {i_path}"],
-            capture_output=True,
-            timeout=8,
-        )
-        if i_res.returncode == 0 and i_res.stdout:
-            i_bytes = i_res.stdout
-    except Exception:
-        pass
-    return _extract_backup_info_fields(m_res.stdout, i_bytes)
+        data = json.loads(res.stdout.decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return {"error": f"Invalid inspection response: {exc}"}
+    if not isinstance(data, dict):
+        return {"error": "Invalid inspection response format"}
+    if data.get("manifest_error"):
+        return {"error": str(data["manifest_error"])}
+    if data.get("info_error"):
+        return {"error": f"Info.plist error: {data['info_error']}"}
+
+    status_fields = _classify_snapshot_state(data.get("snapshot_state"), data.get("status_date_iso"))
+    return {
+        "is_encrypted": data.get("is_encrypted"),
+        "device_name": data.get("device_name"),
+        "device_udid": data.get("device_udid"),
+        "snapshot_date": _parse_iso_to_backup_ts(data.get("snapshot_date_iso")),
+        **status_fields,
+    }
 
 
 def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
@@ -4408,6 +4516,9 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
             "device_udid": meta.get("device_udid"),
             "snapshot_date": snap_date,
             "is_encrypted": meta.get("is_encrypted"),
+            "in_progress": bool(meta.get("in_progress")),
+            "snapshot_state": meta.get("snapshot_state"),
+            "in_progress_date": meta.get("in_progress_date"),
             "error": meta.get("error"),
         }
 
@@ -4438,6 +4549,9 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
                 "device_udid": meta.get("device_udid"),
                 "snapshot_date": snap_date,
                 "is_encrypted": meta.get("is_encrypted"),
+                "in_progress": bool(meta.get("in_progress")),
+                "snapshot_state": meta.get("snapshot_state"),
+                "in_progress_date": meta.get("in_progress_date"),
                 "error": meta.get("error"),
             }
             continue
@@ -4494,6 +4608,9 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
     unimported_count = 0
     for cand in candidates.values():
         err = cand.pop("error", None)
+        in_progress = bool(cand.pop("in_progress", False))
+        snapshot_state = cand.pop("snapshot_state", None)
+        in_progress_date = cand.pop("in_progress_date", None)
         if err:
             entry = {**cand, "status": "offline", "source_id": None, "error": err}
             backups.append(entry)
@@ -4502,14 +4619,50 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
         udid = cand.get("device_udid")
         snap_date = cand.get("snapshot_date")
         norm = cand["uri"]
-        fp = f"{udid}:{snap_date}" if (udid and snap_date) else f"{norm}:{snap_date or ''}"
+        fp = _backup_fingerprint(udid, snap_date, norm)
+
+        if in_progress:
+            matched_sid = None
+            for s in norm_sources:
+                if (udid and s["device_udid"] == udid) or (s["norm_uri"] == norm):
+                    matched_sid = s["source_id"]
+                    break
+            backups.append(
+                {
+                    **cand,
+                    "status": "in_progress",
+                    "source_id": matched_sid,
+                    "in_progress": True,
+                    "snapshot_state": snapshot_state,
+                    "in_progress_date": in_progress_date,
+                }
+            )
+            continue
+
+        if not snap_date:
+            missing_date_sid = None
+            for s in norm_sources:
+                if ((udid and s["device_udid"] == udid) or (s["norm_uri"] == norm)) and s["snapshot_date"]:
+                    missing_date_sid = s["source_id"]
+                    break
+            if missing_date_sid is not None:
+                backups.append(
+                    {
+                        **cand,
+                        "status": "offline",
+                        "source_id": missing_date_sid,
+                        "error": "Backup timestamp missing in Info.plist",
+                    }
+                )
+                continue
 
         matched_imported = None
         for s in norm_sources:
             if (
                 (udid and snap_date and s["device_udid"] == udid and s["snapshot_date"] == snap_date)
-                or (s["norm_uri"] == norm and s["snapshot_date"] == snap_date)
-                or (fp and s["backup_fingerprint"] == fp)
+                or (snap_date and s["norm_uri"] == norm and s["snapshot_date"] == snap_date)
+                or (snap_date and fp and s["backup_fingerprint"] == fp)
+                or (not snap_date and s["norm_uri"] == norm and not s["snapshot_date"])
             ):
                 matched_imported = s["source_id"]
                 break
@@ -4519,12 +4672,13 @@ def check_watched_backups(vault_dir: Path) -> dict[str, Any]:
             matched_sid = matched_imported
         else:
             matched_updated = None
-            for s in norm_sources:
-                if (udid and s["device_udid"] == udid and snap_date != s["snapshot_date"]) or (
-                    s["norm_uri"] == norm and snap_date != s["snapshot_date"]
-                ):
-                    matched_updated = s["source_id"]
-                    break
+            if snap_date:
+                for s in norm_sources:
+                    if (
+                        (udid and s["device_udid"] == udid) or (s["norm_uri"] == norm)
+                    ) and snap_date != s["snapshot_date"]:
+                        matched_updated = s["source_id"]
+                        break
             if matched_updated is not None:
                 status = "updated_backup"
                 matched_sid = matched_updated

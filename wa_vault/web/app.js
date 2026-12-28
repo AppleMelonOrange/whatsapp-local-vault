@@ -137,6 +137,7 @@
     latestSnapshotDate: null,
     snapshotCount: 0,
     sourcesCache: [],
+    lastBackupCheck: null,
     bulkImportTargetJids: [],
     bulkImportScope: "chats",
     bannerDismissed: false,
@@ -258,6 +259,7 @@
       case "new_backup": return { label: "New Backup", cls: "badge-backup-new", action: true };
       case "updated_backup": return { label: "Updated Backup", cls: "badge-backup-updated", action: true };
       case "imported": return { label: "Imported", cls: "badge-backup-imported", action: false };
+      case "in_progress": return { label: "Backup in Progress", cls: "badge-backup-progress", action: false };
       case "offline":
       default:
         return { label: "Offline", cls: "badge-backup-offline", action: false };
@@ -351,7 +353,7 @@
   }
 
   // View switching
-  function switchView(viewName) {
+  function switchView(viewName, opts = {}) {
     state.view = viewName;
     setMobileChatOpen(false);
     $$(".rail-btn[data-view]").forEach((b) => {
@@ -365,7 +367,11 @@
     }
     if (viewName === "sources") {
       loadSources();
-      checkBackups();
+      if (opts.skipBackupCheck && state.lastBackupCheck) {
+        renderWatchedBackups(state.lastBackupCheck);
+      } else {
+        checkBackups();
+      }
       loadDesktopSyncStatus();
     }
     if (viewName === "locations") {
@@ -378,6 +384,30 @@
   });
 
   // Global Backup Check & Startup Banner
+  let backupHighlightTimer = null;
+  function selectBackupForImport(uri, isEncrypted) {
+    if (!uri) return;
+    $("#add-source-uri").value = uri;
+    const rows = $$("#watched-backups-list .disc-row");
+    let matchedRow = null;
+    rows.forEach((row) => {
+      row.classList.remove("disc-row-highlight");
+      if (!matchedRow && (row.dataset.uri || "") === uri) {
+        matchedRow = row;
+      }
+    });
+    if (matchedRow) {
+      matchedRow.classList.add("disc-row-highlight");
+      clearTimeout(backupHighlightTimer);
+      backupHighlightTimer = setTimeout(() => {
+        matchedRow.classList.remove("disc-row-highlight");
+      }, 2400);
+    }
+    $("#add-source-form").scrollIntoView({ behavior: "smooth", block: "center" });
+    const focusEl = isEncrypted ? $("#add-source-password") : $("#add-source-submit");
+    if (focusEl) focusEl.focus({ preventScroll: true });
+  }
+
   function renderWatchedBackups(data) {
     const listEl = $("#watched-backups-list");
     const checkedEl = $("#backups-checked-at");
@@ -395,14 +425,21 @@
       const title = b.device_name || b.name || b.uri || b.path || "iPhone Backup";
       const targetUri = b.uri || b.path || "";
       const subParts = [];
+      if (b.status === "in_progress") {
+        if (b.in_progress_date) subParts.push(`Started: ${fmtSnapshotDateTime(b.in_progress_date)}`);
+        subParts.push("Finder backup is still uploading — finish it, then click Check for New Backups.");
+      } else if (b.status === "offline" && b.error) {
+        subParts.push(b.error);
+      }
       if (b.snapshot_date) subParts.push(`Snapshot: ${fmtSnapshotDateTime(b.snapshot_date)}`);
       if (b.is_encrypted != null) subParts.push(b.is_encrypted ? "Encrypted" : "Unencrypted");
       if (b.device_udid) subParts.push(b.device_udid);
+      const isEncryptedAttr = b.is_encrypted === false ? "false" : "true";
       const btnHtml = meta.action && targetUri
-        ? `<button type="button" class="btn btn-sm btn-primary watched-select-btn" data-uri="${escapeHtml(targetUri)}">Select / Import</button>`
+        ? `<button type="button" class="btn btn-sm btn-primary watched-select-btn" data-uri="${escapeHtml(targetUri)}" data-encrypted="${isEncryptedAttr}">Select / Import</button>`
         : "";
       return `
-        <div class="disc-row">
+        <div class="disc-row" data-uri="${escapeHtml(targetUri)}">
           <div class="disc-info">
             <div class="disc-title-row">
               <strong>${escapeHtml(title)}</strong>
@@ -417,9 +454,7 @@
 
     listEl.querySelectorAll(".watched-select-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $("#add-source-uri").value = btn.dataset.uri || "";
-        $("#add-source-form").scrollIntoView({ behavior: "smooth", block: "center" });
-        $("#add-source-password").focus();
+        selectBackupForImport(btn.dataset.uri || "", btn.dataset.encrypted !== "false");
       });
     });
   }
@@ -427,6 +462,7 @@
   async function checkBackups(showFeedback = false) {
     try {
       const data = await api("/api/backups/check");
+      state.lastBackupCheck = data;
       const unimported = Number(data.unimported_count || 0);
       const badge = $("#backups-badge");
       if (unimported > 0) {
@@ -437,11 +473,20 @@
       }
 
       const banner = $("#new-backup-banner");
+      const openBtn = $("#new-backup-open-btn");
+      const backups = data.backups || [];
+      const pendingList = backups
+        .filter((b) => b.status === "new_backup" || b.status === "updated_backup")
+        .sort((a, b) => String(b.snapshot_date || "").localeCompare(String(a.snapshot_date || "")));
+      const pending = pendingList[0] || null;
+      if (openBtn) {
+        openBtn.dataset.uri = pending ? (pending.uri || "") : "";
+        openBtn.dataset.encrypted = pending && pending.is_encrypted === false ? "false" : "true";
+      }
       if (unimported > 0 && !state.bannerDismissed) {
-        const backups = data.backups || [];
-        const pending = backups.find((b) => b.status === "new_backup" || b.status === "updated_backup") || backups[0];
-        const dev = pending?.device_name || pending?.name || "iPhone Backup";
-        const dt = pending?.snapshot_date ? ` (${fmtSnapshotDateTime(pending.snapshot_date)})` : "";
+        const ref = pending || backups[0];
+        const dev = ref?.device_name || ref?.name || "iPhone Backup";
+        const dt = ref?.snapshot_date ? ` (${fmtSnapshotDateTime(ref.snapshot_date)})` : "";
         $("#new-backup-text").textContent = unimported === 1
           ? `New un-imported backup found: ${dev}${dt}`
           : `${unimported} un-imported backups found — latest: ${dev}${dt}`;
@@ -461,7 +506,21 @@
   }
 
   $("#new-backup-open-btn").addEventListener("click", () => {
-    switchView("sources");
+    const btn = $("#new-backup-open-btn");
+    const targetUri = btn.dataset.uri || "";
+    const cachedBackups = state.lastBackupCheck?.backups || [];
+    const matched = targetUri
+      ? cachedBackups.find(
+          (b) => (b.uri || "") === targetUri && (b.status === "new_backup" || b.status === "updated_backup")
+        )
+      : null;
+    state.bannerDismissed = true;
+    $("#new-backup-banner").classList.add("hidden");
+    switchView("sources", { skipBackupCheck: true });
+    if (matched) {
+      selectBackupForImport(targetUri, matched.is_encrypted !== false);
+      showToast("Path filled below — enter backup password (if encrypted) and click Add & Import Backup.");
+    }
   });
   $("#new-backup-dismiss-btn").addEventListener("click", () => {
     state.bannerDismissed = true;
@@ -2764,6 +2823,7 @@
       $("#add-source-uri").value = "";
       state.allChats = [];
       state.sourcesCache = [];
+      state.bannerDismissed = false;
       if (res.import_job) {
         renderImportStatus(res.import_job);
         if (res.import_job.started || res.import_job.running) {
@@ -2908,6 +2968,7 @@
     state.storageByJid = new Map();
     state.selectedStorageJids.clear();
     state.sourcesCache = [];
+    state.lastBackupCheck = null;
     state.latestSnapshotDate = null;
     state.snapshotCount = 0;
     state.bannerDismissed = false;

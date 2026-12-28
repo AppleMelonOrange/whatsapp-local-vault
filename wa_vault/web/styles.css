@@ -542,6 +542,7 @@ code {
 .badge-backup-new { background: var(--warn-bg); color: var(--warn); }
 .badge-backup-updated { background: var(--accent-soft); color: var(--accent); }
 .badge-backup-imported { background: var(--ok-bg); color: var(--ok); }
+.badge-backup-progress { background: var(--info-bg); color: var(--info); }
 .badge-backup-offline { background: var(--bg-input); color: var(--text-muted); }
 
 /* Conversation Pane */
@@ -1868,9 +1869,15 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 0;
+  padding: 8px 6px;
   border-bottom: 1px solid var(--border);
+  border-radius: 6px;
+  transition: background-color 0.25s ease, box-shadow 0.25s ease;
   flex-wrap: wrap;
+}
+.disc-row-highlight {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .disc-row:last-child { border-bottom: none; }
 .disc-info {
