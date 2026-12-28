@@ -243,11 +243,44 @@ class PackagingAndWebDomTests(unittest.TestCase):
         loading_idx = open_chat_src.index("renderChatLoadingState(jid)")
         fetch_idx = open_chat_src.index("await api(")
         self.assertLess(loading_idx, fetch_idx)
-        self.assertIn("chatAbortController", open_chat_src)
+        self.assertNotIn("chatAbortController", js)
+        self.assertNotIn("infoAbortController", js)
         self.assertIn("seq !== chatLoadSeq || state.activeChatJid !== jid", open_chat_src)
+        api_start = js.index("async function api(")
+        api_end = js.index("function extractDomain(")
+        api_src = js[api_start:api_end]
+        self.assertIn('err.name === "TypeError"', api_src)
+        self.assertIn("isGet", api_src)
         self.assertIn("chat-loading-state", js)
         self.assertIn(".chat-loading-state", css)
         self.assertIn(".loading-spinner", css)
+
+    def test_server_handles_reset_keepalive_socket_cleanly(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = root / "vault"
+            vault.mkdir()
+            srv = create_server(vault, host="127.0.0.1", port=0, registry_path=root / "loc.json")
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Open a TCP socket and immediately RST it via SO_LINGER(1, 0).
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+                sock.sendall(b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                sock.recv(4096)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                sock.close()
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(payload.get("ok"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

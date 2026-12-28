@@ -509,6 +509,13 @@ class VaultApp:
 def _make_handler(app: VaultApp):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         def log_message(self, format: str, *args) -> None:
             # Never log request bodies (passwords) or noisy static polling.
@@ -587,7 +594,8 @@ def _make_handler(app: VaultApp):
                         break
                     try:
                         self.wfile.write(chunk)
-                    except BrokenPipeError:
+                    except (BrokenPipeError, ConnectionResetError):
+                        self.close_connection = True
                         break
                     remaining -= len(chunk)
 
