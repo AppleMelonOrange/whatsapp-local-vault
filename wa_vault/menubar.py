@@ -11,6 +11,7 @@ import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from wa_vault.desktop_sync import launch_whatsapp_desktop
 from wa_vault.locations import default_registry_path
 from wa_vault.server import create_server, discover_network_ips
 from wa_vault.settings import (
@@ -186,6 +187,7 @@ def run_macos_menubar(
     controller: DesktopServerController,
     *,
     open_browser: bool = True,
+    launch_whatsapp: bool = True,
 ) -> None:
     """Launch the macOS menu-bar status item and run NSApplication event loop."""
     if sys.platform != "darwin":
@@ -259,6 +261,13 @@ def run_macos_menubar(
             AppKit.NSApplication.sharedApplication().terminate_(None)
 
     controller.start()
+    if launch_whatsapp:
+        threading.Thread(
+            target=launch_whatsapp_desktop,
+            kwargs={"background": True},
+            daemon=True,
+            name="launch-whatsapp-desktop",
+        ).start()
 
     ns_app = AppKit.NSApplication.sharedApplication()
     ns_app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)

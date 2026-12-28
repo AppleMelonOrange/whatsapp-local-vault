@@ -8,6 +8,7 @@ import hashlib
 import json
 import plistlib
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -15,13 +16,17 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import wa_vault.desktop_sync as desktop_sync_mod
 from wa_vault.desktop_sync import (
+    WHATSAPP_DESKTOP_BUNDLE_ID,
     DesktopSyncManager,
     desktop_fingerprint,
     discover_whatsapp_desktop,
     ingest_from_desktop,
+    launch_whatsapp_desktop,
     snapshot_desktop_dbs,
     trim_caught_up_overlay,
 )
@@ -1142,6 +1147,73 @@ class DesktopSyncLayeredTests(unittest.TestCase):
         handler = js_txt[start : start + 1000]
         self.assertIn("loadSidebarChats()", handler)
         self.assertIn("refreshStatus()", handler)
+
+    def test_launch_whatsapp_desktop_commands_and_guards(self) -> None:
+        calls: list[list[str]] = []
+
+        def ok_runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            self.assertFalse(kwargs.get("check"))
+            self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
+            self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+            self.assertEqual(kwargs.get("timeout"), 5)
+            return SimpleNamespace(returncode=0)
+
+        with mock.patch.object(desktop_sync_mod.sys, "platform", "darwin"):
+            self.assertTrue(launch_whatsapp_desktop(background=True, runner=ok_runner))
+            self.assertTrue(launch_whatsapp_desktop(background=False, runner=ok_runner))
+            self.assertEqual(
+                calls,
+                [
+                    ["/usr/bin/open", "-g", "-b", WHATSAPP_DESKTOP_BUNDLE_ID],
+                    ["/usr/bin/open", "-b", WHATSAPP_DESKTOP_BUNDLE_ID],
+                ],
+            )
+            self.assertFalse(
+                launch_whatsapp_desktop(
+                    runner=lambda *a, **kw: SimpleNamespace(returncode=1)
+                )
+            )
+
+            def raise_oserror(*_a, **_kw):
+                raise OSError("missing open")
+
+            def raise_timeout(*_a, **_kw):
+                raise subprocess.TimeoutExpired(cmd="open", timeout=5)
+
+            self.assertFalse(launch_whatsapp_desktop(runner=raise_oserror))
+            self.assertFalse(launch_whatsapp_desktop(runner=raise_timeout))
+
+        non_darwin_calls: list[list[str]] = []
+        with mock.patch.object(desktop_sync_mod.sys, "platform", "linux"):
+            self.assertFalse(
+                launch_whatsapp_desktop(
+                    runner=lambda cmd, **_kw: non_darwin_calls.append(list(cmd))
+                )
+            )
+        self.assertEqual(non_darwin_calls, [])
+
+    def test_desktop_controller_start_does_not_launch_whatsapp_desktop(self) -> None:
+        from wa_vault.menubar import DesktopServerController
+        from wa_vault.settings import AppSettings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = root / "vault"
+            vault.mkdir()
+            settings = AppSettings(root / "settings.json")
+            settings.update(bind_mode="local", port=0)
+            ctrl = DesktopServerController(
+                settings=settings,
+                registry_path=root / "locations.json",
+                vault_dir=vault,
+            )
+            with mock.patch("wa_vault.menubar.launch_whatsapp_desktop") as mock_launch:
+                ctrl.start()
+                try:
+                    mock_launch.assert_not_called()
+                finally:
+                    ctrl.stop()
 
 
 if __name__ == "__main__":

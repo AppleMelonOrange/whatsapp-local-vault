@@ -8,6 +8,8 @@ import datetime as dt
 import hashlib
 import plistlib
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -33,11 +35,38 @@ from wa_vault.layered import (
 from wa_vault.schema import connect_vault
 
 DESKTOP_GROUP_CONTAINER_NAME = "group.net.whatsapp.WhatsApp.shared"
+WHATSAPP_DESKTOP_BUNDLE_ID = "net.whatsapp.WhatsApp"
 _SNAPSHOT_DBS = ("ChatStorage.sqlite", "ContactsV2.sqlite", "LID.sqlite")
 _SQLITE_SIDECARS = ("", "-wal", "-shm")
 DEFAULT_SYNC_INTERVAL_S = 30
 MIN_SYNC_INTERVAL_S = 10
 MAX_SYNC_INTERVAL_S = 3600
+
+
+def launch_whatsapp_desktop(
+    *,
+    background: bool = True,
+    bundle_id: str = WHATSAPP_DESKTOP_BUNDLE_ID,
+    runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Start macOS WhatsApp Desktop by bundle ID; safe no-op if already running or missing."""
+    if sys.platform != "darwin":
+        return False
+    # Use -b because Mac App Store WhatsApp installs as /Applications/\u200eWhatsApp.app
+    # (leading invisible LRM); -g keeps it in the background without stealing focus.
+    cmd = ["/usr/bin/open", "-g", "-b", bundle_id] if background else ["/usr/bin/open", "-b", bundle_id]
+    run = runner or subprocess.run
+    try:
+        result = run(
+            cmd,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return getattr(result, "returncode", 1) == 0
 
 
 def default_desktop_container_dir() -> Path:

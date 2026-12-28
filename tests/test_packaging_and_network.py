@@ -234,6 +234,21 @@ class PackagingAndWebDomTests(unittest.TestCase):
         missing = sorted(js_id_selectors - html_ids)
         self.assertEqual(missing, [], f"Missing IDs in index.html: {missing}")
 
+    def test_open_chat_shows_loading_and_guards_stale_requests(self) -> None:
+        js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+        start = js.index("async function openChat(")
+        end = js.index("function createWaSvgIcon(")
+        open_chat_src = js[start:end]
+        loading_idx = open_chat_src.index("renderChatLoadingState(jid)")
+        fetch_idx = open_chat_src.index("await api(")
+        self.assertLess(loading_idx, fetch_idx)
+        self.assertIn("chatAbortController", open_chat_src)
+        self.assertIn("seq !== chatLoadSeq || state.activeChatJid !== jid", open_chat_src)
+        self.assertIn("chat-loading-state", js)
+        self.assertIn(".chat-loading-state", css)
+        self.assertIn(".loading-spinner", css)
+
 
 if __name__ == "__main__":
     unittest.main()

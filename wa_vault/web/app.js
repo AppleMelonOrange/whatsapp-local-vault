@@ -720,8 +720,81 @@
   });
 
   // Conversation reader
+  let chatLoadSeq = 0;
+  let chatAbortController = null;
+  let infoLoadSeq = 0;
+  let infoAbortController = null;
+  let inchatDebounce = null;
+
+  function findCachedChatMeta(jid) {
+    return (
+      state.allChats.find((c) => c.chat_jid === jid) ||
+      state.chats.find((c) => c.chat_jid === jid) ||
+      null
+    );
+  }
+
+  function loadingMarkup(label) {
+    return `<div class="chat-loading-state" role="status" aria-live="polite"><span class="loading-spinner" aria-hidden="true"></span><span>${escapeHtml(label)}</span></div>`;
+  }
+
+  function renderChatLoadingState(jid) {
+    $("#conversation-empty").classList.add("hidden");
+    $("#conversation-active").classList.remove("hidden");
+
+    state.activeChat = null;
+    state.messages = [];
+    state.hasMoreBefore = false;
+    state.hasMoreAfter = false;
+
+    $("#load-older-btn").classList.add("hidden");
+    $("#load-newer-btn").classList.add("hidden");
+    $("#scroll-bottom-btn").classList.add("hidden");
+    const waActions = $("#conv-wa-actions");
+    waActions.innerHTML = "";
+    waActions.classList.add("hidden");
+    $("#conv-footer")?.classList.add("hidden");
+
+    const meta = findCachedChatMeta(jid);
+    const av = $("#conv-avatar");
+    av.style.background = colorFor(jid);
+    const badge = $("#conv-status-badge");
+    if (meta) {
+      av.innerHTML = avatarInnerHtml(meta.avatar_sha256, meta.display_name);
+      $("#conv-title").textContent = meta.display_name;
+      const status = meta.storage_status || "text_only";
+      badge.className = `badge badge-${status}`;
+      badge.textContent = storageStatusLabel(status);
+    } else {
+      av.innerHTML = escapeHtml(initials(jid));
+      $("#conv-title").textContent = "Loading…";
+      badge.className = "badge";
+      badge.textContent = "";
+    }
+    $("#conv-subtitle").textContent = "Loading messages…";
+
+    $("#messages-list").innerHTML = loadingMarkup("Loading messages…");
+    $("#messages-scroll").scrollTop = 0;
+
+    if (state.infoOpen) {
+      $("#info-drawer-back").classList.add("hidden");
+      $("#info-drawer-body").innerHTML = loadingMarkup("Loading…");
+    }
+  }
+
   async function openChat(jid, opts = {}) {
+    clearTimeout(inchatDebounce);
     const isNewChat = state.activeChatJid !== jid;
+    const seq = ++chatLoadSeq;
+    if (chatAbortController) chatAbortController.abort();
+    const controller = new AbortController();
+    chatAbortController = controller;
+    if (isNewChat) {
+      if (infoAbortController) infoAbortController.abort();
+      infoAbortController = null;
+      infoLoadSeq++;
+    }
+
     state.activeChatJid = jid;
     if (isNewChat) state.infoView = "main";
     switchView("chats");
@@ -731,10 +804,34 @@
       n.classList.toggle("active", n.dataset.jid === jid);
     });
 
+    const showLoading = isNewChat || !state.activeChat || !opts.aroundStanzaId;
+    if (showLoading) {
+      renderChatLoadingState(jid);
+    }
+
     const params = new URLSearchParams({ limit: "100" });
     if (opts.aroundStanzaId) params.set("around_stanza_id", opts.aroundStanzaId);
 
-    const data = await api(`/api/chats/${encodeURIComponent(jid)}/messages?${params}`);
+    let data;
+    try {
+      data = await api(`/api/chats/${encodeURIComponent(jid)}/messages?${params}`, {
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== chatLoadSeq || state.activeChatJid !== jid) {
+        return;
+      }
+      if (!isNewChat && opts.aroundStanzaId) {
+        throw err;
+      }
+      $("#messages-list").innerHTML =
+        `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load messages: ${escapeHtml(err.message || "Request failed")}</div>`;
+      return;
+    }
+
+    if (seq !== chatLoadSeq || state.activeChatJid !== jid) return;
+    if (chatAbortController === controller) chatAbortController = null;
+
     state.activeChat = data.chat;
     state.messages = data.messages || [];
     state.hasMoreBefore = !!data.has_more_before;
@@ -1201,10 +1298,13 @@
 
   $("#load-older-btn").addEventListener("click", async () => {
     if (!state.activeChatJid || !state.messages.length) return;
+    const reqJid = state.activeChatJid;
+    const reqSeq = chatLoadSeq;
     const scrollEl = $("#messages-scroll");
     const prevHeight = scrollEl.scrollHeight;
     const firstId = state.messages[0].id;
-    const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/messages?before_id=${firstId}&limit=100`);
+    const data = await api(`/api/chats/${encodeURIComponent(reqJid)}/messages?before_id=${firstId}&limit=100`);
+    if (state.activeChatJid !== reqJid || chatLoadSeq !== reqSeq) return;
     state.messages = [...(data.messages || []), ...state.messages];
     state.hasMoreBefore = !!data.has_more_before;
     renderMessages();
@@ -1213,8 +1313,11 @@
 
   $("#load-newer-btn").addEventListener("click", async () => {
     if (!state.activeChatJid || !state.messages.length) return;
+    const reqJid = state.activeChatJid;
+    const reqSeq = chatLoadSeq;
     const lastId = state.messages[state.messages.length - 1].id;
-    const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/messages?after_id=${lastId}&limit=100`);
+    const data = await api(`/api/chats/${encodeURIComponent(reqJid)}/messages?after_id=${lastId}&limit=100`);
+    if (state.activeChatJid !== reqJid || chatLoadSeq !== reqSeq) return;
     state.messages = [...state.messages, ...(data.messages || [])];
     state.hasMoreAfter = !!data.has_more_after;
     renderMessages();
@@ -1230,17 +1333,19 @@
     el.scrollTop = el.scrollHeight;
   });
 
-  let inchatDebounce = null;
   $("#inchat-search").addEventListener("input", (ev) => {
     clearTimeout(inchatDebounce);
     const q = ev.target.value.trim();
+    const reqJid = state.activeChatJid;
+    const reqSeq = chatLoadSeq;
     inchatDebounce = setTimeout(async () => {
-      if (!state.activeChatJid) return;
+      if (!reqJid || state.activeChatJid !== reqJid || chatLoadSeq !== reqSeq) return;
       if (!q) {
-        openChat(state.activeChatJid);
+        openChat(reqJid);
         return;
       }
-      const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/messages?q=${encodeURIComponent(q)}&limit=100`);
+      const data = await api(`/api/chats/${encodeURIComponent(reqJid)}/messages?q=${encodeURIComponent(q)}&limit=100`);
+      if (state.activeChatJid !== reqJid || chatLoadSeq !== reqSeq) return;
       state.messages = data.messages || [];
       state.hasMoreBefore = false;
       state.hasMoreAfter = false;
@@ -1511,14 +1616,44 @@
     if (state.infoView === "media") return openInfoMedia(state.infoMediaTab);
     if (state.infoView === "starred") return openInfoStarred();
 
+    const reqJid = state.activeChatJid;
+    const seq = ++infoLoadSeq;
+    if (infoAbortController) infoAbortController.abort();
+    const controller = new AbortController();
+    infoAbortController = controller;
+
     state.infoView = "main";
     $("#info-drawer-back").classList.add("hidden");
-    const data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/info`);
+    const body = $("#info-drawer-body");
+    body.innerHTML = loadingMarkup("Loading…");
+    let data;
+    try {
+      data = await api(`/api/chats/${encodeURIComponent(reqJid)}/info`, {
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== infoLoadSeq || state.activeChatJid !== reqJid) {
+        return;
+      }
+      body.innerHTML = `<div class="muted small" style="padding:12px 0">${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== infoLoadSeq || state.activeChatJid !== reqJid) return;
+    if (infoAbortController === controller) infoAbortController = null;
     renderInfoOverview(data);
   }
 
   async function openInfoMedia(tab = "media", append = false) {
     if (!state.activeChatJid) return;
+    const reqJid = state.activeChatJid;
+    const seq = ++infoLoadSeq;
+    let controller = null;
+    if (!append) {
+      if (infoAbortController) infoAbortController.abort();
+      controller = new AbortController();
+      infoAbortController = controller;
+    }
+
     state.infoView = "media";
     state.infoMediaTab = tab;
     $("#info-drawer-back").classList.remove("hidden");
@@ -1526,17 +1661,25 @@
     const body = $("#info-drawer-body");
     if (!append) {
       state.infoMediaItems = [];
-      body.innerHTML = `<div class="muted small" style="padding:12px 0">Loading…</div>`;
+      body.innerHTML = loadingMarkup("Loading…");
     }
 
     const offset = append ? state.infoMediaItems.length : 0;
     let data;
     try {
-      data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/media?tab=${encodeURIComponent(tab)}&offset=${offset}&limit=60`);
+      data = await api(
+        `/api/chats/${encodeURIComponent(reqJid)}/media?tab=${encodeURIComponent(tab)}&offset=${offset}&limit=60`,
+        controller ? { signal: controller.signal } : {},
+      );
     } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== infoLoadSeq || state.activeChatJid !== reqJid) {
+        return;
+      }
       body.innerHTML = `<div class="muted small" style="padding:12px 0">${escapeHtml(err.message)}</div>`;
       return;
     }
+    if (seq !== infoLoadSeq || state.activeChatJid !== reqJid) return;
+    if (controller && infoAbortController === controller) infoAbortController = null;
 
     const newItems = data.items || data.messages || [];
     state.infoMediaItems = append ? [...state.infoMediaItems, ...newItems] : newItems;
@@ -1669,23 +1812,40 @@
 
   async function openInfoStarred(append = false) {
     if (!state.activeChatJid) return;
+    const reqJid = state.activeChatJid;
+    const seq = ++infoLoadSeq;
+    let controller = null;
+    if (!append) {
+      if (infoAbortController) infoAbortController.abort();
+      controller = new AbortController();
+      infoAbortController = controller;
+    }
+
     state.infoView = "starred";
     $("#info-drawer-back").classList.remove("hidden");
     $("#info-drawer-title").textContent = "Starred messages";
     const body = $("#info-drawer-body");
     if (!append) {
       state.infoStarredItems = [];
-      body.innerHTML = `<div class="muted small" style="padding:12px 0">Loading…</div>`;
+      body.innerHTML = loadingMarkup("Loading…");
     }
 
     const offset = append ? state.infoStarredItems.length : 0;
     let data;
     try {
-      data = await api(`/api/chats/${encodeURIComponent(state.activeChatJid)}/starred?offset=${offset}&limit=50`);
+      data = await api(
+        `/api/chats/${encodeURIComponent(reqJid)}/starred?offset=${offset}&limit=50`,
+        controller ? { signal: controller.signal } : {},
+      );
     } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== infoLoadSeq || state.activeChatJid !== reqJid) {
+        return;
+      }
       body.innerHTML = `<div class="muted small" style="padding:12px 0">${escapeHtml(err.message)}</div>`;
       return;
     }
+    if (seq !== infoLoadSeq || state.activeChatJid !== reqJid) return;
+    if (controller && infoAbortController === controller) infoAbortController = null;
 
     const newItems = data.items || data.messages || [];
     state.infoStarredItems = append ? [...state.infoStarredItems, ...newItems] : newItems;
