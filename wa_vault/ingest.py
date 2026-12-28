@@ -54,6 +54,11 @@ from wa_vault.proto import (
     extract_template_metadata,
 )
 from wa_vault.schema import connect_vault, init_vault_db
+from wa_vault.snapshots import (
+    list_reparse_snapshots,
+    restore_reparse_snapshot,
+    save_reparse_snapshot,
+)
 
 SYSTEM_MSG_TYPES = (6, 10)
 TEMPLATE_MSG_TYPES = (19, 23, 30)
@@ -3604,6 +3609,7 @@ def ingest_from_backup_uri(
     importer: "ImportManager | None" = None,
     *,
     overlay_dir: Path | None = None,
+    save_snapshot: bool = True,
 ) -> dict[str, Any]:
     """Open an iOS backup (local or ssh://), decrypt metadata DBs in RAM/temp, and ingest."""
     class_keys: dict[int, bytes] | None = None
@@ -3775,6 +3781,29 @@ def ingest_from_backup_uri(
                     overlay_dir=overlay_dir,
                 )
 
+                snap_meta: dict[str, Any] | None = None
+                if save_snapshot:
+                    snap_meta = save_reparse_snapshot(
+                        vault_dir,
+                        source_id=source_id,
+                        label=final_label,
+                        source_uri=_normalize_watch_uri(source_uri),
+                        device_name=device_name,
+                        device_udid=udid,
+                        snapshot_date=snapshot_date,
+                        manifest_db_path=manifest_db_path,
+                        manifest_plist_path=manifest_plist_path,
+                        chat_db_path=extracted["chat"],
+                        contacts_db_path=extracted.get("contacts"),
+                        addressbook_db_path=extracted.get("addressbook"),
+                        lid_db_path=extracted.get("lid"),
+                        ext_chat_db_path=extracted.get("ext_chat"),
+                        shared_plist_path=extracted.get("shared_plist"),
+                        wa_shared_domain=WA_SHARED_DOMAIN,
+                        home_domain=HOME_DOMAIN,
+                        addressbook_rel_path=ADDRESSBOOK_REL_PATH,
+                    )
+
         res: dict[str, Any] = {
             "source_id": source_id,
             "label": final_label,
@@ -3783,6 +3812,8 @@ def ingest_from_backup_uri(
             "snapshot_date": snapshot_date,
             "stats": stats,
         }
+        if snap_meta is not None:
+            res["snapshot"] = snap_meta
         if auto_import_media and importer is not None:
             keys_to_pass = class_keys
             job_res = importer.start(
@@ -3796,6 +3827,77 @@ def ingest_from_backup_uri(
     finally:
         if class_keys is not None:
             class_keys.clear()
+
+
+def reparse_from_snapshot(
+    vault_dir: Path,
+    snapshot_id: str | None = None,
+    *,
+    reparse_all: bool = False,
+    overlay_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Restore archived snapshot(s) into temp dir and re-run ingest_from_decrypted_files."""
+    if not reparse_all and not snapshot_id:
+        raise ValueError("Either snapshot_id or reparse_all=True must be provided.")
+    if reparse_all and snapshot_id:
+        raise ValueError("Specify either snapshot_id or reparse_all=True, not both.")
+
+    snapshots = list_reparse_snapshots(vault_dir)
+    if reparse_all:
+        targets = sorted(
+            snapshots,
+            key=lambda s: (s.get("snapshot_date") or "", s.get("created_at") or ""),
+        )
+    else:
+        assert snapshot_id is not None
+        by_id = {s["snapshot_id"]: s for s in snapshots}
+        if snapshot_id not in by_id:
+            raise FileNotFoundError(f"Snapshot not found: {snapshot_id}")
+        targets = [by_id[snapshot_id]]
+
+    results: list[dict[str, Any]] = []
+    for snap in targets:
+        sid = snap["snapshot_id"]
+        src_uri = str(snap.get("source_uri") or f"snapshot://{sid}")
+        lbl = str(snap.get("label") or snap["source_id"])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            restored = restore_reparse_snapshot(vault_dir, sid, Path(tmpdir))
+            manifest_db = restored.get("manifest_db")
+            manifest_plist = restored.get("manifest_plist")
+            source_type: str | None = None
+            if manifest_db is not None and manifest_plist is None:
+                source_type = "ssh_ios_backup" if src_uri.startswith("ssh://") else "local_ios_backup"
+            stats = ingest_from_decrypted_files(
+                vault_dir=vault_dir,
+                source_id=str(snap["source_id"]),
+                label=lbl,
+                source_uri=src_uri,
+                chat_db_path=restored["chat"],
+                manifest_db_path=manifest_db,
+                manifest_plist_path=manifest_plist,
+                contacts_db_path=restored.get("contacts"),
+                addressbook_db_path=restored.get("addressbook"),
+                lid_db_path=restored.get("lid"),
+                ext_chat_db_path=restored.get("ext_chat"),
+                device_name=snap.get("device_name"),
+                device_udid=snap.get("device_udid"),
+                snapshot_date=snap.get("snapshot_date"),
+                shared_plist_path=restored.get("shared_plist"),
+                source_type=source_type,
+                overlay_dir=overlay_dir,
+            )
+            results.append(
+                {
+                    "snapshot_id": sid,
+                    "source_id": snap["source_id"],
+                    "stats": stats,
+                }
+            )
+    return {
+        "reparse_all": reparse_all,
+        "count": len(results),
+        "results": results,
+    }
 
 
 class ImportManager:

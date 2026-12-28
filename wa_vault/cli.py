@@ -14,12 +14,14 @@ from wa_vault.desktop_sync import ingest_from_desktop
 from wa_vault.ingest import (
     check_watched_backups,
     ingest_from_decrypted_files,
+    reparse_from_snapshot,
     seed_from_existing_vault,
 )
 from wa_vault.locations import default_registry_path
 from wa_vault.menubar import DesktopServerController, run_macos_menubar
 from wa_vault.server import serve
 from wa_vault.settings import AppSettings, default_settings_path
+from wa_vault.snapshots import snapshot_storage_summary
 
 
 def cmd_discover(_args: argparse.Namespace) -> None:
@@ -107,6 +109,21 @@ def cmd_sync_desktop(args: argparse.Namespace) -> None:
     print(json.dumps(stats, indent=2))
 
 
+def cmd_snapshots(args: argparse.Namespace) -> None:
+    vault_dir = Path(args.vault).expanduser().resolve()
+    print(json.dumps(snapshot_storage_summary(vault_dir), indent=2))
+
+
+def cmd_reparse(args: argparse.Namespace) -> None:
+    vault_dir = Path(args.vault).expanduser().resolve()
+    res = reparse_from_snapshot(
+        vault_dir,
+        snapshot_id=args.snapshot_id,
+        reparse_all=bool(args.reparse_all),
+    )
+    print(json.dumps(res, indent=2))
+
+
 def _add_init_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vault", required=True, help="Target vault directory.")
     parser.add_argument("--source-id", default="primary-ios", help="Unique source identifier.")
@@ -178,6 +195,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
     p_sync.add_argument("--account-phone", default=None, help="Optional account phone/JID fallback.")
     p_sync.set_defaults(func=cmd_sync_desktop)
+
+    p_snap = sub.add_parser("snapshots", help="Inspect archived reparse snapshots and storage savings.")
+    p_snap.add_argument("--vault", required=True, help="Vault directory.")
+    p_snap.set_defaults(func=cmd_snapshots)
+
+    p_rep = sub.add_parser("reparse", help="Reparse messages/metadata from archived snapshots.")
+    p_rep.add_argument("--vault", required=True, help="Vault directory.")
+    rep_grp = p_rep.add_mutually_exclusive_group(required=True)
+    rep_grp.add_argument("--snapshot", dest="snapshot_id", help="Snapshot ID to reparse.")
+    rep_grp.add_argument("--all", action="store_true", dest="reparse_all", help="Reparse all snapshots chronologically.")
+    p_rep.set_defaults(func=cmd_reparse)
 
     return parser
 

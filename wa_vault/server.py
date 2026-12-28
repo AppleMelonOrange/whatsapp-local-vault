@@ -66,6 +66,7 @@ from wa_vault.locations import (
     summarize_accounts,
 )
 from wa_vault.schema import connect_vault
+from wa_vault.snapshots import snapshot_storage_summary
 
 def _resolve_web_dir() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
@@ -625,6 +626,8 @@ def _make_handler(app: VaultApp):
                 return self._handle_sources(qs)
             if path == "/api/backups/check":
                 return self._handle_backups_check(qs)
+            if path == "/api/snapshots":
+                return self._handle_snapshots(qs)
             if path == "/api/desktop-sync/status":
                 return self._handle_desktop_sync_status(qs)
             if path == "/api/storage/maintenance":
@@ -980,6 +983,25 @@ def _make_handler(app: VaultApp):
                     }
                 )
             self._send_json(check_watched_backups(vdir))
+
+        def _handle_snapshots(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json(
+                    {
+                        "snapshot_count": 0,
+                        "total_raw_bytes": 0,
+                        "pack_bytes": 0,
+                        "index_bytes": 0,
+                        "total_disk_bytes": 0,
+                        "saved_bytes": 0,
+                        "dedup_pct": 0.0,
+                        "snapshots": [],
+                    }
+                )
+            self._send_json(snapshot_storage_summary(vdir))
 
         def _handle_desktop_sync_status(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)

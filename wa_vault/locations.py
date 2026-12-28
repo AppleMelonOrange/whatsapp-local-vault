@@ -28,6 +28,8 @@ from wa_vault.schema import connect_vault, init_vault_db
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _COPY_CHUNK_SIZE = 1024 * 1024
+VAULT_AUX_DIRS = ("media_cache", "live_desktop", "snapshots")
+VAULT_ALL_DIRS = ("media", *VAULT_AUX_DIRS)
 
 
 class MoveConflictError(ValueError):
@@ -89,7 +91,7 @@ def _remove_vault_artifacts(vault_dir: Path) -> None:
     """Remove only known vault artifacts inside vault_dir, never unrelated files."""
     for db_name in ("vault.sqlite", "vault.sqlite-wal", "vault.sqlite-shm"):
         (vault_dir / db_name).unlink(missing_ok=True)
-    for sub_name in ("media", "media_cache", "live_desktop"):
+    for sub_name in VAULT_ALL_DIRS:
         sub = vault_dir / sub_name
         if sub.is_dir():
             shutil.rmtree(sub)
@@ -873,7 +875,7 @@ class VaultMoveManager:
             p = src / db_name
             if p.is_file():
                 total += p.stat().st_size
-        for sub_name in ("media", "media_cache"):
+        for sub_name in VAULT_ALL_DIRS:
             sub = src / sub_name
             if sub.is_dir():
                 for root, _dirs, files in os.walk(sub):
@@ -958,7 +960,7 @@ class VaultMoveManager:
                 # (media/media) by falling back to verified copy.
                 has_nonempty_dst_media = any(
                     (dst / sub).is_dir() and any((dst / sub).iterdir())
-                    for sub in ("media", "media_cache")
+                    for sub in VAULT_ALL_DIRS
                 )
                 if has_nonempty_dst_media:
                     self._copy_cross_device(src, dst, started_at)
@@ -970,12 +972,12 @@ class VaultMoveManager:
                     # Clean up empty initialized scaffolding in dst so shutil.move replaces cleanly.
                     for db_name in ("vault.sqlite", "vault.sqlite-wal", "vault.sqlite-shm"):
                         (dst / db_name).unlink(missing_ok=True)
-                    for sub in ("media", "media_cache"):
+                    for sub in VAULT_ALL_DIRS:
                         sub_p = dst / sub
                         if sub_p.is_dir():
                             sub_p.rmdir()
 
-                    for name in ("vault.sqlite", "media", "media_cache", "live_desktop"):
+                    for name in ("vault.sqlite", *VAULT_ALL_DIRS):
                         item = src / name
                         if item.exists():
                             shutil.move(str(item), str(dst / name))
@@ -1119,7 +1121,7 @@ class VaultMoveManager:
             tmp_db.unlink(missing_ok=True)
             raise
 
-        for sub_name in ("media_cache", "live_desktop"):
+        for sub_name in VAULT_AUX_DIRS:
             src_sub = src / sub_name
             if src_sub.is_dir():
                 for root, _dirs, files in os.walk(src_sub):
