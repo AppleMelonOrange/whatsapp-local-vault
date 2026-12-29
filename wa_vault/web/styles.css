@@ -1094,6 +1094,10 @@ code {
   border-color: var(--bg-bubble-out) transparent transparent transparent;
 }
 .msg-row[data-tail="1"] .bubble.bubble-sticker::before { display: none; }
+.msg-row,
+.system-pill {
+  scroll-margin-block: 48px;
+}
 .bubble.highlight { animation: pulseHighlight 1.6s ease; }
 @keyframes pulseHighlight {
   0%, 100% { box-shadow: var(--shadow); }

@@ -886,6 +886,7 @@
 
   async function openChat(jid, opts = {}) {
     clearTimeout(inchatDebounce);
+    cancelJumpAnchor();
     const isNewChat = state.activeChatJid !== jid;
     const seq = ++chatLoadSeq;
     if (isNewChat) {
@@ -936,8 +937,9 @@
 
     const scrollEl = $("#messages-scroll");
     if (opts.aroundStanzaId) {
-      highlightStanza(opts.aroundStanzaId);
+      highlightStanza(opts.aroundStanzaId, { anchor: true });
     } else {
+      cancelJumpAnchor();
       scrollEl.scrollTop = scrollEl.scrollHeight;
     }
     if (state.infoOpen && (isNewChat || state.infoView === "main")) loadInfoDrawer();
@@ -1436,14 +1438,95 @@
     });
   }
 
-  function highlightStanza(stanzaId) {
+  let activeJumpAnchorCleanup = null;
+
+  function cancelJumpAnchor() {
+    if (activeJumpAnchorCleanup) {
+      activeJumpAnchorCleanup();
+      activeJumpAnchorCleanup = null;
+    }
+  }
+
+  function highlightStanza(stanzaId, opts = {}) {
     const row = $(`.msg-row[data-stanza="${CSS.escape(stanzaId)}"], .system-pill[data-stanza="${CSS.escape(stanzaId)}"]`);
     if (!row) return false;
-    row.scrollIntoView({ behavior: "smooth", block: "center" });
-    const target = row.querySelector(".bubble") || row;
-    target.classList.remove("highlight");
-    void target.offsetWidth;
-    target.classList.add("highlight");
+    const isAnchor = Boolean(opts.anchor);
+    const centerRow = (behavior) => {
+      const liveRow = $(`.msg-row[data-stanza="${CSS.escape(stanzaId)}"], .system-pill[data-stanza="${CSS.escape(stanzaId)}"]`);
+      if (!liveRow) return false;
+      const scroller = $("#messages-scroll");
+      if (scroller && behavior === "auto") {
+        // Compute exact target scrollTop so layout shifts don't fight smooth-scroll animation.
+        const sRect = scroller.getBoundingClientRect();
+        const rRect = liveRow.getBoundingClientRect();
+        const delta = (rRect.top + rRect.height / 2) - (sRect.top + sRect.height / 2);
+        scroller.scrollTop += delta;
+      } else {
+        liveRow.scrollIntoView({ behavior, block: "center" });
+      }
+      return true;
+    };
+
+    const pulseTarget = () => {
+      const liveRow = $(`.msg-row[data-stanza="${CSS.escape(stanzaId)}"], .system-pill[data-stanza="${CSS.escape(stanzaId)}"]`);
+      if (!liveRow) return;
+      const target = liveRow.querySelector(".bubble") || liveRow;
+      target.classList.remove("highlight");
+      void target.offsetWidth;
+      target.classList.add("highlight");
+    };
+
+    if (!isAnchor) {
+      cancelJumpAnchor();
+      centerRow("smooth");
+      pulseTarget();
+      return true;
+    }
+
+    cancelJumpAnchor();
+    centerRow("auto");
+    pulseTarget();
+
+    // Keep the target stanza centered while lazy images/videos above it finish decoding.
+    const scroller = $("#messages-scroll");
+    const list = $("#messages-list");
+    let stopped = false;
+    let observer = null;
+    let timer = null;
+    let rafId = requestAnimationFrame(() => {
+      if (!stopped) centerRow("auto");
+    });
+
+    const onUserInteract = () => stop();
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (timer) clearTimeout(timer);
+      if (observer) observer.disconnect();
+      if (scroller) {
+        scroller.removeEventListener("wheel", onUserInteract);
+        scroller.removeEventListener("touchstart", onUserInteract);
+        scroller.removeEventListener("pointerdown", onUserInteract);
+        scroller.removeEventListener("keydown", onUserInteract);
+      }
+      if (activeJumpAnchorCleanup === stop) activeJumpAnchorCleanup = null;
+    };
+
+    if (typeof ResizeObserver !== "undefined" && list) {
+      observer = new ResizeObserver(() => {
+        if (!stopped) centerRow("auto");
+      });
+      observer.observe(list);
+    }
+    if (scroller) {
+      scroller.addEventListener("wheel", onUserInteract, { passive: true, once: true });
+      scroller.addEventListener("touchstart", onUserInteract, { passive: true, once: true });
+      scroller.addEventListener("pointerdown", onUserInteract, { passive: true, once: true });
+      scroller.addEventListener("keydown", onUserInteract, { passive: true, once: true });
+    }
+    timer = setTimeout(stop, 4000);
+    activeJumpAnchorCleanup = stop;
     return true;
   }
 
@@ -1459,6 +1542,7 @@
   }
 
   $("#load-older-btn").addEventListener("click", async () => {
+    cancelJumpAnchor();
     if (!state.activeChatJid || !state.messages.length) return;
     const reqJid = state.activeChatJid;
     const reqSeq = chatLoadSeq;
@@ -1474,6 +1558,7 @@
   });
 
   $("#load-newer-btn").addEventListener("click", async () => {
+    cancelJumpAnchor();
     if (!state.activeChatJid || !state.messages.length) return;
     const reqJid = state.activeChatJid;
     const reqSeq = chatLoadSeq;
@@ -1491,6 +1576,7 @@
     $("#scroll-bottom-btn").classList.toggle("hidden", distBottom < 260);
   });
   $("#scroll-bottom-btn").addEventListener("click", () => {
+    cancelJumpAnchor();
     const el = $("#messages-scroll");
     el.scrollTop = el.scrollHeight;
   });
