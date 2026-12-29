@@ -1,6 +1,16 @@
 (() => {
   "use strict";
 
+  const ENRICH_TASK_META = [
+    { key: "transcript", badge: "Transcript", label: "Transcript" },
+    { key: "ocr", badge: "OCR", label: "OCR text" },
+    { key: "describe", badge: "Scene", label: "Scene description" },
+    { key: "action", badge: "Action", label: "Action" },
+    { key: "labels", badge: "Label", label: "Labels" },
+    { key: "summary", badge: "Summary", label: "Summary" },
+  ];
+  const ENRICH_BADGE_BY_TASK = Object.fromEntries(ENRICH_TASK_META.map((t) => [t.key, t.badge]));
+
   // Pure helper: derive WhatsApp Web & desktop/mobile app URLs.
   // Returns mode "direct" when phone digits are known, "copy_open" when only
   // display_name is available (groups @g.us and unmapped @lid), or null otherwise.
@@ -748,7 +758,7 @@
     el.innerHTML = data.results.map((r) => {
       const snippet = r.text || r.caption || r.media_filename || "";
       const srcTag = r.match_source
-        ? `<span class="search-src-badge">${escapeHtml(r.match_source === "ocr" ? "OCR" : r.match_source === "transcript" ? "Transcript" : r.match_source === "labels" ? "Label" : r.match_source)}</span> `
+        ? `<span class="search-src-badge">${escapeHtml(ENRICH_BADGE_BY_TASK[r.match_source] || r.match_source)}</span> `
         : "";
       const bodyPreview = r.match_source && r.match_snippet
         ? escapeHtml(r.match_snippet)
@@ -1367,13 +1377,8 @@
       const star = m.is_starred ? "★ " : "";
       let enrichHtml = "";
       if (m.enrichments && typeof m.enrichments === "object") {
-        const taskDefs = [
-          ["transcript", "Transcript"],
-          ["ocr", "OCR text"],
-          ["labels", "Labels"],
-        ];
         const sections = [];
-        for (const [taskKey, taskLabel] of taskDefs) {
+        for (const { key: taskKey, label: taskLabel } of ENRICH_TASK_META) {
           const entries = Array.isArray(m.enrichments[taskKey]) ? m.enrichments[taskKey].filter((e) => e && e.text) : [];
           if (!entries.length) continue;
           const uid = `${m.stanza_id}-${taskKey}`.replace(/[^a-zA-Z0-9_-]/g, "_");

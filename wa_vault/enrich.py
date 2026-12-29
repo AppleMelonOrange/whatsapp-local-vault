@@ -35,21 +35,59 @@ DEFAULT_PREFERRED_ENGINES: dict[str, list[str]] = {
     "summary": ["apple-fm-26"],
 }
 
-DEFAULT_SLICE1_TASKS_BY_ENGINE: dict[str, tuple[str, ...]] = {
+IMAGE_MIMES = ("image/",)
+AUDIO_MIMES = ("audio/",)
+VIDEO_MIMES = ("video/mp4",)
+
+DEFAULT_TASK_ORDER: tuple[str, ...] = (
+    "transcript",
+    "ocr",
+    "describe",
+    "action",
+    "labels",
+    "summary",
+)
+
+VLM_ENGINE_MODELS: dict[str, str] = {
+    "qwen2.5-vl-3b-1024": "models--mlx-community--Qwen2.5-VL-3B-Instruct-4bit",
+    "internvl3-9b-1024": "models--mlx-community--InternVL3-9B-4bit",
+}
+
+TASKS_BY_ENGINE: dict[str, tuple[str, ...]] = {
     "apple-vision-26": ("ocr", "labels"),
     "apple-dictation:zh_HK": ("transcript",),
     "apple-speech:zh_HK": ("transcript",),
     "whisper-v3-turbo:auto": ("transcript",),
+    "qwen2.5-vl-3b-1024": ("describe", "action"),
+    "internvl3-9b-1024": ("describe", "action"),
 }
 
-DEFAULT_ENGINE_ORDER_SLICE1: tuple[str, ...] = (
+DEFAULT_ENGINE_ORDER: tuple[str, ...] = (
     "apple-vision-26",
     "apple-dictation:zh_HK",
     "whisper-v3-turbo:auto",
+    "qwen2.5-vl-3b-1024",
 )
 
-IMAGE_MIMES = ("image/",)
-AUDIO_MIMES = ("audio/",)
+TEXT_DOC_LABELS: frozenset[str] = frozenset(
+    {
+        "screenshot",
+        "document",
+        "printed_page",
+        "handwriting",
+        "receipt",
+        "text",
+        "webpage",
+        "spreadsheet",
+        "form",
+        "newspaper",
+        "book_page",
+        "menu",
+        "invoice",
+        "letter",
+        "screen",
+    }
+)
 
 ENRICH_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS media_enrichments (
@@ -217,11 +255,6 @@ def group_enrichments_by_sha(
     return grouped
 
 
-def _mime_matches(mime: str, prefixes: tuple[str, ...]) -> bool:
-    low = (mime or "").lower()
-    return any(low.startswith(p) for p in prefixes)
-
-
 def _collect_blobs_from_db(
     base_dir: Path,
     *,
@@ -332,6 +365,10 @@ def _whisper_adapter_script() -> Path:
     return Path(__file__).resolve().parent / "adapters" / "mlx_whisper_adapter.py"
 
 
+def _vlm_adapter_script() -> Path:
+    return Path(__file__).resolve().parent / "adapters" / "mlx_vlm_adapter.py"
+
+
 def default_apple_bin_path() -> Path:
     override = os.environ.get("WA_VAULT_APPLE_ENRICH_BIN", "").strip()
     if override:
@@ -415,6 +452,61 @@ def find_mlx_whisper_runtime() -> tuple[str, str] | None:
     return None
 
 
+def find_mlx_vlm_runtime(engine: str) -> tuple[str, str] | None:
+    """Locate offline Python executable with mlx_vlm + PIL and cached VLM snapshot."""
+    repo_dir = VLM_ENGINE_MODELS.get(engine)
+    if not repo_dir:
+        return None
+
+    py_candidates: list[str] = []
+    env_py = os.environ.get("WA_VAULT_VLM_PYTHON", "").strip()
+    if env_py:
+        py_candidates.append(env_py)
+    bench_py = Path.home() / "mlx-bench-venv" / "bin" / "python"
+    if bench_py.is_file():
+        py_candidates.append(str(bench_py))
+    py_candidates.append(sys.executable)
+
+    probe_env = os.environ.copy()
+    probe_env.update(
+        {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "KMP_DUPLICATE_LIB_OK": "TRUE",
+        }
+    )
+
+    chosen_py = None
+    for cand in py_candidates:
+        if not Path(cand).is_file():
+            continue
+        chk = subprocess.run(
+            [cand, "-c", "import mlx_vlm, PIL"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=probe_env,
+        )
+        if chk.returncode == 0:
+            chosen_py = cand
+            break
+    if not chosen_py:
+        return None
+
+    env_model = os.environ.get("WA_VAULT_VLM_MODEL", "").strip()
+    if env_model:
+        env_path = Path(env_model).expanduser()
+        if env_path.is_dir():
+            return chosen_py, str(env_path)
+
+    snaps = Path.home() / ".cache" / "huggingface" / "hub" / repo_dir / "snapshots"
+    if snaps.is_dir():
+        for snap in sorted(snaps.iterdir()):
+            if snap.is_dir() and (snap / "config.json").is_file() and any(snap.glob("*.safetensors")):
+                return chosen_py, str(snap)
+    return None
+
+
 def resolve_adapter_command(engine: str) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     """Return (command, extra_env, mime_prefixes) for a built-in engine ID."""
     if engine == "apple-vision-26":
@@ -435,7 +527,150 @@ def resolve_adapter_command(engine: str) -> tuple[list[str], dict[str, str], tup
             "TRANSFORMERS_OFFLINE": "1",
         }
         return [py_exe, str(_whisper_adapter_script()), "--engine-id", engine, "--model-path", snap_dir], env, AUDIO_MIMES
+    if engine in VLM_ENGINE_MODELS:
+        rt = find_mlx_vlm_runtime(engine)
+        if rt is None:
+            raise RuntimeError(
+                f"Offline mlx_vlm or cached snapshot for {engine} not found."
+            )
+        py_exe, snap_dir = rt
+        env = {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "KMP_DUPLICATE_LIB_OK": "TRUE",
+        }
+        return (
+            [py_exe, str(_vlm_adapter_script()), "--engine-id", engine, "--model-path", snap_dir],
+            env,
+            IMAGE_MIMES + VIDEO_MIMES,
+        )
     raise ValueError(f"Unsupported engine ID: {engine!r}")
+
+
+def _extract_label_set(labels_entry: dict[str, Any] | None) -> set[str]:
+    if not isinstance(labels_entry, dict):
+        return set()
+    out: set[str] = set()
+    data = labels_entry.get("data")
+    if isinstance(data, dict) and isinstance(data.get("labels"), list):
+        for item in data["labels"]:
+            if isinstance(item, dict) and item.get("label"):
+                lbl = str(item["label"]).strip().lower()
+                if lbl:
+                    out.add(lbl)
+            elif isinstance(item, str) and item.strip():
+                out.add(item.strip().lower())
+    if not out:
+        raw_text = str(labels_entry.get("text") or "")
+        for part in raw_text.split(","):
+            lbl = part.strip().lower()
+            if lbl:
+                out.add(lbl)
+    return out
+
+
+def should_run_vlm_on_blob(
+    mime: str,
+    labels_entry: dict[str, Any] | None,
+    ocr_entry: dict[str, Any] | None,
+    *,
+    include_screenshots: bool = False,
+) -> tuple[bool, str]:
+    """Pure selective gating decision for whether a blob needs Tier 2 VLM enrichment."""
+    if include_screenshots:
+        return True, "override"
+    if (mime or "").lower().startswith("video/"):
+        return True, "video"
+    if labels_entry is None and ocr_entry is None:
+        return False, "missing_tier0"
+
+    labels = _extract_label_set(labels_entry)
+    ocr_text = str(ocr_entry.get("text") or "") if isinstance(ocr_entry, dict) else ""
+    ocr_chars = len("".join(ocr_text.split()))
+    ocr_data = ocr_entry.get("data") if isinstance(ocr_entry, dict) else None
+
+    if isinstance(ocr_data, dict) and ocr_data.get("line_count") is not None:
+        line_count = int(ocr_data["line_count"])
+    else:
+        line_count = sum(1 for ln in ocr_text.splitlines() if ln.strip())
+
+    if isinstance(ocr_data, dict) and ocr_data.get("tables_count") is not None:
+        tables_count = int(ocr_data["tables_count"])
+    else:
+        tables_count = 0
+
+    non_doc_labels = labels - TEXT_DOC_LABELS
+    has_doc_label = bool(labels & TEXT_DOC_LABELS)
+
+    if "screenshot" in labels and not non_doc_labels and (ocr_chars >= 40 or line_count >= 4):
+        return False, "screenshot_text"
+    if has_doc_label and not non_doc_labels and (ocr_chars >= 80 or line_count >= 6 or tables_count > 0):
+        return False, "document_text"
+    if ocr_chars >= 250 and line_count >= 12 and (has_doc_label or not labels):
+        return False, "dense_text"
+    return True, "eligible"
+
+
+def filter_vlm_candidates(
+    vault_dir: Path,
+    items: list[dict[str, Any]],
+    *,
+    include_screenshots: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Filter VLM pending blobs using stored apple-vision-26 labels/ocr rows."""
+    if not items:
+        return [], {}
+
+    tier0_by_sha: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    if not include_screenshots and has_enrich_db(vault_dir):
+        img_shas = sorted(
+            {
+                str(it["sha256"])
+                for it in items
+                if not str(it.get("mime") or "").lower().startswith("video/")
+            }
+        )
+        if img_shas:
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                rows: list[sqlite3.Row] = []
+                for start in range(0, len(img_shas), 500):
+                    chunk = img_shas[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        econn.execute(
+                            f"""
+                            SELECT sha256, task, engine, lang, text, data_json, elapsed_ms, created_at
+                            FROM media_enrichments
+                            WHERE engine = 'apple-vision-26'
+                              AND task IN ('labels', 'ocr')
+                              AND sha256 IN ({placeholders})
+                            """,
+                            chunk,
+                        ).fetchall()
+                    )
+                tier0_by_sha = group_enrichments_by_sha(rows)
+            finally:
+                econn.close()
+
+    kept: list[dict[str, Any]] = []
+    skip_reasons: dict[str, int] = {}
+    for item in items:
+        sha = str(item["sha256"])
+        task_map = tier0_by_sha.get(sha, {})
+        labels_entry = (task_map.get("labels") or [None])[0]
+        ocr_entry = (task_map.get("ocr") or [None])[0]
+        keep, reason = should_run_vlm_on_blob(
+            str(item.get("mime") or ""),
+            labels_entry,
+            ocr_entry,
+            include_screenshots=include_screenshots,
+        )
+        if keep:
+            kept.append(item)
+        else:
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+    return kept, skip_reasons
 
 
 def run_jsonl_adapter(
@@ -499,7 +734,7 @@ def run_jsonl_adapter(
 
 
 def _filter_tasks_for_engine(engine: str, requested_tasks: list[str] | None) -> tuple[str, ...]:
-    supported = DEFAULT_SLICE1_TASKS_BY_ENGINE.get(engine, ())
+    supported = TASKS_BY_ENGINE.get(engine, ())
     if not requested_tasks or "all" in requested_tasks:
         return supported
     return tuple(t for t in requested_tasks if t in supported)
@@ -514,6 +749,7 @@ def run_enrich(
     chat_jid: str | None = None,
     overlay_dir: Path | None = None,
     newest_first: bool = True,
+    include_screenshots: bool = False,
     batch_commit: int = 25,
     adapter_runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
@@ -521,7 +757,7 @@ def run_enrich(
     """Run one or more local enrichment engines on pending vault media blobs."""
     t0 = time.monotonic()
     init_enrich_db(vault_dir)
-    selected_engines = engines if engines else list(DEFAULT_ENGINE_ORDER_SLICE1)
+    selected_engines = engines if engines else list(DEFAULT_ENGINE_ORDER)
     runner = adapter_runner or run_jsonl_adapter
 
     summary: dict[str, Any] = {
@@ -543,6 +779,8 @@ def run_enrich(
                 summary["engines"][engine] = {
                     "tasks": list(eff_tasks),
                     "pending": 0,
+                    "skipped": 0,
+                    "skip_reasons": {},
                     "written": 0,
                     "errors": 1,
                     "error_detail": str(exc),
@@ -552,18 +790,41 @@ def run_enrich(
                     progress_cb(f"[{engine}] skipped: {exc}")
                 continue
 
-            todo = pending_blobs(
-                vault_dir,
-                tasks=eff_tasks,
-                engine=engine,
-                mime_prefixes=mime_prefixes,
-                limit=limit,
-                chat_jid=chat_jid,
-                overlay_dir=overlay_dir,
-                newest_first=newest_first,
-            )
+            skip_reasons: dict[str, int] = {}
+            if engine in VLM_ENGINE_MODELS:
+                raw_todo = pending_blobs(
+                    vault_dir,
+                    tasks=eff_tasks,
+                    engine=engine,
+                    mime_prefixes=mime_prefixes,
+                    limit=None,
+                    chat_jid=chat_jid,
+                    overlay_dir=overlay_dir,
+                    newest_first=newest_first,
+                )
+                todo, skip_reasons = filter_vlm_candidates(
+                    vault_dir,
+                    raw_todo,
+                    include_screenshots=include_screenshots,
+                )
+                if limit is not None and limit >= 0:
+                    todo = todo[:limit]
+            else:
+                todo = pending_blobs(
+                    vault_dir,
+                    tasks=eff_tasks,
+                    engine=engine,
+                    mime_prefixes=mime_prefixes,
+                    limit=limit,
+                    chat_jid=chat_jid,
+                    overlay_dir=overlay_dir,
+                    newest_first=newest_first,
+                )
+            skipped_count = sum(skip_reasons.values())
             if progress_cb:
-                progress_cb(f"[{engine}] tasks={list(eff_tasks)} pending={len(todo)}")
+                progress_cb(
+                    f"[{engine}] tasks={list(eff_tasks)} pending={len(todo)} skipped={skipped_count}"
+                )
 
             written = 0
             pending_commit = 0
@@ -595,6 +856,8 @@ def run_enrich(
             summary["engines"][engine] = {
                 "tasks": list(eff_tasks),
                 "pending": len(todo),
+                "skipped": skipped_count,
+                "skip_reasons": skip_reasons,
                 "written": written,
                 "errors": err_count,
                 "sample_errors": errs[:3] if errs else [],
@@ -615,6 +878,8 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
     img_blobs.update(_collect_blobs_from_db(odir, mime_prefixes=IMAGE_MIMES))
     aud_blobs = _collect_blobs_from_db(vault_dir, mime_prefixes=AUDIO_MIMES)
     aud_blobs.update(_collect_blobs_from_db(odir, mime_prefixes=AUDIO_MIMES))
+    vid_blobs = _collect_blobs_from_db(vault_dir, mime_prefixes=VIDEO_MIMES)
+    vid_blobs.update(_collect_blobs_from_db(odir, mime_prefixes=VIDEO_MIMES))
 
     rows: list[dict[str, Any]] = []
     if has_enrich_db(vault_dir):
@@ -640,5 +905,6 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
         "enrich_db_path": str(enrich_db_path(vault_dir)),
         "total_image_blobs": len(img_blobs),
         "total_audio_blobs": len(aud_blobs),
+        "total_video_blobs": len(vid_blobs),
         "enrichments": rows,
     }

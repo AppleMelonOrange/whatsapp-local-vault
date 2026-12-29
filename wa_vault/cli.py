@@ -139,6 +139,7 @@ def cmd_enrich(args: argparse.Namespace) -> None:
         chat_jid=args.chat,
         overlay_dir=overlay_dir,
         newest_first=not args.oldest_first,
+        include_screenshots=bool(args.include_screenshots),
         progress_cb=lambda msg: print(msg, flush=True),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -233,11 +234,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_enr.add_argument("--vault", required=True, help="Target vault directory.")
     p_enr.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
-    p_enr.add_argument("--engine", action="append", help="Engine ID to run (repeatable). Defaults to built-in Slice 1 engines.")
-    p_enr.add_argument("--task", action="append", help="Task to run: ocr, labels, transcript, or all.")
+    p_enr.add_argument(
+        "--engine",
+        action="append",
+        help="Engine ID to run (repeatable), e.g. apple-vision-26, apple-dictation:zh_HK, whisper-v3-turbo:auto, qwen2.5-vl-3b-1024, internvl3-9b-1024. Defaults to built-in default engines.",
+    )
+    p_enr.add_argument(
+        "--task",
+        action="append",
+        help="Task to run: ocr, labels, transcript, describe, action, or all.",
+    )
     p_enr.add_argument("--limit", type=int, default=None, help="Max pending blobs per engine.")
     p_enr.add_argument("--chat", default=None, help="Limit to media blobs referenced by this chat_jid.")
     p_enr.add_argument("--oldest-first", action="store_true", help="Process oldest blobs first instead of newest-first.")
+    p_enr.add_argument("--include-screenshots", action="store_true", help="Bypass VLM text/screenshot gating and run VLM on all images.")
     p_enr.add_argument("--status", action="store_true", help="Show enrichment coverage counts without running adapters.")
     p_enr.set_defaults(func=cmd_enrich)
 

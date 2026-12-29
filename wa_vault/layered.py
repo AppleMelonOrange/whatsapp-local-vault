@@ -1242,6 +1242,9 @@ class LayeredVaultReader:
 
         if self.has_enrich and self.enrich_conn is not None:
             assert self.enrich_conn is not None
+            from wa_vault.enrich import DEFAULT_PREFERRED_ENGINES, DEFAULT_TASK_ORDER
+
+            task_rank = {t: idx for idx, t in enumerate(DEFAULT_TASK_ORDER)}
             hit_by_sha: dict[str, dict[str, Any]] = {}
             try:
                 for er in self.enrich_conn.execute(
@@ -1252,13 +1255,25 @@ class LayeredVaultReader:
                     WHERE media_enrichments_fts MATCH ?
                     LIMIT ?
                     """,
-                    (fts_q, max(limit * 4, 80)),
+                    (fts_q, max(limit * 10, 200)),
                 ).fetchall():
                     sha = str(er["sha256"])
-                    if sha not in hit_by_sha:
+                    task = str(er["task"])
+                    engine = str(er["engine"])
+                    eng_order = DEFAULT_PREFERRED_ENGINES.get(task, [])
+                    eng_rank = {e: idx for idx, e in enumerate(eng_order)}
+                    rank = (
+                        task_rank.get(task, len(DEFAULT_TASK_ORDER)),
+                        eng_rank.get(engine, len(eng_order)),
+                        task,
+                        engine,
+                    )
+                    existing = hit_by_sha.get(sha)
+                    if existing is None or rank < existing["_rank"]:
                         hit_by_sha[sha] = {
-                            "task": str(er["task"]),
-                            "engine": str(er["engine"]),
+                            "_rank": rank,
+                            "task": task,
+                            "engine": engine,
                             "text": str(er["text"] or ""),
                         }
             except sqlite3.OperationalError:
