@@ -560,6 +560,9 @@
             <select id="receipts-chat-filter" class="compact-select">
               <option value="">All chats</option>
             </select>
+            <select id="receipts-topic-filter" class="compact-select">
+              <option value="">All topics</option>
+            </select>
             <select id="receipts-currency-filter" class="compact-select">
               <option value="">All currencies</option>
             </select>
@@ -616,6 +619,9 @@
             <input id="actions-search" type="search" class="compact-input flex-1" placeholder="Search title, owner, location, notes...">
             <select id="actions-chat-filter" class="compact-select">
               <option value="">All chats</option>
+            </select>
+            <select id="actions-topic-filter" class="compact-select">
+              <option value="">All topics</option>
             </select>
           </div>
 
@@ -731,6 +737,14 @@
             </div>
 
             <div id="profiles-list"></div>
+          </div>
+
+          <!-- Topic Workspace Detail Pane -->
+          <div id="topic-detail-pane" class="hidden">
+            <div class="topic-detail-topbar">
+              <button id="topic-detail-back-btn" type="button" class="btn btn-ghost btn-sm">← All Topics</button>
+            </div>
+            <div id="topic-detail-body"></div>
           </div>
         </div>
       </section>

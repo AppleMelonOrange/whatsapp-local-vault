@@ -30,21 +30,26 @@ from wa_vault.enrich import (
     connect_enrich,
     enrich_db_path,
     enrich_status,
+    find_receipt_anchor_indices,
     format_time_aware_transcript,
     group_enrichments_by_sha,
+    has_topic_briefings_table,
     init_enrich_db,
     pending_blobs,
     pending_profile_chats,
     pending_thread_windows,
+    pending_topic_briefings,
     replace_topics_for_engine,
     run_enrich,
     run_profile_chats,
     run_thread_enrich,
+    run_topic_briefings,
     run_topic_clustering,
     should_run_vlm_on_blob,
     upsert_chat_profile,
     upsert_enrichment,
     upsert_thread_enrichment,
+    upsert_topic_briefing,
     window_key_for_ts,
 )
 from wa_vault.layered import LayeredVaultReader
@@ -2261,6 +2266,755 @@ class TestEnrichStagedStage12(unittest.TestCase):
                 self.assertEqual(body_p["counts_by_relevance"], {"high": 1, "medium": 1, "low": 0, "noise": 0})
                 self.assertEqual(body_p["counts_by_category"], {"work_project": 2})
                 self.assertEqual(body_p["items"][0]["chat_jid"], chat_b)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+class TestEnrichStagedStage3(unittest.TestCase):
+    def test_receipt_anchors_and_neighbor_expansion_and_zero_anchor_skip(self) -> None:
+        # 1) Unit check on find_receipt_anchor_indices across media OCR, media labels, PDF, and payment-proof cues
+        sha_ocr = "1" * 64
+        sha_lbl = "2" * 64
+        sha_menu = "3" * 64
+        sha_pdf = "4" * 64
+        msgs_probe = [
+            {"stanza_id": "S0", "text": "Dinner might cost $500 later"},  # casual $500 chatter -> NOT anchor
+            {"stanza_id": "S1", "text": "Menu: Espresso $40, Latte $45", "media_mime": "image/jpeg", "media_sha256": sha_menu},  # menu label only -> NOT anchor
+            {"stanza_id": "S2", "media_mime": "image/jpeg", "media_sha256": sha_ocr, "_ocr_text": "CAFE RECEIPT TOTAL 128.50"},  # OCR digit/receipt cue -> anchor
+            {"stanza_id": "S3", "media_mime": "image/jpeg", "media_sha256": sha_lbl},  # document/receipt label -> anchor
+            {"stanza_id": "S4", "media_mime": "application/pdf", "media_filename": "invoice_feb.pdf", "media_sha256": sha_pdf},  # PDF attachment -> anchor
+            {"stanza_id": "S5", "text": "Sent via FPS just now"},  # payment-proof cue -> anchor
+            {"stanza_id": "S6", "text": "收據在此"},  # CJK payment-proof cue -> anchor
+            {"stanza_id": "S7", "text": "I already paid the deposit"},  # English paid cue -> anchor
+        ]
+        anchors = find_receipt_anchor_indices(
+            msgs_probe,
+            media_labels_by_sha={sha_menu: {"menu"}, sha_lbl: {"receipt"}},
+        )
+        self.assertEqual(anchors, [2, 3, 4, 5, 6, 7])
+
+        # 2) Vault integration: ±3 neighbor expansion + 0-anchor empty pack + run_thread_enrich skip
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            chat_anchor = "610001@g.us"
+            chat_chatter = "610002@s.whatsapp.net"
+            ts_base = datetime(2025, 3, 1, 8, 0, tzinfo=timezone.utc).timestamp()
+
+            conn = connect_vault(vault_dir)
+            try:
+                conn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, ?, ?)",
+                    (chat_anchor, "Office Procurement", "group", ts_base + 40000),
+                )
+                conn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, ?, ?)",
+                    (chat_chatter, "Casual Friend", "dm", ts_base + 5000),
+                )
+                # 11 messages spaced 1 hour apart (> 600s burst_s) with one anchor at index 5
+                for idx in range(11):
+                    txt = "FPS transferred HK$320 for stationery" if idx == 5 else f"Chit chat turn {idx}"
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                        (chat_anchor, f"STZ-A-{idx:02d}", ts_base + idx * 3600, "Pat", txt),
+                    )
+                # 0-anchor chat with casual $500 chatter
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_chatter, "STZ-C-01", ts_base + 100, "Sam", "That new monitor is like $500 maybe"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_chatter, "STZ-C-02", ts_base + 200, "Sam", "Menu: Coffee $45, Toast $30"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            reqs = pending_thread_windows(
+                vault_dir,
+                task="receipt",
+                engine=DEFAULT_LLM_ENGINE,
+            )
+            by_chat = {r["chat_jid"]: r for r in reqs}
+            self.assertEqual(set(by_chat.keys()), {chat_anchor, chat_chatter})
+
+            anchor_req = by_chat[chat_anchor]
+            self.assertEqual(anchor_req["receipt_anchor_count"], 1)
+            self.assertEqual(
+                [m["stanza_id"] for m in anchor_req["messages"]],
+                [f"STZ-A-{idx:02d}" for idx in range(2, 9)],
+            )
+            self.assertTrue(anchor_req["truncated"])
+
+            chatter_req = by_chat[chat_chatter]
+            self.assertEqual(chatter_req["receipt_anchor_count"], 0)
+            self.assertEqual(chatter_req["messages"], [])
+
+            # First run run_thread_enrich on ONLY the 0-anchor chat -> runner must NOT be invoked
+            runner_calls: list[list[str]] = []
+
+            def fake_runner(cmd, batch_reqs, extra_env=None, on_result=None):
+                runner_calls.append([r["chat_jid"] for r in batch_reqs])
+                out = []
+                for r in batch_reqs:
+                    row = {
+                        "chat_jid": r["chat_jid"],
+                        "window_key": r["window_key"],
+                        "task": "receipt",
+                        "engine": r["engine"],
+                        "lang": "en",
+                        "data_json": {
+                            "receipts": [
+                                {
+                                    "merchant": "Office Mart",
+                                    "date": "2025-03-01",
+                                    "currency": "HKD",
+                                    "total": 320,
+                                    "payer": "Pat",
+                                    "category": "supplies",
+                                    "summary": "Stationery via FPS",
+                                    "stanza_id": "STZ-A-05",
+                                }
+                            ]
+                        },
+                        "elapsed_ms": 25,
+                    }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            with patch("wa_vault.enrich.resolve_adapter_command", return_value=(["/bin/echo"], {}, None)):
+                res_zero = run_thread_enrich(
+                    vault_dir,
+                    engines=[DEFAULT_LLM_ENGINE],
+                    tasks=["receipt"],
+                    chat_jid=chat_chatter,
+                    runner=fake_runner,
+                )
+            self.assertEqual(runner_calls, [])
+            eng_zero = res_zero["engines"][DEFAULT_LLM_ENGINE]
+            self.assertEqual(eng_zero["skipped_no_anchors"], 1)
+            self.assertEqual(eng_zero["written"], 1)
+            self.assertEqual(res_zero["total_errors"], 0)
+
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                row_zero = econn.execute(
+                    "SELECT data_json FROM thread_enrichments WHERE chat_jid = ? AND task = 'receipt' AND engine = ?",
+                    (chat_chatter, DEFAULT_LLM_ENGINE),
+                ).fetchone()
+                self.assertIsNotNone(row_zero)
+                parsed_zero = json.loads(row_zero["data_json"])
+                self.assertEqual(parsed_zero["receipts"], [])
+                self.assertEqual(parsed_zero["skipped_reason"], "no_receipt_anchors")
+            finally:
+                econn.close()
+
+            # Second run across all chats: 0-anchor chat already done, anchored chat invokes runner once
+            with patch("wa_vault.enrich.resolve_adapter_command", return_value=(["/bin/echo"], {}, None)):
+                res_anchor = run_thread_enrich(
+                    vault_dir,
+                    engines=[DEFAULT_LLM_ENGINE],
+                    tasks=["receipt"],
+                    runner=fake_runner,
+                )
+            self.assertEqual(runner_calls, [[chat_anchor]])
+            self.assertEqual(res_anchor["engines"][DEFAULT_LLM_ENGINE]["skipped_no_anchors"], 0)
+            self.assertEqual(res_anchor["engines"][DEFAULT_LLM_ENGINE]["written"], 1)
+
+    def test_stage1_auto_gating_on_pending_thread_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            init_enrich_db(vault_dir)
+            ts_base = datetime(2025, 3, 5, 10, 0, tzinfo=timezone.utc).timestamp()
+
+            chats = {
+                "high": ("620001@g.us", "Core Project"),
+                "low": ("620002@g.us", "Weekend Banter"),
+                "bcast_med": ("620003@g.us", "Building Notices"),
+                "bcast_noise": ("620004@g.us", "Spam Deals"),
+                "unprofiled": ("620005@s.whatsapp.net", "New Contact"),
+            }
+
+            conn = connect_vault(vault_dir)
+            try:
+                for idx, (cj, name) in enumerate(chats.values()):
+                    conn.execute(
+                        "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, ?, ?)",
+                        (cj, name, "group" if cj.endswith("@g.us") else "dm", ts_base + idx * 10),
+                    )
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                        (cj, f"STZ-G-{idx}", ts_base + idx * 10, "Alex", "Paid invoice HK$150 for review"),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            econn = connect_enrich(vault_dir)
+            try:
+                for cj, cat, rel in (
+                    (chats["high"][0], "work_project", "high"),
+                    (chats["low"][0], "community_banter", "low"),
+                    (chats["bcast_med"][0], "broadcast_info", "medium"),
+                    (chats["bcast_noise"][0], "broadcast_info", "noise"),
+                ):
+                    self.assertTrue(
+                        upsert_chat_profile(
+                            econn,
+                            {
+                                "chat_jid": cj,
+                                "engine": DEFAULT_LLM_ENGINE,
+                                "category": cat,
+                                "relevance": rel,
+                                "summary": f"Profile {cat}/{rel}",
+                            },
+                        )
+                    )
+                econn.commit()
+            finally:
+                econn.close()
+
+            # Default gating (chat_jid=None, include_low=False)
+            min_default = {
+                r["chat_jid"]
+                for r in pending_thread_windows(vault_dir, task="minutes", engine=DEFAULT_LLM_ENGINE)
+            }
+            self.assertEqual(min_default, {chats["high"][0], chats["bcast_med"][0], chats["unprofiled"][0]})
+
+            act_default = {
+                r["chat_jid"]
+                for r in pending_thread_windows(vault_dir, task="actions", engine=DEFAULT_LLM_ENGINE)
+            }
+            self.assertEqual(act_default, {chats["high"][0], chats["unprofiled"][0]})
+
+            rcpt_default = {
+                r["chat_jid"]
+                for r in pending_thread_windows(vault_dir, task="receipt", engine=DEFAULT_LLM_ENGINE)
+            }
+            self.assertEqual(rcpt_default, {chats["high"][0], chats["unprofiled"][0]})
+
+            # Explicit chat_jid overrides gating for noise / low / broadcast_info
+            for gated_key in ("low", "bcast_med", "bcast_noise"):
+                explicit = pending_thread_windows(
+                    vault_dir,
+                    task="receipt",
+                    engine=DEFAULT_LLM_ENGINE,
+                    chat_jid=chats[gated_key][0],
+                )
+                self.assertEqual([r["chat_jid"] for r in explicit], [chats[gated_key][0]])
+
+            # include_low=True overrides all profile gating
+            rcpt_all = {
+                r["chat_jid"]
+                for r in pending_thread_windows(
+                    vault_dir,
+                    task="receipt",
+                    engine=DEFAULT_LLM_ENGINE,
+                    include_low=True,
+                )
+            }
+            self.assertEqual(rcpt_all, {cj for cj, _ in chats.values()})
+
+    def test_mlx_llm_adapter_stage3_currency_and_ref_sanitizers(self) -> None:
+        cases = [
+            ("HK$", "HKD"),
+            ("港幣", "HKD"),
+            ("hkd", "HKD"),
+            ("US$", "USD"),
+            ("RMB", "CNY"),
+            ("¥", "CNY"),
+            ("JP¥", "JPY"),
+            ("円", "JPY"),
+            ("NT$", "TWD"),
+            ("MOP$", "MOP"),
+            ("€", "EUR"),
+            ("£", "GBP"),
+            (None, None),
+            ("", None),
+            ("   ", None),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(mlx_llm_adapter.normalize_currency(raw), expected, msg=f"raw={raw!r}")
+
+        ref_map_m = {"M1": "STZ-1", "M2": "STZ-2"}
+
+        min_data, min_text = mlx_llm_adapter._sanitize_minutes_output(
+            {
+                "title": "Design Sync",
+                "summary": "Confirmed façade schedule",
+                "key_points": [
+                    {"text": "Approved drawings", "refs": ["M1", "M99", "M1"]},
+                    {"text": "", "refs": ["M2"]},
+                ],
+                "decisions": [{"text": "Proceed with tender", "refs": ["M2", "BAD"]}],
+                "open_questions": [{"text": "Sample ETA?", "refs": ["UNKNOWN"]}],
+            },
+            ref_map_m,
+        )
+        self.assertEqual(min_data["key_points"], [{"text": "Approved drawings", "stanza_ids": ["STZ-1"]}])
+        self.assertEqual(min_data["decisions"], [{"text": "Proceed with tender", "stanza_ids": ["STZ-2"]}])
+        self.assertEqual(min_data["open_questions"], [{"text": "Sample ETA?", "stanza_ids": []}])
+        self.assertIn("Design Sync", min_text)
+
+        act_data, act_text = mlx_llm_adapter._sanitize_actions_output(
+            {
+                "items": [
+                    {
+                        "ref": "M1",
+                        "kind": "task",
+                        "title": "Send CAD files",
+                        "owner": "Alice",
+                        "due_or_start": "2025-03-10",
+                        "location": "Studio",
+                        "notes": "Rev B",
+                    },
+                    {
+                        "ref": "M999",
+                        "kind": "task",
+                        "title": "Should be dropped",
+                    },
+                ]
+            },
+            ref_map_m,
+        )
+        self.assertEqual(len(act_data["items"]), 1)
+        self.assertEqual(act_data["items"][0]["stanza_id"], "STZ-1")
+        self.assertIn("Send CAD files", act_text)
+
+        rcpt_data, rcpt_text = mlx_llm_adapter._sanitize_receipt_output(
+            {
+                "receipts": [
+                    {
+                        "ref": "M2",
+                        "merchant": "Pacific Hardware",
+                        "date": "2025-03-04",
+                        "currency": "HK$",
+                        "total": "1,280.50",
+                        "payer": "Bob",
+                        "category": "supplies",
+                        "summary": "Fasteners",
+                    },
+                    {
+                        "ref": "BAD-REF",
+                        "merchant": "Ghost Vendor",
+                        "currency": "HK$",
+                        "total": 99,
+                    },
+                ]
+            },
+            ref_map_m,
+        )
+        self.assertEqual(len(rcpt_data["receipts"]), 1)
+        self.assertEqual(rcpt_data["receipts"][0]["stanza_id"], "STZ-2")
+        self.assertEqual(rcpt_data["receipts"][0]["currency"], "HKD")
+        self.assertEqual(rcpt_data["receipts"][0]["total"], 1280.5)
+        self.assertEqual(rcpt_data["receipts"][0]["payer"], "Bob")
+        self.assertIn("HKD", rcpt_text)
+
+        brief_ref_map = {
+            "C1M1": {"chat_jid": "630001@g.us", "stanza_id": "STZ-A1"},
+            "C2M1": {"chat_jid": "630002@s.whatsapp.net", "stanza_id": "STZ-B1"},
+        }
+        brief_data, brief_text = mlx_llm_adapter._sanitize_topic_briefing_output(
+            {
+                "title": "SMCC Monthly Briefing",
+                "summary": "Design and site progress",
+                "key_updates": [
+                    {"date": "2025-03-05", "text": "Façade approved", "refs": ["C1M1", "C9M9"]},
+                ],
+                "decisions": [
+                    {"text": "Lock vendor A", "refs": ["C2M1", "NOPE"]},
+                ],
+                "open_questions": [
+                    {"text": "Delivery slot?", "refs": ["BAD"]},
+                ],
+            },
+            brief_ref_map,
+        )
+        self.assertEqual(
+            brief_data["key_updates"],
+            [{"date": "2025-03-05", "text": "Façade approved", "refs": [{"chat_jid": "630001@g.us", "stanza_id": "STZ-A1"}]}],
+        )
+        self.assertEqual(
+            brief_data["decisions"],
+            [{"text": "Lock vendor A", "refs": [{"chat_jid": "630002@s.whatsapp.net", "stanza_id": "STZ-B1"}]}],
+        )
+        self.assertEqual(brief_data["open_questions"], [{"text": "Delivery slot?", "refs": []}])
+        self.assertIn("SMCC Monthly Briefing", brief_text)
+
+    def test_topic_briefings_schema_runner_and_api_detail_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault_dir = tmp / "vault"
+            init_vault_db(vault_dir)
+            db_path = init_enrich_db(vault_dir)
+            self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+
+            chat_a = "640001@g.us"
+            chat_b = "640002@s.whatsapp.net"
+            chat_noise = "640003@g.us"
+            ts_base = datetime(2025, 3, 12, 9, 0, tzinfo=timezone.utc).timestamp()
+
+            conn = connect_vault(vault_dir)
+            try:
+                for cj, name, ctype in (
+                    (chat_a, "SMCC Design Group", "group"),
+                    (chat_b, "Site Lead Bob", "dm"),
+                    (chat_noise, "Promo Spam", "group"),
+                ):
+                    conn.execute(
+                        "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, ?, ?)",
+                        (cj, name, ctype, ts_base + 300),
+                    )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_a, "STZ-TA-1", ts_base + 10, "Alice", "Approved curtain wall spec and ordered bolts"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_b, "STZ-TB-1", ts_base + 20, "Bob", "Site crane scheduled for Tuesday morning"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_noise, "STZ-TN-1", ts_base + 30, "Bot", "Buy discount vouchers today"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            econn = connect_enrich(vault_dir)
+            try:
+                self.assertTrue(has_topic_briefings_table(econn))
+                cols = {r[1] for r in econn.execute("PRAGMA table_info(topic_briefings)").fetchall()}
+                self.assertTrue(
+                    {"topic_id", "window_key", "engine", "lang", "text", "data_json", "elapsed_ms", "created_at"}.issubset(cols)
+                )
+
+                # Direct FTS5 trigram test (EN + >=3-char CJK)
+                self.assertTrue(
+                    upsert_topic_briefing(
+                        econn,
+                        {
+                            "topic_id": "fts-probe",
+                            "window_key": "2025-03",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "lang": "zh-Hant",
+                            "text": "幕牆工程進度報告 curtainwall milestone",
+                            "data_json": {"title": "Probe", "summary": "幕牆工程進度報告"},
+                        },
+                    )
+                )
+                econn.commit()
+                en_hits = econn.execute(
+                    "SELECT tb.topic_id FROM topic_briefings_fts f JOIN topic_briefings tb ON tb.rowid = f.rowid WHERE topic_briefings_fts MATCH ?",
+                    (_fts_escape_query("curtainwall"),),
+                ).fetchall()
+                self.assertEqual([r["topic_id"] for r in en_hits], ["fts-probe"])
+                cjk_hits = econn.execute(
+                    "SELECT tb.topic_id FROM topic_briefings_fts f JOIN topic_briefings tb ON tb.rowid = f.rowid WHERE topic_briefings_fts MATCH ?",
+                    (_fts_escape_query("幕牆工程"),),
+                ).fetchall()
+                self.assertEqual([r["topic_id"] for r in cjk_hits], ["fts-probe"])
+                econn.execute("DELETE FROM topic_briefings WHERE topic_id = ?", ("fts-probe",))
+
+                # Stage 1 profiles (including noise chat)
+                for cj, cat, rel in (
+                    (chat_a, "work_project", "high"),
+                    (chat_b, "work_project", "medium"),
+                    (chat_noise, "broadcast_info", "noise"),
+                ):
+                    self.assertTrue(
+                        upsert_chat_profile(
+                            econn,
+                            {
+                                "chat_jid": cj,
+                                "engine": DEFAULT_LLM_ENGINE,
+                                "category": cat,
+                                "relevance": rel,
+                                "summary": f"Profile {cj}",
+                            },
+                        )
+                    )
+
+                # Stage 2 topics: smcc-stream links chat_a + chat_b; other-topic links chat_noise
+                replace_topics_for_engine(
+                    econn,
+                    DEFAULT_LLM_ENGINE,
+                    [
+                        {
+                            "topic_id": "smcc-stream",
+                            "name": "SMCC Project",
+                            "kind": "project",
+                            "summary": "Cross-chat SMCC stream",
+                            "entities": ["SMCC"],
+                            "chats": [
+                                {"chat_jid": chat_a, "role": "Design", "confidence": 0.95},
+                                {"chat_jid": chat_b, "role": "Site", "confidence": 0.9},
+                            ],
+                        },
+                        {
+                            "topic_id": "noise-topic",
+                            "name": "Promo Stream",
+                            "kind": "other",
+                            "summary": "Noise promo",
+                            "chats": [
+                                {"chat_jid": chat_noise, "role": "Promo", "confidence": 0.5},
+                            ],
+                        },
+                    ],
+                )
+
+                # Stage 3 data on chat_a (minutes+actions+receipt) and chat_noise (actions+receipt)
+                # Leave chat_b without Stage 3 minutes so pending_topic_briefings exercises fallback messages!
+                self.assertTrue(
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_a,
+                            "window_key": "2025-03",
+                            "task": "minutes",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "lang": "en",
+                            "text": "Approved curtain wall spec",
+                            "data_json": {
+                                "title": "SMCC Spec",
+                                "summary": "Curtain wall approved",
+                                "key_points": [{"text": "Curtain wall approved", "stanza_ids": ["STZ-TA-1"]}],
+                            },
+                        },
+                    )
+                )
+                self.assertTrue(
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_a,
+                            "window_key": "2025-03",
+                            "task": "actions",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "lang": "en",
+                            "text": "Inspect crane setup",
+                            "data_json": {
+                                "items": [
+                                    {
+                                        "kind": "task",
+                                        "title": "Inspect crane setup",
+                                        "owner": "Alice",
+                                        "due_or_start": "2025-03-15",
+                                        "stanza_id": "STZ-TA-1",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                )
+                self.assertTrue(
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_a,
+                            "window_key": "2025-03",
+                            "task": "receipt",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "lang": "en",
+                            "text": "Bolt Supply HKD 450",
+                            "data_json": {
+                                "receipts": [
+                                    {
+                                        "merchant": "Bolt Supply",
+                                        "date": "2025-03-12",
+                                        "currency": "HKD",
+                                        "total": 450,
+                                        "payer": "Alice",
+                                        "category": "supplies",
+                                        "summary": "Anchor bolts",
+                                        "stanza_id": "STZ-TA-1",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                )
+                self.assertTrue(
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_noise,
+                            "window_key": "2025-03",
+                            "task": "actions",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "lang": "en",
+                            "text": "Claim spam coupon",
+                            "data_json": {"items": [{"kind": "task", "title": "Claim spam coupon", "stanza_id": "STZ-TN-1"}]},
+                        },
+                    )
+                )
+                self.assertTrue(
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_noise,
+                            "window_key": "2025-03",
+                            "task": "receipt",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "lang": "en",
+                            "text": "Spam voucher HKD 10",
+                            "data_json": {
+                                "receipts": [
+                                    {
+                                        "merchant": "Spam Shop",
+                                        "date": "2025-03-12",
+                                        "currency": "HKD",
+                                        "total": 10,
+                                        "category": "other",
+                                        "summary": "Coupon",
+                                        "stanza_id": "STZ-TN-1",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            # Verify cross-chat C#M# ref_map built from Stage 3 (chat_a) + fallback messages (chat_b)
+            pending_smcc = pending_topic_briefings(vault_dir, topic_id="smcc-stream", engine=DEFAULT_LLM_ENGINE)
+            self.assertEqual(len(pending_smcc), 1)
+            ref_map = pending_smcc[0]["ref_map"]
+            self.assertIn("C1M1", ref_map)
+            self.assertEqual(ref_map["C1M1"], {"chat_jid": chat_a, "stanza_id": "STZ-TA-1"})
+            self.assertIn("C2M1", ref_map)
+            self.assertEqual(ref_map["C2M1"], {"chat_jid": chat_b, "stanza_id": "STZ-TB-1"})
+
+            def fake_briefing_runner(cmd, reqs, extra_env=None, on_result=None):
+                out = []
+                for r in reqs:
+                    rmap = r["ref_map"]
+                    refs_a = [rmap["C1M1"]] if "C1M1" in rmap else []
+                    refs_b = [rmap["C2M1"]] if "C2M1" in rmap else []
+                    row = {
+                        "topic_id": r["topic_id"],
+                        "window_key": r["window_key"],
+                        "engine": r["engine"],
+                        "lang": "en",
+                        "text": f"Briefing for {r['topic']['name']}",
+                        "data_json": {
+                            "title": f"{r['topic']['name']} Summary",
+                            "summary": "Cross-chat synthesis",
+                            "key_updates": [
+                                {"date": "2025-03-12", "text": "Spec approved & crane booked", "refs": refs_a + refs_b},
+                            ],
+                            "decisions": [],
+                            "open_questions": [],
+                        },
+                        "elapsed_ms": 40,
+                    }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            with patch("wa_vault.enrich.resolve_adapter_command", return_value=(["/bin/echo"], {}, None)):
+                br1 = run_topic_briefings(vault_dir, engine=DEFAULT_LLM_ENGINE, runner=fake_briefing_runner)
+                self.assertEqual(br1["pending"], 2)
+                self.assertEqual(br1["written"], 2)
+                self.assertEqual(br1["errors"], 0)
+
+                # Idempotency on second run
+                br2 = run_topic_briefings(vault_dir, engine=DEFAULT_LLM_ENGINE, runner=fake_briefing_runner)
+                self.assertEqual(br2["pending"], 0)
+                self.assertEqual(br2["written"], 0)
+
+            st = enrich_status(vault_dir)
+            self.assertEqual(st["total_topic_briefings"], 2)
+
+            with LayeredVaultReader(vault_dir) as reader:
+                topics = reader.list_topics()
+                by_tid = {it["topic_id"]: it for it in topics["items"]}
+                self.assertEqual(by_tid["smcc-stream"]["briefing_count"], 1)
+
+                # Noise exclusion by default, explicit chat_jid overrides, topics attached & facets computed
+                acts_default = reader.list_actions()
+                self.assertEqual(acts_default["total"], 1)
+                self.assertEqual(acts_default["items"][0]["chat_jid"], chat_a)
+                self.assertEqual([t["topic_id"] for t in acts_default["items"][0]["topics"]], ["smcc-stream"])
+                self.assertEqual([t["topic_id"] for t in acts_default["topics"]], ["smcc-stream"])
+
+                acts_noise_explicit = reader.list_actions(chat_jid=chat_noise)
+                self.assertEqual(acts_noise_explicit["total"], 1)
+                self.assertEqual(acts_noise_explicit["items"][0]["chat_jid"], chat_noise)
+
+                acts_topic = reader.list_actions(topic_id="smcc-stream")
+                self.assertEqual(acts_topic["total"], 1)
+                self.assertEqual(reader.list_actions(topic_id="nonexistent")["total"], 0)
+
+                rcpts_default = reader.list_receipts()
+                self.assertEqual(rcpts_default["total"], 1)
+                self.assertEqual(rcpts_default["items"][0]["merchant"], "Bolt Supply")
+                self.assertEqual([t["topic_id"] for t in rcpts_default["items"][0]["topics"]], ["smcc-stream"])
+                self.assertEqual([t["topic_id"] for t in rcpts_default["topics"]], ["smcc-stream"])
+
+                rcpts_noise_explicit = reader.list_receipts(chat_jid=chat_noise)
+                self.assertEqual(rcpts_noise_explicit["total"], 1)
+
+                rcpts_topic = reader.list_receipts(topic_id="smcc-stream")
+                self.assertEqual(rcpts_topic["total"], 1)
+                self.assertEqual(reader.list_receipts(topic_id="nonexistent")["total"], 0)
+
+                detail = reader.get_topic_detail("smcc-stream")
+                self.assertIsNotNone(detail)
+                assert detail is not None
+                self.assertEqual(detail["topic"]["briefing_count"], 1)
+                refs_resolved = detail["briefings"][0]["data"]["key_updates"][0]["refs"]
+                self.assertEqual(
+                    {r["chat_jid"]: r["chat_name"] for r in refs_resolved},
+                    {chat_a: "SMCC Design Group", chat_b: "Site Lead Bob"},
+                )
+                self.assertIsNone(reader.get_topic_detail("missing-topic-id"))
+
+            server = create_server(
+                vault_dir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=tmp / "locations.json",
+            )
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                def _get_json(path: str) -> tuple[int, dict[str, Any]]:
+                    with urllib.request.urlopen(f"{base}{path}", timeout=10) as resp:
+                        return resp.status, json.loads(resp.read())
+
+                st_d, body_d = _get_json("/api/enrichments/topics/smcc-stream")
+                self.assertEqual(st_d, 200)
+                self.assertEqual(body_d["topic"]["topic_id"], "smcc-stream")
+                self.assertEqual(len(body_d["briefings"]), 1)
+                self.assertEqual(body_d["actions"]["total"], 1)
+                self.assertEqual(body_d["receipts"]["total"], 1)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_404:
+                    urllib.request.urlopen(f"{base}/api/enrichments/topics/missing-topic-id", timeout=10)
+                self.assertEqual(ctx_404.exception.code, 404)
+                ctx_404.exception.close()
+
+                st_a, body_a = _get_json("/api/enrichments/actions?topic_id=smcc-stream")
+                self.assertEqual(st_a, 200)
+                self.assertEqual(body_a["total"], 1)
+                self.assertEqual(body_a["items"][0]["title"], "Inspect crane setup")
+
+                st_r, body_r = _get_json("/api/enrichments/receipts?topic_id=smcc-stream")
+                self.assertEqual(st_r, 200)
+                self.assertEqual(body_r["total"], 1)
+                self.assertEqual(body_r["items"][0]["merchant"], "Bolt Supply")
             finally:
                 server.shutdown()
                 server.server_close()

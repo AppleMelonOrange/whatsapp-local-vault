@@ -151,14 +151,19 @@
     infoThreadWindow: null,
     infoThreadEngineByTask: {},
     receiptsCategory: "",
+    receiptsTopic: "",
     receiptsItems: [],
     actionsKind: "",
+    actionsTopic: "",
     actionsItems: [],
     actionsCounts: { event: 0, task: 0, reminder: 0 },
     topicsMode: "topics",
     topicsKind: "",
     topicsItems: [],
     topicsCounts: null,
+    activeTopicId: null,
+    activeTopicDetail: null,
+    activeTopicBriefingWindow: null,
     profilesRelevance: "",
     profilesItems: [],
     profilesCounts: null,
@@ -3713,15 +3718,21 @@
     state.selectedStorageJids.clear();
     state.receiptsItems = [];
     state.receiptsCategory = "";
+    state.receiptsTopic = "";
     state.actionsItems = [];
     state.actionsKind = "";
+    state.actionsTopic = "";
     state.actionsCounts = { event: 0, task: 0, reminder: 0 };
     topicsLoadSeq += 1;
+    topicDetailLoadSeq += 1;
     profilesLoadSeq += 1;
     state.topicsMode = "topics";
     state.topicsKind = "";
     state.topicsItems = [];
     state.topicsCounts = null;
+    state.activeTopicId = null;
+    state.activeTopicDetail = null;
+    state.activeTopicBriefingWindow = null;
     state.profilesRelevance = "";
     state.profilesItems = [];
     state.profilesCounts = null;
@@ -3741,13 +3752,20 @@
     $("#sidebar-search-input").value = "";
     $("#receipts-search").value = "";
     $("#receipts-chat-filter").value = "";
+    $("#receipts-topic-filter").innerHTML = '<option value="">All topics</option>';
+    $("#receipts-topic-filter").value = "";
     $("#receipts-currency-filter").value = "";
     $("#receipts-list").innerHTML = "";
     $("#actions-search").value = "";
     $("#actions-chat-filter").value = "";
+    $("#actions-topic-filter").innerHTML = '<option value="">All topics</option>';
+    $("#actions-topic-filter").value = "";
     $("#actions-list").innerHTML = "";
     $("#topics-search").value = "";
     $("#topics-list").innerHTML = "";
+    $("#topic-detail-body").innerHTML = "";
+    $("#topic-detail-pane").classList.add("hidden");
+    $("#topics-mode-pills").classList.remove("hidden");
     $("#profiles-search").value = "";
     $("#profiles-category-filter").value = "";
     $("#profiles-list").innerHTML = "";
@@ -4471,6 +4489,7 @@
   let receiptsLoadSeq = 0;
   let actionsLoadSeq = 0;
   let topicsLoadSeq = 0;
+  let topicDetailLoadSeq = 0;
   let profilesLoadSeq = 0;
 
   const TOPIC_KIND_LABELS = {
@@ -4566,6 +4585,160 @@
     });
   }
 
+  function wireOpenTopicButtons(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-open-topic]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tid = (btn.dataset.openTopic || "").trim();
+        if (!tid) return;
+        openTopicDetail(tid);
+      });
+    });
+  }
+
+  function wireReceiptLightbox(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-receipt-lightbox]").forEach((img) => {
+      img.addEventListener("click", () => {
+        openLightbox(img.dataset.receiptLightbox, img.dataset.caption || "", img.dataset.stanza || null);
+      });
+    });
+  }
+
+  function wireCopyCommandButtons(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const ok = await copyTextToClipboard(btn.dataset.copyCmd || "");
+        showToast(ok ? "Copied CLI command" : "Copy failed");
+      });
+    });
+  }
+
+  function extractItemTopics(item) {
+    const out = [];
+    const seen = new Set();
+    const pushTopic = (tidRaw, nameRaw) => {
+      const tid = String(tidRaw || "").trim();
+      if (!tid || seen.has(tid)) return;
+      seen.add(tid);
+      const name = String(nameRaw || tid).trim() || tid;
+      out.push({ topic_id: tid, name });
+    };
+    if (Array.isArray(item?.topics)) {
+      for (const tp of item.topics) {
+        if (!tp) continue;
+        if (typeof tp === "string") {
+          pushTopic(tp, tp);
+        } else if (typeof tp === "object") {
+          pushTopic(tp.topic_id || tp.id, tp.name || tp.topic_name || tp.title || tp.topic_id || tp.id);
+        }
+      }
+    }
+    if (item?.topic_id) {
+      pushTopic(item.topic_id, item.topic_name || item.topic_title || item.topic_id);
+    }
+    return out;
+  }
+
+  function renderItemTopicChipsHtml(item) {
+    const topics = extractItemTopics(item);
+    if (!topics.length) return "";
+    return `<div class="card-topics-row">${topics.map((tp) =>
+      `<button type="button" class="topic-link-chip topic-link-chip-sm" data-open-topic="${escapeHtml(tp.topic_id)}" title="${escapeHtml(tp.name)}">${escapeHtml(tp.name)}</button>`
+    ).join("")}</div>`;
+  }
+
+  function syncTopicFilterOptions(selectEl, topicsList) {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    const byId = new Map();
+    for (const tp of Array.isArray(topicsList) ? topicsList : []) {
+      if (!tp) continue;
+      const tid = typeof tp === "string" ? tp.trim() : String(tp.topic_id || tp.id || "").trim();
+      if (!tid) continue;
+      const name = typeof tp === "string" ? tid : String(tp.name || tp.title || tid).trim();
+      if (!byId.has(tid)) byId.set(tid, name || tid);
+    }
+    const sorted = Array.from(byId.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+    selectEl.innerHTML = `<option value="">All topics</option>` + sorted
+      .map(([tid, name]) => `<option value="${escapeHtml(tid)}">${escapeHtml(name)}</option>`)
+      .join("");
+    selectEl.value = prev && byId.has(prev) ? prev : "";
+  }
+
+  function renderReceiptCardHtml(it, opts = {}) {
+    const showTopicChips = opts.showTopicChips !== false;
+    const chatNameByJid = opts.chatNameByJid instanceof Map ? opts.chatNameByJid : null;
+    const merchant = it.merchant || it.title || "Unknown Merchant";
+    const dateStr = it.date || (it.sent_ts ? fmtDate(it.sent_ts) : "") || it.window_key || "";
+    const hasThumb = it.media_sha256 && String(it.media_mime || "").toLowerCase().startsWith("image/");
+    const thumbUrl = hasThumb ? mediaUrlFor(it.media_sha256) : "";
+    const thumbHtml = hasThumb
+      ? `<img class="receipt-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" data-receipt-lightbox="${escapeHtml(thumbUrl)}" data-caption="${escapeHtml(merchant)}" data-stanza="${escapeHtml(it.stanza_id || "")}" alt="Receipt">`
+      : "";
+    const chatLabel = it.chat_name || (chatNameByJid && it.chat_jid ? chatNameByJid.get(it.chat_jid) : "") || it.chat_jid || "Chat";
+    const summary = it.summary || it.notes || it.text || "";
+    const payer = String(it.payer || "").trim();
+    const topicChipsHtml = showTopicChips ? renderItemTopicChipsHtml(it) : "";
+    return `
+      <article class="receipt-card">
+        <div class="receipt-card-body">
+          ${thumbHtml}
+          <div class="receipt-main">
+            <div class="receipt-card-top">
+              <span class="receipt-merchant">${escapeHtml(merchant)}</span>
+              <span class="receipt-amount">${formatReceiptAmount(it.amount ?? it.total, it.currency)}</span>
+            </div>
+            <div class="receipt-meta-row">
+              ${dateStr ? `<span class="muted small">${escapeHtml(dateStr)}</span>` : ""}
+              ${it.category ? `<span class="badge-category">${escapeHtml(it.category)}</span>` : ""}
+              ${payer ? `<span class="badge badge-payer" title="Payer: ${escapeHtml(payer)}">Payer: ${escapeHtml(payer)}</span>` : ""}
+            </div>
+            ${summary ? `<div class="receipt-summary">${escapeHtml(summary)}</div>` : ""}
+            ${topicChipsHtml}
+          </div>
+        </div>
+        <div class="receipt-card-foot">
+          <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
+          ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+        </div>
+      </article>
+    `;
+  }
+
+  function renderActionCardHtml(it, opts = {}) {
+    const showTopicChips = opts.showTopicChips !== false;
+    const chatNameByJid = opts.chatNameByJid instanceof Map ? opts.chatNameByJid : null;
+    const km = formatActionKindMeta(it.kind);
+    const chatLabel = it.chat_name || (chatNameByJid && it.chat_jid ? chatNameByJid.get(it.chat_jid) : "") || it.chat_jid || "Chat";
+    const notes = it.notes || it.summary || "";
+    const topicChipsHtml = showTopicChips ? renderItemTopicChipsHtml(it) : "";
+    return `
+      <article class="action-card">
+        <div class="action-card-top">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
+            <span class="badge ${km.cls}">${escapeHtml(km.label)}</span>
+            <span class="action-title">${escapeHtml(it.title || it.summary || "Untitled action")}</span>
+          </div>
+          ${it.due_or_start ? `<span class="muted small" style="white-space:nowrap">${escapeHtml(it.due_or_start)}</span>` : ""}
+        </div>
+        ${(it.owner || it.location) ? `
+          <div class="action-meta-chips">
+            ${it.owner ? `<span class="meta-chip">Owner: ${escapeHtml(it.owner)}</span>` : ""}
+            ${it.location ? `<span class="meta-chip">Loc: ${escapeHtml(it.location)}</span>` : ""}
+          </div>
+        ` : ""}
+        ${notes ? `<div class="action-notes">${escapeHtml(notes)}</div>` : ""}
+        ${topicChipsHtml}
+        <div class="action-card-foot">
+          <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
+          ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+        </div>
+      </article>
+    `;
+  }
+
   function syncChatFilterOptions(selectEl, items, extraChats = []) {
     if (!selectEl) return;
     const prev = selectEl.value;
@@ -4635,58 +4808,18 @@
       listEl.innerHTML = `
         <div class="domain-empty-state">
           <h3>${hasFilters ? "No receipts match these filters" : "No Extracted Receipts Yet"}</h3>
-          <p>${hasFilters ? "Try clearing your search, chat, currency, or category filters." : "Run local receipt extraction on your vault to populate merchant totals and deep links."}</p>
+          <p>${hasFilters ? "Try clearing your search, chat, topic, currency, or category filters." : "Run local receipt extraction on your vault to populate merchant totals and deep links."}</p>
           <div class="cmd-snippet"><code>${escapeHtml(cmd)}</code></div>
         </div>
       `;
       return;
     }
 
-    listEl.innerHTML = `<div class="domain-card-grid">${items.map((it) => {
-      const merchant = it.merchant || it.title || "Unknown Merchant";
-      const dateStr = it.date || (it.sent_ts ? fmtDate(it.sent_ts) : "") || it.window_key || "";
-      const hasThumb = it.media_sha256 && String(it.media_mime || "").toLowerCase().startsWith("image/");
-      const thumbUrl = hasThumb ? mediaUrlFor(it.media_sha256) : "";
-      const thumbHtml = hasThumb
-        ? `<img class="receipt-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" data-receipt-lightbox="${escapeHtml(thumbUrl)}" data-caption="${escapeHtml(merchant)}" data-stanza="${escapeHtml(it.stanza_id || "")}" alt="Receipt">`
-        : "";
-      const chatLabel = it.chat_name || it.chat_jid || "Chat";
-      const summary = it.summary || it.notes || it.text || "";
-      return `
-        <article class="receipt-card">
-          <div class="receipt-card-body">
-            ${thumbHtml}
-            <div class="receipt-main">
-              <div class="receipt-card-top">
-                <span class="receipt-merchant">${escapeHtml(merchant)}</span>
-                <span class="receipt-amount">${formatReceiptAmount(it.amount ?? it.total, it.currency)}</span>
-              </div>
-              <div class="receipt-meta-row">
-                ${dateStr ? `<span class="muted small">${escapeHtml(dateStr)}</span>` : ""}
-                ${it.category ? `<span class="badge-category">${escapeHtml(it.category)}</span>` : ""}
-              </div>
-              ${summary ? `<div class="receipt-summary">${escapeHtml(summary)}</div>` : ""}
-            </div>
-          </div>
-          <div class="receipt-card-foot">
-            <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
-            ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
-          </div>
-        </article>
-      `;
-    }).join("")}</div>`;
+    listEl.innerHTML = `<div class="domain-card-grid">${items.map((it) => renderReceiptCardHtml(it)).join("")}</div>`;
 
-    listEl.querySelectorAll("[data-open-chat]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const sid = btn.dataset.stanza;
-        openChat(btn.dataset.openChat, sid ? { aroundStanzaId: sid } : {});
-      });
-    });
-    listEl.querySelectorAll("[data-receipt-lightbox]").forEach((img) => {
-      img.addEventListener("click", () => {
-        openLightbox(img.dataset.receiptLightbox, img.dataset.caption || "", img.dataset.stanza || null);
-      });
-    });
+    wireOpenChatButtons(listEl);
+    wireOpenTopicButtons(listEl);
+    wireReceiptLightbox(listEl);
   }
 
   async function loadReceiptsView() {
@@ -4696,12 +4829,15 @@
 
     const q = $("#receipts-search").value.trim();
     const chatJid = $("#receipts-chat-filter").value;
+    const topicId = $("#receipts-topic-filter").value;
     const currency = $("#receipts-currency-filter").value;
     const category = state.receiptsCategory;
+    state.receiptsTopic = topicId;
 
     const params = new URLSearchParams({ limit: "200" });
     if (q) params.set("q", q);
     if (chatJid) params.set("chat_jid", chatJid);
+    if (topicId) params.set("topic_id", topicId);
     if (currency) params.set("currency", currency);
     if (category) params.set("category", category);
 
@@ -4720,9 +4856,11 @@
     const items = Array.isArray(data?.items) ? data.items : (Array.isArray(data?.receipts) ? data.receipts : []);
     state.receiptsItems = items;
     syncChatFilterOptions($("#receipts-chat-filter"), items, data?.chats || []);
+    syncTopicFilterOptions($("#receipts-topic-filter"), data?.topics || []);
+    state.receiptsTopic = $("#receipts-topic-filter").value;
     syncCurrencyFilterOptions($("#receipts-currency-filter"), items, data?.currencies || []);
     renderReceiptsKpis(items);
-    const hasFilters = Boolean(q || chatJid || currency || category);
+    const hasFilters = Boolean(q || chatJid || state.receiptsTopic || currency || category);
     renderReceiptsList(items, hasFilters);
   }
 
@@ -4763,7 +4901,7 @@
       listEl.innerHTML = `
         <div class="domain-empty-state">
           <h3>${hasFilters ? "No actions match these filters" : "No Extracted Events or Tasks Yet"}</h3>
-          <p>${hasFilters ? "Try clearing your search, chat, or kind filters." : "Run local action extraction on your vault to view chronological events, tasks, and reminders."}</p>
+          <p>${hasFilters ? "Try clearing your search, chat, topic, or kind filters." : "Run local action extraction on your vault to view chronological events, tasks, and reminders."}</p>
           <div class="cmd-snippet"><code>${escapeHtml(cmd)}</code></div>
         </div>
       `;
@@ -4786,33 +4924,7 @@
 
     listEl.innerHTML = `<div class="agenda-list">${sortedKeys.map((dayKey) => {
       const groupItems = groups.get(dayKey);
-      const cardsHtml = groupItems.map((it) => {
-        const km = formatActionKindMeta(it.kind);
-        const chatLabel = it.chat_name || it.chat_jid || "Chat";
-        const notes = it.notes || it.summary || "";
-        return `
-          <article class="action-card">
-            <div class="action-card-top">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
-                <span class="badge ${km.cls}">${escapeHtml(km.label)}</span>
-                <span class="action-title">${escapeHtml(it.title || it.summary || "Untitled action")}</span>
-              </div>
-              ${it.due_or_start ? `<span class="muted small" style="white-space:nowrap">${escapeHtml(it.due_or_start)}</span>` : ""}
-            </div>
-            ${(it.owner || it.location) ? `
-              <div class="action-meta-chips">
-                ${it.owner ? `<span class="meta-chip">Owner: ${escapeHtml(it.owner)}</span>` : ""}
-                ${it.location ? `<span class="meta-chip">Loc: ${escapeHtml(it.location)}</span>` : ""}
-              </div>
-            ` : ""}
-            ${notes ? `<div class="action-notes">${escapeHtml(notes)}</div>` : ""}
-            <div class="action-card-foot">
-              <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
-              ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
-            </div>
-          </article>
-        `;
-      }).join("");
+      const cardsHtml = groupItems.map((it) => renderActionCardHtml(it)).join("");
       return `
         <section class="agenda-group">
           <div class="agenda-date-header">
@@ -4824,12 +4936,8 @@
       `;
     }).join("")}</div>`;
 
-    listEl.querySelectorAll("[data-open-chat]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const sid = btn.dataset.stanza;
-        openChat(btn.dataset.openChat, sid ? { aroundStanzaId: sid } : {});
-      });
-    });
+    wireOpenChatButtons(listEl);
+    wireOpenTopicButtons(listEl);
   }
 
   async function loadActionsView() {
@@ -4839,11 +4947,14 @@
 
     const q = $("#actions-search").value.trim();
     const chatJid = $("#actions-chat-filter").value;
+    const topicId = $("#actions-topic-filter").value;
     const kind = state.actionsKind;
+    state.actionsTopic = topicId;
 
     const params = new URLSearchParams({ limit: "200" });
     if (kind) params.set("kind", kind);
     if (chatJid) params.set("chat_jid", chatJid);
+    if (topicId) params.set("topic_id", topicId);
     if (q) params.set("q", q);
 
     let data;
@@ -4862,8 +4973,10 @@
     state.actionsItems = items;
     state.actionsCounts = data?.counts_by_kind || null;
     syncChatFilterOptions($("#actions-chat-filter"), items, data?.chats || []);
+    syncTopicFilterOptions($("#actions-topic-filter"), data?.topics || []);
+    state.actionsTopic = $("#actions-topic-filter").value;
     renderActionsKpis(items, state.actionsCounts);
-    const hasFilters = Boolean(kind || chatJid || q);
+    const hasFilters = Boolean(kind || chatJid || state.actionsTopic || q);
     renderActionsAgenda(items, hasFilters);
   }
 
@@ -4873,6 +4986,10 @@
     receiptsSearchDebounce = setTimeout(loadReceiptsView, 180);
   });
   $("#receipts-chat-filter").addEventListener("change", loadReceiptsView);
+  $("#receipts-topic-filter").addEventListener("change", () => {
+    state.receiptsTopic = $("#receipts-topic-filter").value;
+    loadReceiptsView();
+  });
   $("#receipts-currency-filter").addEventListener("change", loadReceiptsView);
   $("#receipts-refresh-btn").addEventListener("click", loadReceiptsView);
   $$("#receipts-category-pills .pill").forEach((pill) => {
@@ -4889,6 +5006,10 @@
     actionsSearchDebounce = setTimeout(loadActionsView, 180);
   });
   $("#actions-chat-filter").addEventListener("change", loadActionsView);
+  $("#actions-topic-filter").addEventListener("change", () => {
+    state.actionsTopic = $("#actions-topic-filter").value;
+    loadActionsView();
+  });
   $("#actions-refresh-btn").addEventListener("click", loadActionsView);
   $$("#actions-kind-pills .pill").forEach((pill) => {
     pill.addEventListener("click", () => {
@@ -4904,6 +5025,12 @@
   function setTopicsMode(mode, opts = {}) {
     const nextMode = mode === "profiles" ? "profiles" : "topics";
     state.topicsMode = nextMode;
+    state.activeTopicId = null;
+    state.activeTopicDetail = null;
+    state.activeTopicBriefingWindow = null;
+    $("#topic-detail-pane").classList.add("hidden");
+    $("#topic-detail-body").innerHTML = "";
+    $("#topics-mode-pills").classList.remove("hidden");
     $$("#topics-mode-pills .pill").forEach((p) => {
       p.classList.toggle("active", (p.dataset.mode || "topics") === nextMode);
     });
@@ -4914,7 +5041,23 @@
     }
   }
 
+  function closeTopicDetail(opts = {}) {
+    topicDetailLoadSeq += 1;
+    state.activeTopicId = null;
+    state.activeTopicDetail = null;
+    state.activeTopicBriefingWindow = null;
+    $("#topic-detail-pane").classList.add("hidden");
+    $("#topic-detail-body").innerHTML = "";
+    $("#topics-mode-pills").classList.remove("hidden");
+    if (!opts.skipReturn) {
+      setTopicsMode(state.topicsMode || "topics", { skipLoad: Boolean(opts.skipLoad) });
+    }
+  }
+
   function loadTopicsSection() {
+    if (state.activeTopicId && !$("#topic-detail-pane").classList.contains("hidden")) {
+      return openTopicDetail(state.activeTopicId);
+    }
     if (state.topicsMode === "profiles") {
       return loadProfilesView();
     }
@@ -4977,8 +5120,11 @@
     }
 
     listEl.innerHTML = `<div class="topics-card-grid">${items.map((t) => {
+      const tid = String(t.topic_id || "").trim();
       const kindKey = String(t.kind || "other").trim().toLowerCase();
       const kindLabel = formatTopicKindLabel(kindKey);
+      const titleText = t.name || tid || "Untitled Topic";
+      const hasBriefing = Number(t.briefing_count || 0) > 0;
       const chats = Array.isArray(t.chats) ? t.chats : [];
       const chatsHtml = chats.length
         ? `<div class="topic-chats-list">${chats.map((ch) => {
@@ -5000,18 +5146,301 @@
       return `
         <article class="topic-card">
           <div class="topic-card-top">
-            <h3 class="topic-name">${escapeHtml(t.name || t.topic_id || "Untitled Topic")}</h3>
-            <span class="badge badge-topic-kind badge-topic-kind-${escapeHtml(kindKey)}">${escapeHtml(kindLabel)}</span>
+            <h3 class="topic-name">${tid
+              ? `<button type="button" class="topic-name-btn" data-open-topic="${escapeHtml(tid)}">${escapeHtml(titleText)}</button>`
+              : escapeHtml(titleText)}</h3>
+            <div class="topic-card-badges">
+              ${hasBriefing ? `<span class="badge badge-briefing-ready">Briefing ready</span>` : ""}
+              <span class="badge badge-topic-kind badge-topic-kind-${escapeHtml(kindKey)}">${escapeHtml(kindLabel)}</span>
+            </div>
           </div>
           ${t.summary ? `<div class="topic-summary">${escapeHtml(t.summary)}</div>` : ""}
           ${renderEntityChips(t.entities)}
           ${t.rationale ? `<div class="topic-rationale muted small">${escapeHtml(t.rationale)}</div>` : ""}
           ${chatsHtml}
+          ${tid ? `
+            <div class="topic-card-foot">
+              <button type="button" class="btn btn-sm btn-ghost" data-open-topic="${escapeHtml(tid)}">Open Workspace</button>
+            </div>
+          ` : ""}
         </article>
       `;
     }).join("")}</div>`;
 
     wireOpenChatButtons(listEl);
+    wireOpenTopicButtons(listEl);
+  }
+
+  function extractBriefingSourceRefs(entry, chatNameByJid) {
+    const rawRefs = Array.isArray(entry?.source_refs)
+      ? entry.source_refs
+      : (Array.isArray(entry?.refs) ? entry.refs : (Array.isArray(entry?.sources) ? entry.sources : []));
+    const refs = [];
+    for (const r of rawRefs) {
+      if (!r || typeof r !== "object") continue;
+      const cjid = String(r.chat_jid || "").trim();
+      const sid = String(r.stanza_id || "").trim();
+      if (!cjid && !sid) continue;
+      const cname = String(r.chat_name || (cjid && chatNameByJid.get(cjid)) || cjid || "Chat").trim();
+      refs.push({ chat_jid: cjid, chat_name: cname, stanza_id: sid });
+    }
+    if (!refs.length && entry?.chat_jid) {
+      const cjid = String(entry.chat_jid).trim();
+      const sid = String(entry.stanza_id || "").trim();
+      const cname = String(entry.chat_name || chatNameByJid.get(cjid) || cjid || "Chat").trim();
+      refs.push({ chat_jid: cjid, chat_name: cname, stanza_id: sid });
+    }
+    return refs;
+  }
+
+  function renderBriefingRefChipsHtml(refs) {
+    if (!refs.length) return "";
+    return `<span class="briefing-ref-chips">${refs.map((ref) =>
+      ref.chat_jid
+        ? `<button type="button" class="source-chip-btn" data-open-chat="${escapeHtml(ref.chat_jid)}" data-stanza="${escapeHtml(ref.stanza_id || "")}">${escapeHtml(ref.chat_name)} · Jump</button>`
+        : `<span class="meta-chip">${escapeHtml(ref.chat_name)}</span>`
+    ).join("")}</span>`;
+  }
+
+  function renderBriefingTextListHtml(title, items, chatNameByJid) {
+    if (!Array.isArray(items) || !items.length) return "";
+    const rowsHtml = items.map((it) => {
+      if (typeof it === "string") {
+        const txt = it.trim();
+        return txt ? `<li class="minutes-bullet-item">${escapeHtml(txt)}</li>` : "";
+      }
+      if (!it || typeof it !== "object") return "";
+      const txt = String(it.text || it.summary || it.decision || it.question || it.title || "").trim();
+      if (!txt) return "";
+      const refs = extractBriefingSourceRefs(it, chatNameByJid);
+      return `<li class="minutes-bullet-item">${escapeHtml(txt)}${renderBriefingRefChipsHtml(refs)}</li>`;
+    }).filter(Boolean).join("");
+    if (!rowsHtml) return "";
+    return `<div class="minutes-subhead">${escapeHtml(title)}</div><ul class="minutes-bullets">${rowsHtml}</ul>`;
+  }
+
+  function renderTopicBriefingSectionHtml(briefings, chatNameByJid) {
+    if (!briefings.length) {
+      const cmd = "wa-vault enrich --scope briefings";
+      return `
+        <section class="topic-detail-section card">
+          <div class="topic-section-head">
+            <h2>Cross-Chat Briefing</h2>
+          </div>
+          <div class="domain-empty-state">
+            <h3>No Cross-Chat Briefing Yet</h3>
+            <p>Generate a cross-chat briefing to unify chronological updates, decisions, and open questions across linked chats.</p>
+            <div class="cmd-snippet">
+              <code>${escapeHtml(cmd)}</code>
+              <button type="button" class="btn btn-sm btn-ghost" data-copy-cmd="${escapeHtml(cmd)}">Copy</button>
+            </div>
+          </div>
+        </section>
+      `;
+    }
+
+    const normalized = briefings.map((b, idx) => {
+      const parsed = parseEnrichEntryData(b);
+      const wkey = String(parsed.window_key || parsed.window || parsed.key || `window-${idx + 1}`);
+      return { ...parsed, _windowKey: wkey };
+    });
+
+    const activeWinKey = normalized.some((b) => b._windowKey === state.activeTopicBriefingWindow)
+      ? state.activeTopicBriefingWindow
+      : normalized[0]._windowKey;
+    state.activeTopicBriefingWindow = activeWinKey;
+    const active = normalized.find((b) => b._windowKey === activeWinKey) || normalized[0];
+
+    const selectorHtml = normalized.length > 1
+      ? `<select id="topic-briefing-window-select" class="compact-select">${normalized.map((b) =>
+          `<option value="${escapeHtml(b._windowKey)}"${b._windowKey === activeWinKey ? " selected" : ""}>${escapeHtml(b._windowKey)}</option>`
+        ).join("")}</select>`
+      : (active._windowKey ? `<span class="badge-chat">Window: ${escapeHtml(active._windowKey)}</span>` : "");
+
+    const summaryText = String(active.summary || active.executive_summary || active.text || "").trim();
+    const rawUpdates = Array.isArray(active.key_updates) ? active.key_updates : [];
+    const sortedUpdates = rawUpdates
+      .map((u, idx) => ({ u, idx, date: String((typeof u === "object" && u ? (u.date || u.when || u.day) : "") || "").trim() }))
+      .sort((a, b) => {
+        if (a.date && b.date) {
+          const cmp = a.date.localeCompare(b.date);
+          if (cmp !== 0) return cmp;
+        } else if (a.date && !b.date) {
+          return -1;
+        } else if (!a.date && b.date) {
+          return 1;
+        }
+        return a.idx - b.idx;
+      });
+
+    const updatesHtml = sortedUpdates.length
+      ? `
+        <div class="minutes-subhead">Key Updates</div>
+        <div class="briefing-updates-list">
+          ${sortedUpdates.map(({ u, date }) => {
+            const text = typeof u === "string"
+              ? u.trim()
+              : String(u?.text || u?.summary || u?.update || "").trim();
+            if (!text && !date) return "";
+            const refs = typeof u === "object" && u ? extractBriefingSourceRefs(u, chatNameByJid) : [];
+            return `
+              <div class="briefing-update-item">
+                ${date ? `<span class="briefing-update-date">${escapeHtml(date)}</span>` : ""}
+                <div class="briefing-update-body">
+                  <span>${escapeHtml(text)}</span>
+                  ${renderBriefingRefChipsHtml(refs)}
+                </div>
+              </div>
+            `;
+          }).filter(Boolean).join("")}
+        </div>
+      `
+      : "";
+
+    const decisionsHtml = renderBriefingTextListHtml("Decisions", active.decisions, chatNameByJid);
+    const questionsHtml = renderBriefingTextListHtml("Open Questions", active.open_questions, chatNameByJid);
+    const hasContent = Boolean(active.title || summaryText || updatesHtml || decisionsHtml || questionsHtml);
+
+    return `
+      <section class="topic-detail-section card">
+        <div class="topic-section-head">
+          <h2>Cross-Chat Briefing</h2>
+          ${selectorHtml}
+        </div>
+        ${active.title ? `<div class="minutes-title">${escapeHtml(active.title)}</div>` : ""}
+        ${summaryText ? `<div class="topic-briefing-summary">${escapeHtml(summaryText)}</div>` : ""}
+        ${updatesHtml}
+        ${decisionsHtml}
+        ${questionsHtml}
+        ${!hasContent ? `<div class="muted small">Briefing entry contains no structured details for this window.</div>` : ""}
+      </section>
+    `;
+  }
+
+  function renderTopicDetailBody(data, fallbackTopicId) {
+    const bodyEl = $("#topic-detail-body");
+    const topic = data?.topic && typeof data.topic === "object" ? data.topic : (data || {});
+    const topicId = String(topic.topic_id || fallbackTopicId || "").trim();
+    const title = String(topic.name || topicId || "Topic Workspace");
+    const kindKey = String(topic.kind || "other").trim().toLowerCase();
+    const kindLabel = formatTopicKindLabel(kindKey);
+    const chats = Array.isArray(topic.chats)
+      ? topic.chats
+      : (Array.isArray(data?.chats) ? data.chats : []);
+    const chatNameByJid = new Map();
+    for (const c of state.allChats) {
+      if (c?.chat_jid) chatNameByJid.set(c.chat_jid, c.display_name || c.chat_jid);
+    }
+    for (const ch of chats) {
+      if (ch?.chat_jid) {
+        chatNameByJid.set(ch.chat_jid, ch.chat_name || ch.display_name || chatNameByJid.get(ch.chat_jid) || ch.chat_jid);
+      }
+    }
+
+    const linkedChatPillsHtml = chats.length
+      ? `<div class="topic-detail-chats-row">${chats.map((ch) => {
+          const cname = ch.chat_name || ch.display_name || ch.chat_jid || "Chat";
+          const roleHtml = ch.role ? `<span class="topic-chat-pill-role">${escapeHtml(ch.role)}</span>` : "";
+          if (!ch.chat_jid) {
+            return `<span class="topic-chat-pill topic-chat-pill-static">${escapeHtml(cname)}${roleHtml}</span>`;
+          }
+          return `<button type="button" class="topic-chat-pill" data-open-chat="${escapeHtml(ch.chat_jid)}" title="Open chat ${escapeHtml(cname)}">${escapeHtml(cname)}${roleHtml}</button>`;
+        }).join("")}</div>`
+      : "";
+
+    const headerHtml = `
+      <section class="topic-detail-header card">
+        <div class="topic-detail-header-top">
+          <h2 class="topic-detail-title">${escapeHtml(title)}</h2>
+          <span class="badge badge-topic-kind badge-topic-kind-${escapeHtml(kindKey)}">${escapeHtml(kindLabel)}</span>
+        </div>
+        ${topic.summary ? `<div class="topic-detail-summary">${escapeHtml(topic.summary)}</div>` : ""}
+        ${renderEntityChips(topic.entities)}
+        ${topic.rationale ? `<div class="topic-rationale muted small">${escapeHtml(topic.rationale)}</div>` : ""}
+        ${linkedChatPillsHtml}
+      </section>
+    `;
+
+    const briefings = Array.isArray(data?.briefings)
+      ? data.briefings
+      : (Array.isArray(topic.briefings) ? topic.briefings : []);
+    const briefingHtml = renderTopicBriefingSectionHtml(briefings, chatNameByJid);
+
+    const actions = Array.isArray(data?.actions)
+      ? data.actions
+      : (Array.isArray(topic.actions) ? topic.actions : []);
+    const actionsHtml = `
+      <section class="topic-detail-section">
+        <div class="topic-section-head">
+          <h2>Cross-Chat Actions &amp; Events</h2>
+          <span class="badge-chat">${actions.length.toLocaleString()}</span>
+        </div>
+        ${actions.length
+          ? `<div class="topic-detail-actions-grid">${actions.map((it) => renderActionCardHtml(it, { showTopicChips: false, chatNameByJid })).join("")}</div>`
+          : `<div class="topic-section-empty muted small">No extracted actions or events linked to this topic yet.</div>`}
+      </section>
+    `;
+
+    const receipts = Array.isArray(data?.receipts)
+      ? data.receipts
+      : (Array.isArray(topic.receipts) ? topic.receipts : []);
+    const receiptsHtml = `
+      <section class="topic-detail-section">
+        <div class="topic-section-head">
+          <h2>Cross-Chat Receipts &amp; Payments</h2>
+          <span class="badge-chat">${receipts.length.toLocaleString()}</span>
+        </div>
+        ${receipts.length
+          ? `<div class="domain-card-grid">${receipts.map((it) => renderReceiptCardHtml(it, { showTopicChips: false, chatNameByJid })).join("")}</div>`
+          : `<div class="topic-section-empty muted small">No extracted receipts or payments linked to this topic yet.</div>`}
+      </section>
+    `;
+
+    bodyEl.innerHTML = headerHtml + briefingHtml + actionsHtml + receiptsHtml;
+
+    const winSel = bodyEl.querySelector("#topic-briefing-window-select");
+    if (winSel) {
+      winSel.addEventListener("change", () => {
+        state.activeTopicBriefingWindow = winSel.value;
+        renderTopicDetailBody(state.activeTopicDetail, topicId);
+      });
+    }
+    wireCopyCommandButtons(bodyEl);
+    wireOpenChatButtons(bodyEl);
+    wireReceiptLightbox(bodyEl);
+  }
+
+  async function openTopicDetail(topicId) {
+    const tid = String(topicId || "").trim();
+    if (!tid) return;
+    const seq = ++topicDetailLoadSeq;
+    state.activeTopicId = tid;
+    state.activeTopicDetail = null;
+    state.activeTopicBriefingWindow = null;
+
+    if (state.view !== "topics") {
+      switchView("topics", { skipLoad: true });
+    }
+    $("#topics-pane").classList.add("hidden");
+    $("#profiles-pane").classList.add("hidden");
+    $("#topics-mode-pills").classList.add("hidden");
+    $("#topic-detail-pane").classList.remove("hidden");
+
+    const bodyEl = $("#topic-detail-body");
+    bodyEl.innerHTML = loadingMarkup("Loading topic workspace…");
+
+    let data;
+    try {
+      data = await api(`/api/enrichments/topics/${encodeURIComponent(tid)}`);
+    } catch (err) {
+      if (seq !== topicDetailLoadSeq) return;
+      bodyEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load topic workspace: ${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== topicDetailLoadSeq) return;
+
+    state.activeTopicDetail = data;
+    renderTopicDetailBody(data, tid);
   }
 
   async function loadTopicsView() {
@@ -5113,12 +5542,22 @@
       const metaLine = formatProfileMetaLine(item);
       const topics = Array.isArray(item.topics) ? item.topics : [];
       const topicChips = topics
-        .map((tp) => (typeof tp === "string" ? tp : (tp?.name || tp?.topic_name || tp?.topic_id || "")))
-        .map((name) => String(name || "").trim())
+        .map((tp) => {
+          if (typeof tp === "string") {
+            const name = tp.trim();
+            return name ? { topicId: "", name } : null;
+          }
+          if (!tp || typeof tp !== "object") return null;
+          const topicId = String(tp.topic_id || "").trim();
+          const name = String(tp.name || tp.topic_name || topicId || "").trim();
+          return name ? { topicId, name } : null;
+        })
         .filter(Boolean);
 
       const topicChipsHtml = topicChips.length
-        ? `<div class="profile-topics-row">${topicChips.map((name) => `<button type="button" class="topic-link-chip" data-jump-topic="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")}</div>`
+        ? `<div class="profile-topics-row">${topicChips.map((c) =>
+            `<button type="button" class="topic-link-chip" data-jump-topic="${escapeHtml(c.name)}"${c.topicId ? ` data-topic-id="${escapeHtml(c.topicId)}"` : ""}>${escapeHtml(c.name)}</button>`
+          ).join("")}</div>`
         : "";
 
       return `
@@ -5146,6 +5585,11 @@
     wireOpenChatButtons(listEl);
     listEl.querySelectorAll("[data-jump-topic]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const topicId = (btn.dataset.topicId || "").trim();
+        if (topicId) {
+          openTopicDetail(topicId);
+          return;
+        }
         const topicName = btn.dataset.jumpTopic || "";
         state.topicsKind = "";
         $$("#topics-kind-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.kind || "") === ""));
@@ -5193,6 +5637,7 @@
   }
 
   $("#topics-refresh-btn").addEventListener("click", loadTopicsSection);
+  $("#topic-detail-back-btn").addEventListener("click", () => closeTopicDetail());
   $$("#topics-mode-pills .pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       setTopicsMode(pill.dataset.mode || "topics");

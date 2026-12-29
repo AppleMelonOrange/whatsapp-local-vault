@@ -3407,3 +3407,226 @@ code {
   background: var(--bg-input);
   color: var(--text-muted);
 }
+
+/* Part B Step 4: Topic Workspace Detail + Topic Filters & Badges */
+.topic-name-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+  word-break: break-word;
+}
+.topic-name-btn:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.topic-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.badge-briefing-ready {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.topic-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.card-topics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+.topic-link-chip-sm {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.badge-payer {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.topic-detail-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+#topic-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.topic-detail-header {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.topic-detail-header-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.topic-detail-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text-main);
+  word-break: break-word;
+  min-width: 0;
+}
+.topic-detail-summary {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-main);
+  word-break: break-word;
+}
+.topic-detail-chats-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.topic-chat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-header);
+  color: var(--text-main);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  word-break: break-word;
+}
+.topic-chat-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.topic-chat-pill-static {
+  cursor: default;
+}
+.topic-chat-pill-static:hover {
+  border-color: var(--border);
+  background: var(--bg-header);
+  color: var(--text-main);
+}
+.topic-chat-pill-role {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-transform: capitalize;
+}
+.topic-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.topic-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.topic-section-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.topic-section-empty {
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  background: var(--bg-header);
+}
+.topic-briefing-summary {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-main);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.briefing-updates-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.briefing-update-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-header);
+  border: 1px solid var(--border);
+}
+.briefing-update-date {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.briefing-update-body {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-main);
+  word-break: break-word;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+.briefing-ref-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  vertical-align: middle;
+}
+.topic-detail-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 768px) {
+  .topic-detail-actions-grid {
+    grid-template-columns: 1fr;
+  }
+  .briefing-update-item {
+    flex-direction: column;
+    gap: 6px;
+  }
+  #topic-briefing-window-select {
+    width: 100%;
+  }
+}

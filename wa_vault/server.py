@@ -764,6 +764,9 @@ def _make_handler(app: VaultApp):
                 return self._handle_enrichments_minutes(qs)
             if path == "/api/enrichments/topics":
                 return self._handle_enrichments_topics(qs)
+            if path.startswith("/api/enrichments/topics/"):
+                topic_id = unquote(path[len("/api/enrichments/topics/") :]).strip("/")
+                return self._handle_enrichments_topic_detail(topic_id, qs)
             if path == "/api/enrichments/profiles":
                 return self._handle_enrichments_profiles(qs)
             if path == "/api/search":
@@ -2366,9 +2369,17 @@ def _make_handler(app: VaultApp):
             odir = app.overlay_dir_for(vdir)
             if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json(
-                    {"has_enrich": False, "total": 0, "chats": [], "currencies": [], "items": []}
+                    {
+                        "has_enrich": False,
+                        "total": 0,
+                        "chats": [],
+                        "currencies": [],
+                        "topics": [],
+                        "items": [],
+                    }
                 )
             chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            topic_id = (qs.get("topic_id", [""])[0] or "").strip() or None
             window_key = (qs.get("window_key", [""])[0] or "").strip() or None
             q = (qs.get("q", [""])[0] or "").strip() or None
             currency = (qs.get("currency", [""])[0] or "").strip() or None
@@ -2377,6 +2388,7 @@ def _make_handler(app: VaultApp):
             with LayeredVaultReader(vdir, odir) as reader:
                 payload = reader.list_receipts(
                     chat_jid=chat_jid,
+                    topic_id=topic_id,
                     window_key=window_key,
                     q=q,
                     currency=currency,
@@ -2397,11 +2409,13 @@ def _make_handler(app: VaultApp):
                         "total": 0,
                         "counts_by_kind": {"event": 0, "task": 0, "reminder": 0},
                         "chats": [],
+                        "topics": [],
                         "items": [],
                     }
                 )
             kind = (qs.get("kind", [""])[0] or "").strip() or None
             chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            topic_id = (qs.get("topic_id", [""])[0] or "").strip() or None
             window_key = (qs.get("window_key", [""])[0] or "").strip() or None
             q = (qs.get("q", [""])[0] or "").strip() or None
             limit = self._parse_query_limit(qs, 200, 500)
@@ -2409,6 +2423,7 @@ def _make_handler(app: VaultApp):
                 payload = reader.list_actions(
                     kind=kind,
                     chat_jid=chat_jid,
+                    topic_id=topic_id,
                     window_key=window_key,
                     q=q,
                     limit=limit,
@@ -2463,6 +2478,22 @@ def _make_handler(app: VaultApp):
                     q=q,
                     limit=limit,
                 )
+            self._send_json(payload)
+
+        def _handle_enrichments_topic_detail(self, topic_id: str, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            if not topic_id:
+                return self._send_json({"error": "Topic not found"}, 404)
+            engine = (qs.get("engine", [""])[0] or "").strip() or None
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.get_topic_detail(topic_id, engine=engine)
+            if payload is None:
+                return self._send_json({"error": "Topic not found"}, 404)
             self._send_json(payload)
 
         def _handle_enrichments_profiles(self, qs: dict[str, list[str]]) -> None:

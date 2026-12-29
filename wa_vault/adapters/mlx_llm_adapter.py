@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-"""Offline JSONL adapter for mlx_lm (Stage 1 chat profiling & Stage 2 topic clustering)."""
+"""Offline JSONL adapter for mlx_lm (profiling, clustering, thread extraction, topic briefings)."""
 
 from __future__ import annotations
 
@@ -37,10 +37,48 @@ TOPIC_KINDS: tuple[str, ...] = (
     "social",
     "other",
 )
+ACTION_KINDS: tuple[str, ...] = ("task", "reminder", "event")
+RECEIPT_CATEGORIES: tuple[str, ...] = (
+    "food",
+    "transport",
+    "shopping",
+    "bills",
+    "tech",
+    "travel",
+    "other",
+)
+THREAD_TASKS: tuple[str, ...] = ("minutes", "actions", "receipt")
+
+_CURRENCY_MAP: dict[str, str] = {
+    "HK$": "HKD",
+    "HKD": "HKD",
+    "港幣": "HKD",
+    "港元": "HKD",
+    "US$": "USD",
+    "USD": "USD",
+    "JP¥": "JPY",
+    "JP￥": "JPY",
+    "JPY": "JPY",
+    "円": "JPY",
+    "RMB": "CNY",
+    "CNY": "CNY",
+    "人民幣": "CNY",
+    "¥": "CNY",
+    "￥": "CNY",
+    "NT$": "TWD",
+    "TWD": "TWD",
+    "MOP$": "MOP",
+    "MOP": "MOP",
+    "€": "EUR",
+    "EUR": "EUR",
+    "£": "GBP",
+    "GBP": "GBP",
+}
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 
 PROFILE_SYSTEM_PROMPT = (
     "You classify a WhatsApp chat for a private, strictly local personal archive. "
@@ -97,6 +135,98 @@ CLUSTER_SYSTEM_PROMPT = (
     "chats that represent a clearly distinct ongoing project/stream.\n"
     "- Cite ONLY exact `chat_jid` strings present in the input `chats` array. Never invent `chat_jid`s.\n"
     "- Prefer concise, non-overlapping topics; a chat may belong to multiple topics only when genuinely dual-purpose."
+)
+
+MINUTES_SYSTEM_PROMPT = (
+    "You produce concise, factual meeting/thread minutes for a private, strictly local personal "
+    "WhatsApp archive. Use the chat profile, linked topics, local timestamps, reply references, "
+    "and message transcript together. Match Hong Kong Traditional Chinese or English naturally "
+    "to the conversation.\n\n"
+    "Output ONLY one valid JSON object with these exact keys:\n"
+    "{\n"
+    '  "title": "Concise window title",\n'
+    '  "summary": "1-3 factual sentences summarizing what happened in this window.",\n'
+    '  "key_points": [{"text": "Factual key point", "refs": ["M1"]}],\n'
+    '  "decisions": [{"text": "Confirmed decision", "refs": ["M2"]}],\n'
+    '  "open_questions": [{"text": "Unresolved question or pending item", "refs": ["M3"]}]\n'
+    "}\n\n"
+    "Rules:\n"
+    "- Cite ONLY exact `M#` message tags present in the transcript. Never invent tags or facts.\n"
+    "- Keep bullets concrete and non-redundant; use empty arrays `[]` when a section has no items."
+)
+
+ACTIONS_SYSTEM_PROMPT = (
+    "You extract concrete actionable tasks, reminders, and scheduled events from a WhatsApp thread "
+    "for a private local archive. Use the Stage 1 chat profile, Stage 2 linked topics, and each "
+    "bubble's local date, weekday, and time together.\n\n"
+    "Output ONLY one valid JSON object with this exact key:\n"
+    "{\n"
+    '  "items": [\n'
+    "    {\n"
+    '      "kind": "task" | "reminder" | "event",\n'
+    '      "title": "Short concrete action or event title",\n'
+    '      "due_or_start": "YYYY-MM-DD or YYYY-MM-DDTHH:MM, or empty string if undated",\n'
+    '      "owner": "Person responsible (e.g. Me, Alice), or empty string",\n'
+    '      "location": "Location or link if stated, or empty string",\n'
+    '      "notes": "Brief context if useful, or empty string",\n'
+    '      "ref": "EXACT M# tag of the source bubble"\n'
+    "    }\n"
+    "  ]\n"
+    "}\n\n"
+    "Strict precision rules:\n"
+    "- Extract ONLY concrete actionable commitments, deadlines, or scheduled events relevant to "
+    "`Me` or the active project/household.\n"
+    "- Explicitly IGNORE past completed items (e.g. 'already sent', 'done', 'paid already'), "
+    "casual banter or hypotheticals (e.g. 'maybe sometime', 'let's catch up soon'), jokes, "
+    "restaurant menus, and third-party broadcasts/promos.\n"
+    "- Resolve relative dates ('tomorrow', 'this Friday', 'next Monday') into ISO `YYYY-MM-DD` "
+    "(or `YYYY-MM-DDTHH:MM` when a time is given) using the exact source bubble's local date and weekday.\n"
+    "- Cite ONLY an exact `M#` tag present in the transcript. If nothing qualifies, return `{\"items\": []}`."
+)
+
+RECEIPT_SYSTEM_PROMPT = (
+    "You extract verified payment receipts and purchase records from a WhatsApp thread for a "
+    "private local archive. Follow a strict proof-first standard.\n\n"
+    "Output ONLY one valid JSON object with this exact key:\n"
+    "{\n"
+    '  "receipts": [\n'
+    "    {\n"
+    '      "merchant": "Merchant or payee name",\n'
+    '      "date": "YYYY-MM-DD (resolve missing year from the source bubble local date)",\n'
+    '      "currency": "ISO code e.g. HKD, USD, CNY, JPY, TWD, MOP, EUR, GBP",\n'
+    '      "total": 128.5,\n'
+    '      "payer": "Person who paid if stated, or empty string",\n'
+    '      "category": "food" | "transport" | "shopping" | "bills" | "tech" | "travel" | "other",\n'
+    '      "summary": "Brief factual description of what was paid for",\n'
+    '      "ref": "EXACT M# tag of the proof message (prefer attachment/OCR bubble)"\n'
+    "    }\n"
+    "  ]\n"
+    "}\n\n"
+    "Strict proof-first rules:\n"
+    "- Extract ONLY actual completed payments, purchase receipts, invoices, or FPS/PayMe/bank-transfer slips.\n"
+    "- Explicitly IGNORE restaurant menus, price quotes/estimates, stock/market numbers, news figures, "
+    "and casual chatter mentioning amounts (e.g. 'maybe around $500').\n"
+    "- When an image/PDF receipt attachment or OCR message exists for the payment, prefer citing that `M#` tag.\n"
+    "- Resolve any missing year from the cited bubble's local timestamp.\n"
+    "- Cite ONLY an exact `M#` tag present in the transcript. If no verified payment exists, return `{\"receipts\": []}`."
+)
+
+TOPIC_BRIEFING_SYSTEM_PROMPT = (
+    "You synthesize ONE unified cross-chat briefing for a Topic/Project across its linked WhatsApp "
+    "chats in a private local archive. Highlight how discussions, decisions, actions, and receipts "
+    "across the chats connect. Match Hong Kong Traditional Chinese or English naturally to the source content.\n\n"
+    "Output ONLY one valid JSON object with these exact keys:\n"
+    "{\n"
+    '  "title": "Concise cross-chat briefing title",\n'
+    '  "summary": "2-4 factual sentences synthesizing the overall status across all linked chats.",\n'
+    '  "key_updates": [{"date": "YYYY-MM-DD or empty string", "text": "Connected update", "refs": ["C1M1"]}],\n'
+    '  "decisions": [{"text": "Confirmed cross-chat decision", "refs": ["C1M1", "C2M1"]}],\n'
+    '  "open_questions": [{"text": "Open question or pending dependency", "refs": ["C2M1"]}]\n'
+    "}\n\n"
+    "Rules:\n"
+    "- Cite ONLY exact `C#M#` tags present in the input digests. Never invent tags or facts.\n"
+    "- Connect related threads across chats instead of merely copying separate per-chat summaries.\n"
+    "- Use empty arrays `[]` when a section has no items."
 )
 
 
@@ -264,6 +394,332 @@ def _sanitize_topics_output(
     return out
 
 
+def normalize_currency(raw: str | None) -> str | None:
+    """Normalize common currency symbols and CJK labels into ISO codes."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    compact_upper = re.sub(r"\s+", "", cleaned).upper()
+    if compact_upper in _CURRENCY_MAP:
+        return _CURRENCY_MAP[compact_upper]
+    if compact_upper.isascii() and compact_upper.isalpha() and 1 <= len(compact_upper) <= 5:
+        return compact_upper
+    return cleaned
+
+
+def _infer_lang(text: str, lang_hint: str = "auto") -> str:
+    hint = str(lang_hint or "").strip()
+    if hint and hint.lower() != "auto":
+        return hint
+    return "zh-Hant" if _CJK_RE.search(text or "") else "en"
+
+
+def _parse_amount(val: Any) -> float | int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        if val != val or val in (float("inf"), float("-inf")):
+            return None
+        return round(float(val), 2) if isinstance(val, float) else val
+    s = str(val).strip().replace(",", "")
+    if not s:
+        return None
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        num = float(m.group(0))
+    except ValueError:
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return int(num) if num.is_integer() and "." not in m.group(0) else round(num, 2)
+
+
+def _map_m_refs(raw_refs: Any, ref_map: dict[str, str]) -> list[str]:
+    if not isinstance(raw_refs, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_refs:
+        tag = str(item or "").strip()
+        if not tag or tag not in ref_map:
+            continue
+        stz = str(ref_map[tag] or "").strip()
+        if not stz or stz in seen:
+            continue
+        seen.add(stz)
+        out.append(stz)
+    return out
+
+
+def _map_c_refs(raw_refs: Any, ref_map: dict[str, dict[str, str]]) -> list[dict[str, str]]:
+    if not isinstance(raw_refs, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_refs:
+        tag = str(item or "").strip()
+        if not tag or tag not in ref_map:
+            continue
+        target = ref_map[tag]
+        if not isinstance(target, dict):
+            continue
+        cj = str(target.get("chat_jid") or "").strip()
+        stz = str(target.get("stanza_id") or "").strip()
+        if not cj or not stz:
+            continue
+        key = (cj, stz)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"chat_jid": cj, "stanza_id": stz})
+    return out
+
+
+def _sanitize_minutes_output(
+    parsed: dict[str, Any],
+    ref_map: dict[str, str],
+) -> tuple[dict[str, Any], str]:
+    title = str(parsed.get("title") or "").strip()
+    summary = str(parsed.get("summary") or "").strip()
+    data: dict[str, Any] = {"title": title, "summary": summary}
+    text_parts: list[str] = [p for p in (title, summary) if p]
+
+    for sec in ("key_points", "decisions", "open_questions"):
+        raw_items = parsed.get(sec)
+        clean_items: list[dict[str, Any]] = []
+        if isinstance(raw_items, list):
+            for it in raw_items:
+                if isinstance(it, dict):
+                    txt = str(it.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    stanza_ids = _map_m_refs(it.get("refs"), ref_map)
+                    clean_items.append({"text": txt, "stanza_ids": stanza_ids})
+                    text_parts.append(txt)
+                elif isinstance(it, str):
+                    txt = it.strip()
+                    if txt:
+                        clean_items.append({"text": txt, "stanza_ids": []})
+                        text_parts.append(txt)
+        data[sec] = clean_items
+    return data, "\n".join(text_parts)
+
+
+def _sanitize_actions_output(
+    parsed: dict[str, Any],
+    ref_map: dict[str, str],
+) -> tuple[dict[str, Any], str]:
+    raw_items = parsed.get("items")
+    clean_items: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+    if isinstance(raw_items, list):
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            ref = str(it.get("ref") or "").strip()
+            stanza_id = str(ref_map.get(ref) or "").strip() if ref in ref_map else ""
+            if not stanza_id:
+                continue
+            title = str(it.get("title") or "").strip()
+            if not title:
+                continue
+            raw_kind = str(it.get("kind") or "").strip().lower()
+            kind = raw_kind if raw_kind in ACTION_KINDS else "task"
+            due_or_start = str(it.get("due_or_start") or "").strip()
+            owner = str(it.get("owner") or "").strip()
+            location = str(it.get("location") or "").strip()
+            notes = str(it.get("notes") or "").strip()
+            clean_items.append(
+                {
+                    "kind": kind,
+                    "title": title,
+                    "due_or_start": due_or_start,
+                    "owner": owner,
+                    "location": location,
+                    "notes": notes,
+                    "stanza_id": stanza_id,
+                }
+            )
+            seg = " ".join(p for p in (title, owner, location, due_or_start, notes) if p)
+            if seg:
+                text_parts.append(seg)
+    return {"items": clean_items}, "\n".join(text_parts)
+
+
+def _sanitize_receipt_output(
+    parsed: dict[str, Any],
+    ref_map: dict[str, str],
+) -> tuple[dict[str, Any], str]:
+    raw_items = parsed.get("receipts")
+    clean_items: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+    if isinstance(raw_items, list):
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            ref = str(it.get("ref") or "").strip()
+            stanza_id = str(ref_map.get(ref) or "").strip() if ref in ref_map else ""
+            if not stanza_id:
+                continue
+            merchant = str(it.get("merchant") or "").strip()
+            date = str(it.get("date") or "").strip()
+            currency = normalize_currency(it.get("currency"))
+            total = _parse_amount(it.get("total"))
+            payer = str(it.get("payer") or "").strip()
+            raw_cat = str(it.get("category") or "").strip().lower()
+            category = raw_cat if raw_cat in RECEIPT_CATEGORIES else "other"
+            summary = str(it.get("summary") or "").strip()
+            if not merchant and not summary and total is None:
+                continue
+            clean_items.append(
+                {
+                    "merchant": merchant,
+                    "date": date,
+                    "currency": currency,
+                    "total": total,
+                    "payer": payer,
+                    "category": category,
+                    "summary": summary,
+                    "stanza_id": stanza_id,
+                }
+            )
+            total_str = "" if total is None else str(total)
+            seg = " ".join(
+                p for p in (merchant, date, currency or "", total_str, payer, category, summary) if p
+            )
+            if seg:
+                text_parts.append(seg)
+    return {"receipts": clean_items}, "\n".join(text_parts)
+
+
+def _sanitize_topic_briefing_output(
+    parsed: dict[str, Any],
+    ref_map: dict[str, dict[str, str]],
+) -> tuple[dict[str, Any], str]:
+    title = str(parsed.get("title") or "").strip()
+    summary = str(parsed.get("summary") or "").strip()
+    text_parts: list[str] = [p for p in (title, summary) if p]
+
+    key_updates: list[dict[str, Any]] = []
+    raw_updates = parsed.get("key_updates")
+    if isinstance(raw_updates, list):
+        for it in raw_updates:
+            if not isinstance(it, dict):
+                continue
+            txt = str(it.get("text") or "").strip()
+            if not txt:
+                continue
+            dt = str(it.get("date") or "").strip()
+            refs = _map_c_refs(it.get("refs"), ref_map)
+            key_updates.append({"date": dt, "text": txt, "refs": refs})
+            text_parts.append(f"{dt} {txt}".strip())
+
+    def _clean_ref_section(sec_name: str) -> list[dict[str, Any]]:
+        raw_sec = parsed.get(sec_name)
+        out: list[dict[str, Any]] = []
+        if isinstance(raw_sec, list):
+            for it in raw_sec:
+                if not isinstance(it, dict):
+                    continue
+                txt = str(it.get("text") or "").strip()
+                if not txt:
+                    continue
+                refs = _map_c_refs(it.get("refs"), ref_map)
+                out.append({"text": txt, "refs": refs})
+                text_parts.append(txt)
+        return out
+
+    data = {
+        "title": title,
+        "summary": summary,
+        "key_updates": key_updates,
+        "decisions": _clean_ref_section("decisions"),
+        "open_questions": _clean_ref_section("open_questions"),
+    }
+    return data, "\n".join(text_parts)
+
+
+def _build_thread_user_prompt(req: dict[str, Any]) -> str:
+    chat_name = str(req.get("chat_name") or req.get("chat_jid") or "")
+    chat_type = str(req.get("chat_type") or "dm")
+    tz_label = str(req.get("timezone") or "local")
+    window_key = str(req.get("window_key") or "")
+    profile = req.get("chat_profile")
+    topics = req.get("topics") or []
+    transcript = str(req.get("transcript") or "").strip()
+
+    parts = [
+        f"Chat name: {chat_name}",
+        f"Chat type: {chat_type}",
+        f"Timezone: {tz_label}",
+    ]
+    if window_key:
+        parts.append(f"Window: {window_key}")
+    if isinstance(profile, dict):
+        parts.append("Stage 1 chat profile:")
+        parts.append(
+            json.dumps(
+                {
+                    "category": profile.get("category"),
+                    "relevance": profile.get("relevance"),
+                    "summary": profile.get("summary"),
+                    "entities": profile.get("entities") or [],
+                },
+                ensure_ascii=False,
+            )
+        )
+    if isinstance(topics, list) and topics:
+        clean_topics = [
+            {
+                "topic_id": t.get("topic_id"),
+                "name": t.get("name"),
+                "kind": t.get("kind"),
+                "role": t.get("role"),
+                "summary": t.get("summary"),
+            }
+            for t in topics
+            if isinstance(t, dict)
+        ]
+        if clean_topics:
+            parts.append("Stage 2 linked topics:")
+            parts.append(json.dumps(clean_topics, ensure_ascii=False))
+    parts.append("Transcript (chronological, local time, message refs [M#] annotated):")
+    parts.append(transcript or "(no messages in window)")
+    return "\n".join(parts)
+
+
+def _build_briefing_user_prompt(req: dict[str, Any]) -> str:
+    window_key = str(req.get("window_key") or "")
+    topic = req.get("topic") if isinstance(req.get("topic"), dict) else {}
+    chats = req.get("chats") if isinstance(req.get("chats"), list) else []
+    parts = [
+        f"Window: {window_key}",
+        f"Topic: {json.dumps(topic, ensure_ascii=False)}",
+        f"Linked chats ({len(chats)}):",
+    ]
+    for ch in chats:
+        if not isinstance(ch, dict):
+            continue
+        code = str(ch.get("code") or "")
+        cname = str(ch.get("chat_name") or ch.get("chat_jid") or "")
+        role = str(ch.get("role") or "")
+        cat = str(ch.get("category") or "")
+        rel = str(ch.get("relevance") or "")
+        digest = str(ch.get("digest") or "").strip()
+        header = f"=== [{code}] {cname}"
+        meta_bits = [b for b in (f"role={role}" if role else "", f"category={cat}" if cat else "", f"relevance={rel}" if rel else "") if b]
+        if meta_bits:
+            header += f" ({', '.join(meta_bits)})"
+        header += " ==="
+        parts.append(header)
+        parts.append(digest or "(no digest content)")
+    return "\n".join(parts)
+
+
 def _build_profile_user_prompt(req: dict[str, Any]) -> str:
     chat_name = str(req.get("chat_name") or req.get("chat_jid") or "")
     chat_type = str(req.get("chat_type") or "dm")
@@ -414,6 +870,126 @@ def main() -> None:
                 emit(
                     {
                         "task": task,
+                        "engine": args.engine_id,
+                        "error": str(exc),
+                    }
+                )
+        elif task in THREAD_TASKS:
+            chat_jid = str(req.get("chat_jid") or "").strip()
+            window_key = str(req.get("window_key") or "").strip()
+            if not chat_jid or not window_key:
+                emit(
+                    {
+                        "chat_jid": chat_jid,
+                        "window_key": window_key,
+                        "task": task,
+                        "engine": args.engine_id,
+                        "error": "Missing chat_jid or window_key",
+                    }
+                )
+                continue
+            raw_ref_map = req.get("ref_map")
+            ref_map = (
+                {str(k): str(v) for k, v in raw_ref_map.items()}
+                if isinstance(raw_ref_map, dict)
+                else {}
+            )
+            if task == "minutes":
+                sys_prompt, tok_cap, sanitizer = (
+                    MINUTES_SYSTEM_PROMPT,
+                    max(args.max_tokens, 1600),
+                    _sanitize_minutes_output,
+                )
+            elif task == "actions":
+                sys_prompt, tok_cap, sanitizer = (
+                    ACTIONS_SYSTEM_PROMPT,
+                    max(args.max_tokens, 1400),
+                    _sanitize_actions_output,
+                )
+            else:
+                sys_prompt, tok_cap, sanitizer = (
+                    RECEIPT_SYSTEM_PROMPT,
+                    max(args.max_tokens, 1200),
+                    _sanitize_receipt_output,
+                )
+            try:
+                raw_out = _generate(sys_prompt, _build_thread_user_prompt(req), tok_cap)
+                parsed = extract_json_object(raw_out)
+                data_json, text = sanitizer(parsed, ref_map)
+                lang = _infer_lang(text or str(req.get("transcript") or ""), str(req.get("lang_hint") or "auto"))
+                emit(
+                    {
+                        "chat_jid": chat_jid,
+                        "window_key": window_key,
+                        "task": task,
+                        "engine": args.engine_id,
+                        "lang": lang,
+                        "text": text,
+                        "data_json": data_json,
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    }
+                )
+            except Exception as exc:
+                emit(
+                    {
+                        "chat_jid": chat_jid,
+                        "window_key": window_key,
+                        "task": task,
+                        "engine": args.engine_id,
+                        "error": str(exc),
+                    }
+                )
+        elif task == "topic_briefing":
+            topic_id = str(req.get("topic_id") or "").strip()
+            window_key = str(req.get("window_key") or "").strip()
+            if not topic_id or not window_key:
+                emit(
+                    {
+                        "topic_id": topic_id,
+                        "window_key": window_key,
+                        "task": task,
+                        "engine": args.engine_id,
+                        "error": "Missing topic_id or window_key",
+                    }
+                )
+                continue
+            raw_ref_map = req.get("ref_map")
+            ref_map_c = (
+                {
+                    str(k): v
+                    for k, v in raw_ref_map.items()
+                    if isinstance(v, dict)
+                }
+                if isinstance(raw_ref_map, dict)
+                else {}
+            )
+            try:
+                raw_out = _generate(
+                    TOPIC_BRIEFING_SYSTEM_PROMPT,
+                    _build_briefing_user_prompt(req),
+                    max(args.max_tokens, 2000),
+                )
+                parsed = extract_json_object(raw_out)
+                data_json, text = _sanitize_topic_briefing_output(parsed, ref_map_c)
+                lang = _infer_lang(text, str(req.get("lang_hint") or "auto"))
+                emit(
+                    {
+                        "topic_id": topic_id,
+                        "window_key": window_key,
+                        "task": "topic_briefing",
+                        "engine": args.engine_id,
+                        "lang": lang,
+                        "text": text,
+                        "data_json": data_json,
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    }
+                )
+            except Exception as exc:
+                emit(
+                    {
+                        "topic_id": topic_id,
+                        "window_key": window_key,
+                        "task": "topic_briefing",
                         "engine": args.engine_id,
                         "error": str(exc),
                     }

@@ -25,19 +25,21 @@ from wa_vault.schema import connect_vault
 
 ENRICH_DB_NAME = "enrich.sqlite"
 
-THREAD_TASKS: tuple[str, ...] = ("minutes", "actions", "receipt")
-THREAD_ENGINE_ID = "apple-fm-26"
-DEFAULT_THREAD_ENGINE_ORDER: tuple[str, ...] = (THREAD_ENGINE_ID,)
-DEFAULT_THREAD_MAX_CHARS = 5500
-DEFAULT_THREAD_MAX_TOKENS = 2000
-DEFAULT_PROFILE_MAX_CHARS = 12000
-
 LLM_ENGINE_MODELS: dict[str, tuple[str, str]] = {
     "qwen3.6-35b-a3b-4bit": ("Qwen3.6-35B-A3B-4bit", "models--mlx-community--Qwen3.6-35B-A3B-4bit"),
     "qwen3.8-27b-4bit": ("Qwen3.8-27B-4bit", "models--mlx-community--Qwen3.8-27B-4bit"),
     "qwen3.5-27b-4bit": ("mlx-community--Qwen3.5-27B-4bit", "models--mlx-community--Qwen3.5-27B-4bit"),
 }
 DEFAULT_LLM_ENGINE = "qwen3.6-35b-a3b-4bit"
+
+THREAD_TASKS: tuple[str, ...] = ("minutes", "actions", "receipt")
+THREAD_ENGINE_ID = "apple-fm-26"
+DEFAULT_THREAD_ENGINE_ORDER: tuple[str, ...] = (DEFAULT_LLM_ENGINE,)
+DEFAULT_THREAD_MAX_CHARS = 5500
+DEFAULT_THREAD_MAX_TOKENS = 2000
+DEFAULT_LLM_THREAD_MAX_CHARS = 14000
+DEFAULT_BRIEFING_MAX_CHARS = 16000
+DEFAULT_PROFILE_MAX_CHARS = 12000
 
 PROFILE_CATEGORIES: tuple[str, ...] = (
     "work_project",
@@ -85,9 +87,18 @@ THREAD_TASKS_BY_ENGINE: dict[str, tuple[str, ...]] = {
     THREAD_ENGINE_ID: THREAD_TASKS,
 }
 _MEDIA_CONTEXT_TASKS: tuple[str, ...] = ("ocr", "transcript", "describe", "action")
-_RECEIPT_HINT_RE = re.compile(
-    r"(\d|[$€£¥]|HK\$|USD|RMB|CNY|total|receipt|invoice|paid|payment|收據|發票|總計|合計|付款)",
+_PAYMENT_PROOF_RE = re.compile(
+    r"(receipt|invoice|fps|payme|transferred|paid|reimburs|payment\s+confirmed|order\s+confirmed|"
+    r"收據|發票|過數|過咗數|轉數快|找數|夾錢|付款|入數|已付|單據|付了|畀咗錢)",
     re.IGNORECASE,
+)
+_OCR_RECEIPT_CUE_RE = re.compile(
+    r"(\d|[$€£¥￥]|HK\$|US\$|NT\$|MOP\$|HKD|USD|RMB|CNY|JPY|receipt|invoice|total|subtotal|"
+    r"amount|paid|payment|收據|發票|總計|合計|付款|實付|小計)",
+    re.IGNORECASE,
+)
+_RECEIPT_MEDIA_LABELS: frozenset[str] = frozenset(
+    {"receipt", "invoice", "document", "printed_page", "form", "screenshot"}
 )
 
 # Single owner of default engine order per task (no is_primary column in DB).
@@ -102,9 +113,10 @@ DEFAULT_PREFERRED_ENGINES: dict[str, list[str]] = {
     "describe": ["qwen2.5-vl-3b-1024", "internvl3-9b-1024"],
     "action": ["qwen2.5-vl-3b-1024", "internvl3-9b-1024"],
     "summary": ["apple-fm-26"],
-    "minutes": ["apple-fm-26"],
-    "actions": ["apple-fm-26"],
-    "receipt": ["apple-fm-26"],
+    "minutes": [DEFAULT_LLM_ENGINE, "apple-fm-26"],
+    "actions": [DEFAULT_LLM_ENGINE, "apple-fm-26"],
+    "receipt": [DEFAULT_LLM_ENGINE, "apple-fm-26"],
+    "topic_briefing": [DEFAULT_LLM_ENGINE],
     "profile_chat": [DEFAULT_LLM_ENGINE],
     "cluster_topics": [DEFAULT_LLM_ENGINE],
 }
@@ -340,6 +352,45 @@ CREATE TRIGGER IF NOT EXISTS topic_clusters_au AFTER UPDATE ON topic_clusters BE
     INSERT INTO topic_clusters_fts(rowid, name, summary, entities_json)
     VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.summary, ''), COALESCE(new.entities_json, ''));
 END;
+
+CREATE TABLE IF NOT EXISTS topic_briefings (
+    topic_id   TEXT NOT NULL,
+    window_key TEXT NOT NULL,
+    engine     TEXT NOT NULL,
+    lang       TEXT,
+    text       TEXT,
+    data_json  TEXT,
+    elapsed_ms INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (topic_id, window_key, engine)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_briefings_topic
+    ON topic_briefings (topic_id, window_key);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS topic_briefings_fts USING fts5(
+    text,
+    content='topic_briefings',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS topic_briefings_ai AFTER INSERT ON topic_briefings BEGIN
+    INSERT INTO topic_briefings_fts(rowid, text)
+    VALUES (new.rowid, COALESCE(new.text, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS topic_briefings_ad AFTER DELETE ON topic_briefings BEGIN
+    INSERT INTO topic_briefings_fts(topic_briefings_fts, rowid, text)
+    VALUES ('delete', old.rowid, COALESCE(old.text, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS topic_briefings_au AFTER UPDATE ON topic_briefings BEGIN
+    INSERT INTO topic_briefings_fts(topic_briefings_fts, rowid, text)
+    VALUES ('delete', old.rowid, COALESCE(old.text, ''));
+    INSERT INTO topic_briefings_fts(rowid, text)
+    VALUES (new.rowid, COALESCE(new.text, ''));
+END;
 """
 
 
@@ -399,6 +450,13 @@ def has_chat_profiles_table(conn: sqlite3.Connection) -> bool:
 def has_topic_clusters_table(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topic_clusters'"
+    ).fetchone()
+    return row is not None
+
+
+def has_topic_briefings_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topic_briefings'"
     ).fetchone()
     return row is not None
 
@@ -476,6 +534,34 @@ def upsert_thread_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> b
             created_at = excluded.created_at
         """,
         (chat_jid, window_key, task, engine, lang_str, text_str, data_json, elapsed_ms, created_at),
+    )
+    return True
+
+
+def upsert_topic_briefing(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
+    """Persist one cross-chat topic briefing row. Returns False if row is an error or invalid."""
+    if row.get("error"):
+        return False
+    topic_id = str(row.get("topic_id") or "").strip()
+    window_key = str(row.get("window_key") or "").strip()
+    engine = str(row.get("engine") or "").strip()
+    if not topic_id or not window_key or not engine:
+        return False
+    lang_str, text_str, data_json, elapsed_ms, created_at = _normalize_enrichment_fields(row)
+
+    conn.execute(
+        """
+        INSERT INTO topic_briefings
+            (topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(topic_id, window_key, engine) DO UPDATE SET
+            lang = excluded.lang,
+            text = excluded.text,
+            data_json = excluded.data_json,
+            elapsed_ms = excluded.elapsed_ms,
+            created_at = excluded.created_at
+        """,
+        (topic_id, window_key, engine, lang_str, text_str, data_json, elapsed_ms, created_at),
     )
     return True
 
@@ -790,76 +876,186 @@ def _trim_single_message(
     return trimmed
 
 
+def find_receipt_anchor_indices(
+    msgs: list[dict[str, Any]],
+    media_labels_by_sha: dict[str, set[str]] | None = None,
+) -> list[int]:
+    """Identify indices of proof-bearing receipt/payment messages inside a window."""
+    labels_map = media_labels_by_sha or {}
+    anchors: list[int] = []
+    for idx, m in enumerate(msgs):
+        mime = str(m.get("media_mime") or "").strip().lower()
+        fname = str(m.get("media_filename") or "").strip().lower()
+        sha = str(m.get("media_sha256") or "").strip()
+        ocr_text = str(m.get("_ocr_text") or m.get("ocr_text") or "")
+        is_media_anchor = (
+            (mime.startswith("image/") or mime == "application/pdf")
+            and (
+                bool(ocr_text and _OCR_RECEIPT_CUE_RE.search(ocr_text))
+                or bool(sha and (labels_map.get(sha, set()) & _RECEIPT_MEDIA_LABELS))
+                or fname.endswith(".pdf")
+            )
+        )
+        text_for_proof = "\n".join(
+            p for p in (str(m.get("text") or ""), str(m.get("caption") or "")) if p
+        )
+        is_text_anchor = bool(text_for_proof and _PAYMENT_PROOF_RE.search(text_for_proof))
+        if is_media_anchor or is_text_anchor:
+            anchors.append(idx)
+    return anchors
+
+
+def _build_receipt_intervals(
+    msgs: list[dict[str, Any]],
+    anchors: list[int],
+    *,
+    pad_msgs: int = 3,
+    burst_s: float = 600.0,
+) -> list[tuple[int, int]]:
+    n = len(msgs)
+    raw_intervals: list[tuple[int, int]] = []
+    for idx in anchors:
+        lo = max(0, idx - pad_msgs)
+        hi = min(n - 1, idx + pad_msgs)
+        anchor_ts = msgs[idx].get("_sent_ts")
+        if anchor_ts is None:
+            anchor_ts = msgs[idx].get("sent_ts")
+        if anchor_ts is not None:
+            ts_val = float(anchor_ts)
+            while lo > 0:
+                prev_ts = msgs[lo - 1].get("_sent_ts", msgs[lo - 1].get("sent_ts"))
+                if prev_ts is not None and (ts_val - float(prev_ts)) <= burst_s:
+                    lo -= 1
+                else:
+                    break
+            while hi < n - 1:
+                next_ts = msgs[hi + 1].get("_sent_ts", msgs[hi + 1].get("sent_ts"))
+                if next_ts is not None and (float(next_ts) - ts_val) <= burst_s:
+                    hi += 1
+                else:
+                    break
+        raw_intervals.append((lo, hi))
+    raw_intervals.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in raw_intervals:
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
 def _pack_window_messages(
     msgs: list[dict[str, Any]],
     *,
     task: str,
     max_chars: int,
     max_tokens: int,
-) -> tuple[list[dict[str, Any]], bool]:
-    costs = [(_msg_char_cost(m), _msg_token_cost(m)) for m in msgs]
-    total_chars = sum(c for c, _ in costs)
-    total_tokens = sum(t for _, t in costs)
-    if total_chars <= max_chars and total_tokens <= max_tokens:
-        selected = msgs
-        truncated = False
-    else:
-        if task == "receipt":
-            priority_idxs = [
-                idx
-                for idx, m in enumerate(msgs)
-                if m["_has_ocr"] or _RECEIPT_HINT_RE.search(f"{m['text']} {m['media_text']}")
-            ]
-            priority_set = set(priority_idxs)
-            other_idxs = [idx for idx in range(len(msgs)) if idx not in priority_set]
-            scan_order = list(reversed(priority_idxs)) + list(reversed(other_idxs))
-            fallback_idx = priority_idxs[-1] if priority_idxs else len(msgs) - 1
-        else:
-            scan_order = list(range(len(msgs) - 1, -1, -1))
-            fallback_idx = len(msgs) - 1
+    enforce_tokens: bool = True,
+    tz: Any = None,
+    media_labels_by_sha: dict[str, set[str]] | None = None,
+) -> tuple[list[dict[str, Any]], bool, int]:
+    receipt_anchor_count = 0
 
-        chosen: set[int] = set()
+    def _fits(indices: list[int]) -> bool:
+        if enforce_tokens:
+            return (
+                sum(_msg_char_cost(msgs[i]) for i in indices) <= max_chars
+                and sum(_msg_token_cost(msgs[i]) for i in indices) <= max_tokens
+            )
+        t_text, _ = format_time_aware_transcript([msgs[i] for i in indices], tz=tz)
+        return len(t_text) <= max_chars
+
+    if task == "receipt":
+        anchors = find_receipt_anchor_indices(msgs, media_labels_by_sha)
+        receipt_anchor_count = len(anchors)
+        if not anchors:
+            return [], False, 0
+        intervals = _build_receipt_intervals(msgs, anchors)
+        selected_indices = [i for lo, hi in intervals for i in range(lo, hi + 1)]
+        if not _fits(selected_indices):
+            # Drop oldest merged receipt episodes first, keeping newer proof bursts intact.
+            while len(intervals) > 1 and not _fits(selected_indices):
+                intervals = intervals[1:]
+                selected_indices = [i for lo, hi in intervals for i in range(lo, hi + 1)]
+            if not _fits(selected_indices):
+                anchor_set = set(anchors)
+                kept = set(selected_indices)
+                non_anchors = [i for i in selected_indices if i not in anchor_set]
+                non_anchors.sort(
+                    key=lambda i: (-min(abs(i - a) for a in anchors if a in kept), i)
+                )
+                for idx in non_anchors:
+                    kept.remove(idx)
+                    if _fits(sorted(kept)):
+                        break
+                selected_indices = sorted(kept)
+            if not _fits(selected_indices) and len(selected_indices) > 1:
+                for idx in list(selected_indices)[:-1]:
+                    selected_indices.remove(idx)
+                    if _fits(selected_indices):
+                        break
+        if len(selected_indices) == 1 and not _fits(selected_indices):
+            only = msgs[selected_indices[0]]
+            if enforce_tokens:
+                selected_msgs = [
+                    _trim_single_message(only, max_chars=max_chars, max_tokens=max_tokens)
+                ]
+            else:
+                _, selected_msgs = _select_recent_contiguous_transcript(
+                    [only], max_chars=max_chars, tz=tz
+                )
+        else:
+            selected_msgs = [msgs[i] for i in selected_indices]
+        truncated = len(selected_indices) < len(msgs) or (
+            len(selected_msgs) == 1
+            and selected_msgs[0].get("text") != msgs[selected_indices[0]].get("text")
+        )
+        return selected_msgs, truncated, receipt_anchor_count
+
+    if enforce_tokens:
+        # Contiguous recent suffix fitting both char and token budgets (for apple-fm-26).
+        selected_indices = []
         used_chars = 0
         used_tokens = 0
-        for idx in scan_order:
-            c_cost, t_cost = costs[idx]
+        for idx in range(len(msgs) - 1, -1, -1):
+            c_cost = _msg_char_cost(msgs[idx])
+            t_cost = _msg_token_cost(msgs[idx])
             if used_chars + c_cost <= max_chars and used_tokens + t_cost <= max_tokens:
-                chosen.add(idx)
+                selected_indices.append(idx)
                 used_chars += c_cost
                 used_tokens += t_cost
-        if chosen:
-            selected = [msgs[i] for i in sorted(chosen)]
+            else:
+                break
+        if selected_indices:
+            selected_indices.reverse()
+            selected_msgs = [msgs[i] for i in selected_indices]
+            truncated = len(selected_indices) < len(msgs)
         else:
-            selected = [
-                _trim_single_message(
-                    msgs[fallback_idx],
-                    max_chars=max_chars,
-                    max_tokens=max_tokens,
-                )
+            selected_msgs = [
+                _trim_single_message(msgs[-1], max_chars=max_chars, max_tokens=max_tokens)
             ]
-        truncated = True
+            truncated = True
+        return selected_msgs, truncated, 0
 
-    cleaned = [
-        {
-            "stanza_id": m["stanza_id"],
-            "ts": m["ts"],
-            "sender": m["sender"],
-            "text": m["text"],
-            "media_text": m["media_text"],
-        }
-        for m in selected
-    ]
-    return cleaned, truncated
+    _, selected_msgs = _select_recent_contiguous_transcript(
+        msgs, max_chars=max_chars, tz=tz
+    )
+    truncated = len(selected_msgs) < len(msgs) or (
+        len(selected_msgs) == 1 and len(msgs) == 1 and selected_msgs[0].get("text") != msgs[0].get("text")
+    )
+    return selected_msgs, truncated, 0
 
 
 def _load_media_context_by_sha(
     enrich_conn: sqlite3.Connection | None,
     shas: set[str],
-) -> dict[str, tuple[str, bool]]:
+) -> tuple[dict[str, tuple[str, bool, str]], dict[str, set[str]]]:
     if enrich_conn is None or not shas:
-        return {}
+        return {}, {}
     sorted_shas = sorted(shas)
-    placeholders_tasks = ",".join("?" for _ in _MEDIA_CONTEXT_TASKS)
+    query_tasks = (*_MEDIA_CONTEXT_TASKS, "labels")
+    placeholders_tasks = ",".join("?" for _ in query_tasks)
     rows: list[sqlite3.Row] = []
     for start in range(0, len(sorted_shas), 500):
         chunk = sorted_shas[start : start + 500]
@@ -872,14 +1068,16 @@ def _load_media_context_by_sha(
                 WHERE task IN ({placeholders_tasks})
                   AND sha256 IN ({placeholders_shas})
                 """,
-                (*_MEDIA_CONTEXT_TASKS, *chunk),
+                (*query_tasks, *chunk),
             ).fetchall()
         )
     grouped = group_enrichments_by_sha(rows)
-    out: dict[str, tuple[str, bool]] = {}
+    out: dict[str, tuple[str, bool, str]] = {}
+    labels_by_sha: dict[str, set[str]] = {}
     for sha, task_map in grouped.items():
         parts: list[str] = []
         has_ocr = False
+        best_ocr_text = ""
         for t in _MEDIA_CONTEXT_TASKS:
             entries = task_map.get(t) or []
             best_text = ""
@@ -891,10 +1089,132 @@ def _load_media_context_by_sha(
             if best_text:
                 if t == "ocr":
                     has_ocr = True
+                    best_ocr_text = best_text
                 parts.append(f"[{t}] {best_text}")
         if parts:
-            out[sha] = (" | ".join(parts), has_ocr)
+            out[sha] = (" | ".join(parts), has_ocr, best_ocr_text)
+        label_entries = task_map.get("labels") or []
+        label_set: set[str] = set()
+        for entry in label_entries:
+            label_set |= _extract_label_set(entry)
+        if label_set:
+            labels_by_sha[sha] = label_set
+    return out, labels_by_sha
+
+
+def _load_best_chat_profiles(
+    enrich_conn: sqlite3.Connection | None,
+) -> dict[str, dict[str, Any]]:
+    if enrich_conn is None or not has_chat_profiles_table(enrich_conn):
+        return {}
+    rows = enrich_conn.execute(
+        "SELECT chat_jid, engine, category, relevance, summary, entities_json FROM chat_profiles"
+    ).fetchall()
+    best_rank: dict[str, tuple[int, str]] = {}
+    profiles: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        cj = str(r["chat_jid"])
+        eng = str(r["engine"])
+        rank = preferred_engine_rank("profile_chat", eng)
+        if cj in best_rank and rank >= best_rank[cj]:
+            continue
+        best_rank[cj] = rank
+        try:
+            parsed_ent = json.loads(r["entities_json"] or "[]")
+            entities = [str(e).strip() for e in parsed_ent if str(e).strip()] if isinstance(parsed_ent, list) else []
+        except (TypeError, json.JSONDecodeError):
+            entities = []
+        profiles[cj] = {
+            "category": str(r["category"]),
+            "relevance": str(r["relevance"]),
+            "summary": str(r["summary"] or ""),
+            "entities": entities,
+        }
+    return profiles
+
+
+def _pick_preferred_cluster_engine(
+    enrich_conn: sqlite3.Connection | None,
+    requested_engine: str,
+) -> str | None:
+    if enrich_conn is None or not has_topic_clusters_table(enrich_conn):
+        return None
+    engines = [
+        str(r["engine"])
+        for r in enrich_conn.execute("SELECT DISTINCT engine FROM topic_clusters").fetchall()
+        if r["engine"]
+    ]
+    if not engines:
+        return None
+    if requested_engine in engines:
+        return requested_engine
+    engines.sort(key=lambda e: preferred_engine_rank("cluster_topics", e))
+    return engines[0]
+
+
+def _load_topics_by_chat(
+    enrich_conn: sqlite3.Connection | None,
+    preferred_engine: str = DEFAULT_LLM_ENGINE,
+) -> dict[str, list[dict[str, Any]]]:
+    cluster_engine = _pick_preferred_cluster_engine(enrich_conn, preferred_engine)
+    if enrich_conn is None or cluster_engine is None:
+        return {}
+    rows = enrich_conn.execute(
+        """
+        SELECT tc.topic_id, tc.name, tc.kind, tc.summary, tch.chat_jid, tch.role
+        FROM topic_chats tch
+        JOIN topic_clusters tc
+          ON tc.topic_id = tch.topic_id AND tc.engine = tch.engine
+        WHERE tch.engine = ?
+        ORDER BY tc.topic_id, tch.chat_jid
+        """,
+        (cluster_engine,),
+    ).fetchall()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        out.setdefault(str(r["chat_jid"]), []).append(
+            {
+                "topic_id": str(r["topic_id"]),
+                "name": str(r["name"] or ""),
+                "kind": str(r["kind"] or "other"),
+                "role": str(r["role"] or ""),
+                "summary": str(r["summary"] or ""),
+            }
+        )
     return out
+
+
+def _vault_max_message_ts(reader: LayeredVaultReader) -> float | None:
+    vault_max_ts: float | None = None
+    for conn in (reader.overlay_conn, reader.main_conn):
+        if conn is None:
+            continue
+        row = conn.execute(
+            "SELECT MAX(sent_ts) AS mx FROM messages WHERE msg_type NOT IN (6, 10) AND sent_ts IS NOT NULL"
+        ).fetchone()
+        if row is not None and row["mx"] is not None:
+            mx = float(row["mx"])
+            if vault_max_ts is None or mx > vault_max_ts:
+                vault_max_ts = mx
+    return vault_max_ts
+
+
+def _should_gate_thread_chat(
+    profile: dict[str, Any] | None,
+    *,
+    task: str,
+    chat_jid: str | None,
+    include_low: bool,
+) -> bool:
+    if chat_jid is not None or include_low or profile is None:
+        return False
+    rel = str(profile.get("relevance") or "").lower()
+    cat = str(profile.get("category") or "").lower()
+    if rel in ("noise", "low"):
+        return True
+    if cat == "broadcast_info" and task in ("actions", "receipt"):
+        return True
+    return False
 
 
 def pending_thread_windows(
@@ -906,25 +1226,37 @@ def pending_thread_windows(
     window: str = "month",
     window_key: str | None = None,
     chat_jid: str | None = None,
+    active_days: int | None = None,
     newest_first: bool = True,
     limit: int | None = None,
-    max_chars: int = DEFAULT_THREAD_MAX_CHARS,
+    max_chars: int | None = None,
     max_tokens: int | None = None,
+    refresh: bool = False,
+    include_low: bool = False,
+    tz: Any = None,
 ) -> list[dict[str, Any]]:
     """Derive pending (chat_jid, window_key) thread-enrichment payloads read-only across layers."""
     if window not in ("month", "day"):
         raise ValueError(f"Unsupported window: {window!r}")
     if not has_any_layer(vault_dir, overlay_dir):
         return []
+    is_llm_engine = engine in LLM_ENGINE_MODELS
+    eff_max_chars = (
+        max_chars
+        if max_chars is not None
+        else (DEFAULT_LLM_THREAD_MAX_CHARS if is_llm_engine else DEFAULT_THREAD_MAX_CHARS)
+    )
+    enforce_tokens = not is_llm_engine
     eff_max_tokens = (
         max_tokens
         if max_tokens is not None
-        else max(1, (max_chars * DEFAULT_THREAD_MAX_TOKENS) // DEFAULT_THREAD_MAX_CHARS)
+        else max(1, (eff_max_chars * DEFAULT_THREAD_MAX_TOKENS) // DEFAULT_THREAD_MAX_CHARS)
     )
+    eff_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
 
     with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
         done_keys: set[tuple[str, str]] = set()
-        if reader.enrich_conn is not None and has_thread_enrich_table(reader.enrich_conn):
+        if not refresh and reader.enrich_conn is not None and has_thread_enrich_table(reader.enrich_conn):
             where = ["task = ?", "engine = ?"]
             params: list[Any] = [task, engine]
             if chat_jid:
@@ -939,7 +1271,17 @@ def pending_thread_windows(
             ).fetchall():
                 done_keys.add((str(r["chat_jid"]), str(r["window_key"])))
 
+        chat_profiles = _load_best_chat_profiles(reader.enrich_conn)
+        topics_by_chat = _load_topics_by_chat(reader.enrich_conn, preferred_engine=engine)
+        vault_max_ts = _vault_max_message_ts(reader) if active_days is not None else None
+        cutoff_ts = (
+            vault_max_ts - (float(active_days) * 86400.0)
+            if active_days is not None and vault_max_ts is not None
+            else None
+        )
+
         chat_names: dict[str, str] = {}
+        chat_types: dict[str, str] = {}
         msg_sql_where = ["sent_ts IS NOT NULL", "msg_type NOT IN (6, 10)"]
         msg_params: list[Any] = []
         if chat_jid:
@@ -947,26 +1289,37 @@ def pending_thread_windows(
             msg_params.append(chat_jid)
         msg_sql = (
             "SELECT chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, sender_name, "
-            "text, caption, link_title, media_sha256 "
+            "text, caption, link_title, quoted_stanza_id, quoted_preview, "
+            "media_sha256, media_mime, media_filename, media_duration_s "
             f"FROM messages WHERE {' AND '.join(msg_sql_where)}"
         )
 
-        # Dedupe (chat_jid, stanza_id) across live + main: main wins, borrowing live media_sha256.
+        # Dedupe (chat_jid, stanza_id) across live + main: main wins, borrowing live media fields.
         deduped: dict[tuple[str, str], dict[str, Any]] = {}
 
         def _load_layer(conn: sqlite3.Connection | None, *, is_main: bool) -> None:
             if conn is None:
                 return
-            for cr in conn.execute("SELECT chat_jid, display_name FROM chats").fetchall():
+            for cr in conn.execute("SELECT chat_jid, display_name, chat_type FROM chats").fetchall():
                 cj = str(cr["chat_jid"])
                 dn = str(cr["display_name"] or "").strip()
+                ct = str(cr["chat_type"] or "").strip()
                 if dn and (is_main or cj not in chat_names):
                     chat_names[cj] = dn
+                if ct and (is_main or cj not in chat_types):
+                    chat_types[cj] = ct
             for mr in conn.execute(msg_sql, msg_params).fetchall():
                 ts_val = mr["sent_ts"]
                 if ts_val is None:
                     continue
                 cj = str(mr["chat_jid"])
+                if _should_gate_thread_chat(
+                    chat_profiles.get(cj),
+                    task=task,
+                    chat_jid=chat_jid,
+                    include_low=include_low,
+                ):
+                    continue
                 stz = str(mr["stanza_id"] or "")
                 wkey = window_key_for_ts(ts_val, window=window)
                 if window_key and wkey != window_key:
@@ -980,8 +1333,9 @@ def pending_thread_windows(
                 if prev is None:
                     deduped[key] = row
                 elif is_main:
-                    if not row.get("media_sha256") and prev.get("media_sha256"):
-                        row["media_sha256"] = prev["media_sha256"]
+                    for col in ("media_sha256", "media_mime", "media_filename", "media_duration_s"):
+                        if not row.get(col) and prev.get(col):
+                            row[col] = prev[col]
                     deduped[key] = row
 
         _load_layer(reader.overlay_conn, is_main=False)
@@ -991,7 +1345,7 @@ def pending_thread_windows(
             return []
 
         media_shas = {str(r["media_sha256"]) for r in deduped.values() if r.get("media_sha256")}
-        media_ctx = _load_media_context_by_sha(reader.enrich_conn, media_shas)
+        media_ctx, media_labels_by_sha = _load_media_context_by_sha(reader.enrich_conn, media_shas)
 
         sender_jids = {
             str(r["sender_jid"])
@@ -1011,37 +1365,40 @@ def pending_thread_windows(
             ]
             msg_text = "\n".join(p for p in text_parts if p)
             sha = str(r["media_sha256"]) if r.get("media_sha256") else ""
-            media_text, has_ocr = media_ctx.get(sha, ("", False))
-            if not msg_text and not media_text:
+            media_text, has_ocr, ocr_text = media_ctx.get(sha, ("", False, ""))
+            mime = str(r.get("media_mime") or "").strip().lower()
+            if not msg_text and not media_text and mime != "application/pdf":
                 continue
 
-            if r.get("is_from_me"):
-                sender = "Me"
-            else:
-                sjid = str(r["sender_jid"]).strip() if r.get("sender_jid") else None
-                sname = str(r["sender_name"]).strip() if r.get("sender_name") else None
-                if sjid:
-                    resolved = resolver.resolve(sjid, chat_jid=cj, fallback_name=sname)["display_name"]
-                    if resolved == UNRESOLVED_LID_LABEL:
-                        sender = sname or sjid or "Unknown"
-                    else:
-                        sender = resolved or sname or sjid or "Unknown"
-                else:
-                    sender = sname or "Unknown"
-
+            sender = _resolve_sender_label(r, cj, resolver)
             ts_num = float(r["sent_ts"])
             grouped.setdefault((cj, wkey), []).append(
                 {
                     "_sent_ts": ts_num,
+                    "sent_ts": ts_num,
                     "stanza_id": str(r["stanza_id"] or ""),
                     "ts": _fmt_msg_ts(ts_num),
                     "sender": sender,
                     "text": msg_text,
+                    "caption": str(r.get("caption") or "").strip(),
                     "media_text": media_text,
+                    "quoted_stanza_id": r.get("quoted_stanza_id"),
+                    "quoted_preview": r.get("quoted_preview"),
+                    "media_sha256": sha,
+                    "media_mime": r.get("media_mime"),
+                    "media_filename": r.get("media_filename"),
+                    "media_duration_s": r.get("media_duration_s"),
                     "_has_ocr": has_ocr,
+                    "_ocr_text": ocr_text,
                 }
             )
 
+    if cutoff_ts is not None:
+        grouped = {
+            kw: msgs
+            for kw, msgs in grouped.items()
+            if max(m["_sent_ts"] for m in msgs) >= cutoff_ts
+        }
     if not grouped:
         return []
 
@@ -1058,24 +1415,46 @@ def pending_thread_windows(
         msgs = sorted(grouped[(cj, wkey)], key=lambda m: (m["_sent_ts"], m["stanza_id"]))
         window_start = msgs[0]["ts"]
         window_end = msgs[-1]["ts"]
-        packed, truncated = _pack_window_messages(
+        packed_rich, truncated, receipt_anchor_count = _pack_window_messages(
             msgs,
             task=task,
-            max_chars=max_chars,
+            max_chars=eff_max_chars,
             max_tokens=eff_max_tokens,
+            enforce_tokens=enforce_tokens,
+            tz=eff_tz,
+            media_labels_by_sha=media_labels_by_sha,
         )
+        transcript, ref_map = format_time_aware_transcript(packed_rich, tz=eff_tz)
+        packed_compat = [
+            {
+                "stanza_id": m["stanza_id"],
+                "ts": m["ts"],
+                "sender": m["sender"],
+                "text": m["text"],
+                "media_text": m["media_text"],
+            }
+            for m in packed_rich
+        ]
+        tz_label = datetime.fromtimestamp(msgs[-1]["_sent_ts"], tz=eff_tz).tzname() or str(eff_tz)
         payloads.append(
             {
                 "chat_jid": cj,
                 "window_key": wkey,
                 "chat_name": chat_names.get(cj, cj),
+                "chat_type": chat_types.get(cj, "group" if cj.endswith("@g.us") else "dm"),
                 "task": task,
                 "engine": engine,
                 "lang_hint": "auto",
-                "messages": packed,
+                "timezone": tz_label,
+                "chat_profile": chat_profiles.get(cj),
+                "topics": topics_by_chat.get(cj, []),
+                "transcript": transcript,
+                "ref_map": ref_map,
+                "receipt_anchor_count": receipt_anchor_count,
+                "messages": packed_compat,
                 "window_start": window_start,
                 "window_end": window_end,
-                "message_count": len(packed),
+                "message_count": len(packed_compat),
                 "total_messages": len(msgs),
                 "truncated": truncated,
             }
@@ -1795,7 +2174,10 @@ def run_enrich(
 
 
 def _filter_thread_tasks_for_engine(engine: str, requested_tasks: list[str] | None) -> tuple[str, ...]:
-    supported = THREAD_TASKS_BY_ENGINE.get(engine, ())
+    if engine in LLM_ENGINE_MODELS:
+        supported = THREAD_TASKS
+    else:
+        supported = THREAD_TASKS_BY_ENGINE.get(engine, ())
     if not requested_tasks or "all" in requested_tasks:
         return supported
     return tuple(t for t in requested_tasks if t in supported)
@@ -1865,10 +2247,14 @@ def run_thread_enrich(
     window: str = "month",
     window_key: str | None = None,
     chat_jid: str | None = None,
+    active_days: int | None = None,
     newest_first: bool = True,
     limit: int | None = None,
-    max_chars: int = DEFAULT_THREAD_MAX_CHARS,
+    max_chars: int | None = None,
     max_tokens: int | None = None,
+    refresh: bool = False,
+    include_low: bool = False,
+    tz: Any = None,
     runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
     batch_commit: int = 10,
@@ -1894,22 +2280,33 @@ def run_thread_enrich(
             eff_tasks = _filter_thread_tasks_for_engine(engine, tasks)
             if not eff_tasks:
                 continue
-            try:
-                cmd, extra_env, _ = resolve_adapter_command(engine)
-            except Exception as exc:
-                summary["engines"][engine] = {
-                    "tasks": list(eff_tasks),
-                    "pending": 0,
-                    "written": 0,
-                    "errors": 1,
-                    "error_detail": str(exc),
-                }
-                summary["total_errors"] += 1
-                if progress_cb:
-                    progress_cb(f"[{engine}] skipped: {exc}")
-                continue
+            is_llm_engine = engine in LLM_ENGINE_MODELS
+            eff_max_chars = (
+                max_chars
+                if max_chars is not None
+                else (DEFAULT_LLM_THREAD_MAX_CHARS if is_llm_engine else DEFAULT_THREAD_MAX_CHARS)
+            )
+            if runner is None:
+                try:
+                    cmd, extra_env, _ = resolve_adapter_command(engine)
+                except Exception as exc:
+                    summary["engines"][engine] = {
+                        "tasks": list(eff_tasks),
+                        "pending": 0,
+                        "skipped_no_anchors": 0,
+                        "written": 0,
+                        "errors": 1,
+                        "error_detail": str(exc),
+                    }
+                    summary["total_errors"] += 1
+                    if progress_cb:
+                        progress_cb(f"[{engine}] skipped: {exc}")
+                    continue
+            else:
+                cmd, extra_env = [engine], {}
 
             eng_pending = 0
+            eng_skipped_no_anchors = 0
             eng_written = 0
             eng_errors: list[dict[str, Any]] = []
             pending_commit = 0
@@ -1923,10 +2320,14 @@ def run_thread_enrich(
                     window=window,
                     window_key=window_key,
                     chat_jid=chat_jid,
+                    active_days=active_days,
                     newest_first=newest_first,
                     limit=limit,
-                    max_chars=max_chars,
+                    max_chars=eff_max_chars,
                     max_tokens=max_tokens,
+                    refresh=refresh,
+                    include_low=include_low,
+                    tz=tz,
                 )
                 eng_pending += len(reqs)
                 if progress_cb:
@@ -1934,9 +2335,46 @@ def run_thread_enrich(
                 if not reqs:
                     continue
 
+                llm_reqs: list[dict[str, Any]] = []
+                for r in reqs:
+                    if task == "receipt" and is_llm_engine and r.get("receipt_anchor_count", 0) == 0:
+                        empty_row = {
+                            "chat_jid": r["chat_jid"],
+                            "window_key": r["window_key"],
+                            "task": "receipt",
+                            "engine": engine,
+                            "lang": "en",
+                            "text": "",
+                            "data_json": {
+                                "receipts": [],
+                                "skipped_reason": "no_receipt_anchors",
+                                "window_start": r["window_start"],
+                                "window_end": r["window_end"],
+                                "message_count": r["message_count"],
+                                "total_messages": r["total_messages"],
+                                "truncated": r["truncated"],
+                            },
+                            "elapsed_ms": 0,
+                        }
+                        if upsert_thread_enrichment(econn, empty_row):
+                            eng_skipped_no_anchors += 1
+                            eng_written += 1
+                            pending_commit += 1
+                            if pending_commit >= batch_commit:
+                                econn.commit()
+                                pending_commit = 0
+                    else:
+                        llm_reqs.append(r)
+
+                if pending_commit > 0 and not llm_reqs:
+                    econn.commit()
+                    pending_commit = 0
+                if not llm_reqs:
+                    continue
+
                 meta_by_key = {
                     (r["chat_jid"], r["window_key"], r["task"]): r
-                    for r in reqs
+                    for r in llm_reqs
                 }
 
                 def _save(obj: dict[str, Any]) -> None:
@@ -1980,7 +2418,7 @@ def run_thread_enrich(
                             econn.commit()
                             pending_commit = 0
 
-                _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+                _, errs = exec_runner(cmd, llm_reqs, extra_env=extra_env, on_result=_save)
                 if pending_commit > 0:
                     econn.commit()
                     pending_commit = 0
@@ -1990,6 +2428,7 @@ def run_thread_enrich(
             summary["engines"][engine] = {
                 "tasks": list(eff_tasks),
                 "pending": eng_pending,
+                "skipped_no_anchors": eng_skipped_no_anchors,
                 "written": eng_written,
                 "errors": err_count,
                 "sample_errors": eng_errors[:3] if eng_errors else [],
@@ -2357,18 +2796,7 @@ def pending_profile_chats(
             done_jids = {str(r["chat_jid"]) for r in rows}
 
         # Deterministic cutoff relative to the latest non-system message across the entire vault.
-        vault_max_ts: float | None = None
-        if active_days is not None:
-            for conn in (reader.overlay_conn, reader.main_conn):
-                if conn is None:
-                    continue
-                row = conn.execute(
-                    "SELECT MAX(sent_ts) AS mx FROM messages WHERE msg_type NOT IN (6, 10) AND sent_ts IS NOT NULL"
-                ).fetchone()
-                if row is not None and row["mx"] is not None:
-                    mx = float(row["mx"])
-                    if vault_max_ts is None or mx > vault_max_ts:
-                        vault_max_ts = mx
+        vault_max_ts = _vault_max_message_ts(reader) if active_days is not None else None
 
         lid_map = _load_merged_lid_map(reader)
         chat_names: dict[str, str] = {}
@@ -2458,7 +2886,7 @@ def pending_profile_chats(
             for r in rows
             if r.get("media_sha256")
         }
-        media_ctx = _load_media_context_by_sha(reader.enrich_conn, media_shas)
+        media_ctx, _ = _load_media_context_by_sha(reader.enrich_conn, media_shas)
 
         active_member_jids_by_chat: dict[str, list[tuple[str, str | None]]] = {}
         jids_to_resolve: set[str] = set()
@@ -2503,7 +2931,7 @@ def pending_profile_chats(
                 ]
                 msg_text = "\n".join(p for p in text_parts if p)
                 sha = str(r["media_sha256"]) if r.get("media_sha256") else ""
-                media_text, _ = media_ctx.get(sha, ("", False))
+                media_text, _, _ = media_ctx.get(sha, ("", False, ""))
                 formatted_msgs.append(
                     {
                         "stanza_id": str(r.get("stanza_id") or ""),
@@ -2992,6 +3420,598 @@ def run_topic_clustering(
     }
 
 
+def _fallback_briefing_text(data_obj: Any) -> str:
+    if not isinstance(data_obj, dict):
+        return ""
+    parts: list[str] = []
+    for k in ("title", "summary"):
+        v = str(data_obj.get(k) or "").strip()
+        if v:
+            parts.append(v)
+    raw_updates = data_obj.get("key_updates")
+    if isinstance(raw_updates, list):
+        for it in raw_updates:
+            if isinstance(it, dict):
+                txt = str(it.get("text") or "").strip()
+                dt = str(it.get("date") or "").strip()
+                if txt:
+                    parts.append(f"{dt} {txt}".strip())
+    for sec in ("decisions", "open_questions"):
+        items = data_obj.get(sec)
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    txt = str(it.get("text") or "").strip()
+                    if txt:
+                        parts.append(txt)
+    return "\n".join(parts)
+
+
+def _format_chat_stage3_digest(
+    code: str,
+    chat_jid: str,
+    task_rows: dict[str, dict[str, Any]],
+    ref_map: dict[str, dict[str, str]],
+) -> str:
+    sid_to_tag: dict[str, str] = {}
+    counter = 0
+
+    def _alloc_tag(stanza_id: str) -> str:
+        nonlocal counter
+        sid = str(stanza_id or "").strip()
+        if not sid:
+            return ""
+        if sid in sid_to_tag:
+            return sid_to_tag[sid]
+        counter += 1
+        tag = f"{code}M{counter}"
+        sid_to_tag[sid] = tag
+        ref_map[tag] = {"chat_jid": chat_jid, "stanza_id": sid}
+        return tag
+
+    def _tags_suffix(stanza_ids: list[str]) -> str:
+        tags = [_alloc_tag(s) for s in stanza_ids if str(s or "").strip()]
+        tags = [t for t in tags if t]
+        return f" [{', '.join(tags)}]" if tags else ""
+
+    lines: list[str] = []
+    min_row = task_rows.get("minutes")
+    if min_row:
+        data = min_row.get("data") or {}
+        if data.get("title"):
+            lines.append(f"Minutes: {str(data['title']).strip()}")
+        if data.get("summary"):
+            lines.append(f"Summary: {str(data['summary']).strip()}")
+        for sec, label in (
+            ("key_points", "Key point"),
+            ("decisions", "Decision"),
+            ("open_questions", "Open question"),
+        ):
+            items = data.get(sec)
+            if isinstance(items, list):
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    txt = str(it.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    sids = it.get("stanza_ids") if isinstance(it.get("stanza_ids"), list) else []
+                    lines.append(f"- {label}: {txt}{_tags_suffix(sids)}")
+
+    act_row = task_rows.get("actions")
+    if act_row:
+        items = (act_row.get("data") or {}).get("items")
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                title = str(it.get("title") or "").strip()
+                if not title:
+                    continue
+                kind = str(it.get("kind") or "task").strip()
+                due = str(it.get("due_or_start") or "").strip()
+                owner = str(it.get("owner") or "").strip()
+                detail = " ".join(p for p in (due, f"owner={owner}" if owner else "") if p)
+                sid = str(it.get("stanza_id") or "").strip()
+                lines.append(
+                    f"- Action ({kind}): {title}"
+                    + (f" ({detail})" if detail else "")
+                    + _tags_suffix([sid] if sid else [])
+                )
+
+    rcpt_row = task_rows.get("receipt")
+    if rcpt_row:
+        items = (rcpt_row.get("data") or {}).get("receipts")
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                merchant = str(it.get("merchant") or "").strip()
+                total = it.get("total")
+                curr = str(it.get("currency") or "").strip()
+                dt = str(it.get("date") or "").strip()
+                summary = str(it.get("summary") or "").strip()
+                bits = [p for p in (dt, merchant, f"{curr} {total}".strip() if total is not None else "", summary) if p]
+                if not bits:
+                    continue
+                sid = str(it.get("stanza_id") or "").strip()
+                lines.append(f"- Receipt: {' | '.join(bits)}{_tags_suffix([sid] if sid else [])}")
+
+    return "\n".join(lines)
+
+
+def _remap_transcript_refs(
+    transcript: str,
+    local_ref_map: dict[str, str],
+    code: str,
+    chat_jid: str,
+    global_ref_map: dict[str, dict[str, str]],
+) -> str:
+    if not transcript or not local_ref_map:
+        return transcript
+    for m_tag, sid in local_ref_map.items():
+        if sid:
+            global_ref_map[f"{code}{m_tag}"] = {"chat_jid": chat_jid, "stanza_id": sid}
+    remapped = re.sub(r"\[(M\d+)\]", lambda m: f"[{code}{m.group(1)}]", transcript)
+    remapped = re.sub(r"\(replying to (M\d+)", lambda m: f"(replying to {code}{m.group(1)}", remapped)
+    return remapped
+
+
+def pending_topic_briefings(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    topic_id: str | None = None,
+    window_key: str | None = None,
+    refresh: bool = False,
+    limit: int | None = None,
+    max_chars: int = DEFAULT_BRIEFING_MAX_CHARS,
+    tz: Any = None,
+) -> list[dict[str, Any]]:
+    """Derive pending cross-chat topic_briefing payloads read-only across layers."""
+    if not has_enrich_db(vault_dir) or not has_any_layer(vault_dir, overlay_dir):
+        return []
+    eff_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
+
+    with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
+        cluster_engine = _pick_preferred_cluster_engine(reader.enrich_conn, engine)
+        if reader.enrich_conn is None or cluster_engine is None:
+            return []
+
+        t_where = ["engine = ?"]
+        t_params: list[Any] = [cluster_engine]
+        if topic_id:
+            t_where.append("topic_id = ?")
+            t_params.append(topic_id)
+        topic_rows = reader.enrich_conn.execute(
+            f"""
+            SELECT topic_id, name, kind, summary, entities_json
+            FROM topic_clusters
+            WHERE {' AND '.join(t_where)}
+            ORDER BY topic_id
+            """,
+            t_params,
+        ).fetchall()
+        if not topic_rows:
+            return []
+
+        topic_ids = [str(r["topic_id"]) for r in topic_rows]
+        placeholders_t = ",".join("?" for _ in topic_ids)
+        chat_links_raw = reader.enrich_conn.execute(
+            f"""
+            SELECT topic_id, chat_jid, role, confidence
+            FROM topic_chats
+            WHERE engine = ? AND topic_id IN ({placeholders_t})
+            ORDER BY topic_id, COALESCE(confidence, 0) DESC, chat_jid ASC
+            """,
+            (cluster_engine, *topic_ids),
+        ).fetchall()
+        links_by_topic: dict[str, list[dict[str, Any]]] = {}
+        all_chat_jids: set[str] = set()
+        for r in chat_links_raw:
+            tid = str(r["topic_id"])
+            cj = str(r["chat_jid"])
+            all_chat_jids.add(cj)
+            links_by_topic.setdefault(tid, []).append(
+                {
+                    "chat_jid": cj,
+                    "role": str(r["role"] or ""),
+                    "confidence": float(r["confidence"]) if r["confidence"] is not None else 0.0,
+                }
+            )
+        if not all_chat_jids:
+            return []
+
+        done_keys: set[tuple[str, str]] = set()
+        if not refresh and has_topic_briefings_table(reader.enrich_conn):
+            b_where = ["engine = ?"]
+            b_params: list[Any] = [engine]
+            if topic_id:
+                b_where.append("topic_id = ?")
+                b_params.append(topic_id)
+            if window_key:
+                b_where.append("window_key = ?")
+                b_params.append(window_key)
+            for r in reader.enrich_conn.execute(
+                f"SELECT topic_id, window_key FROM topic_briefings WHERE {' AND '.join(b_where)}",
+                b_params,
+            ).fetchall():
+                done_keys.add((str(r["topic_id"]), str(r["window_key"])))
+
+        chat_profiles = _load_best_chat_profiles(reader.enrich_conn)
+
+        chat_names: dict[str, str] = {}
+        latest_ts_by_chat: dict[str, float] = {}
+        sorted_cids = sorted(all_chat_jids)
+        placeholders_c = ",".join("?" for _ in sorted_cids)
+        for conn, is_main in ((reader.overlay_conn, False), (reader.main_conn, True)):
+            if conn is None:
+                continue
+            for cr in conn.execute(
+                f"SELECT chat_jid, display_name FROM chats WHERE chat_jid IN ({placeholders_c})",
+                sorted_cids,
+            ).fetchall():
+                cj = str(cr["chat_jid"])
+                dn = str(cr["display_name"] or "").strip()
+                if dn and (is_main or cj not in chat_names):
+                    chat_names[cj] = dn
+            for mr in conn.execute(
+                f"""
+                SELECT chat_jid, MAX(sent_ts) AS mx
+                FROM messages
+                WHERE chat_jid IN ({placeholders_c})
+                  AND msg_type NOT IN (6, 10)
+                  AND sent_ts IS NOT NULL
+                GROUP BY chat_jid
+                """,
+                sorted_cids,
+            ).fetchall():
+                if mr["mx"] is None:
+                    continue
+                cj = str(mr["chat_jid"])
+                mx = float(mr["mx"])
+                if cj not in latest_ts_by_chat or mx > latest_ts_by_chat[cj]:
+                    latest_ts_by_chat[cj] = mx
+
+        candidates: list[tuple[str, int, str, sqlite3.Row, list[dict[str, Any]]]] = []
+        for tr in topic_rows:
+            tid = str(tr["topic_id"])
+            links = links_by_topic.get(tid, [])
+            if not links:
+                continue
+            if window_key:
+                target_wkey = window_key
+            else:
+                ts_vals = [latest_ts_by_chat[lk["chat_jid"]] for lk in links if lk["chat_jid"] in latest_ts_by_chat]
+                if not ts_vals:
+                    continue
+                target_wkey = window_key_for_ts(max(ts_vals), window="month")
+            if (tid, target_wkey) in done_keys:
+                continue
+            candidates.append((target_wkey, len(links), tid, tr, links))
+
+        candidates.sort(key=lambda it: (it[0], it[1], it[2]), reverse=True)
+        if limit is not None and limit >= 0:
+            candidates = candidates[:limit]
+        if not candidates:
+            return []
+
+        # Preload Stage 3 thread_enrichments for needed (chat_jid, window_key) pairs.
+        stage3_by_cw: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+        needed_pairs = {
+            (lk["chat_jid"], twk)
+            for twk, _, _, _, links in candidates
+            for lk in links
+        }
+        if needed_pairs and has_thread_enrich_table(reader.enrich_conn):
+            needed_wkeys = sorted({wk for _, wk in needed_pairs})
+            needed_cids = sorted({cj for cj, _ in needed_pairs})
+            ph_w = ",".join("?" for _ in needed_wkeys)
+            ph_c = ",".join("?" for _ in needed_cids)
+            t_rows = reader.enrich_conn.execute(
+                f"""
+                SELECT chat_jid, window_key, task, engine, text, data_json
+                FROM thread_enrichments
+                WHERE task IN ('minutes', 'actions', 'receipt')
+                  AND window_key IN ({ph_w})
+                  AND chat_jid IN ({ph_c})
+                """,
+                (*needed_wkeys, *needed_cids),
+            ).fetchall()
+            best_ranks: dict[tuple[str, str, str], tuple[int, str]] = {}
+            for r in t_rows:
+                key = (str(r["chat_jid"]), str(r["window_key"]))
+                if key not in needed_pairs:
+                    continue
+                tname = str(r["task"])
+                eng = str(r["engine"])
+                rank = preferred_engine_rank(tname, eng)
+                rkey = (key[0], key[1], tname)
+                if rkey in best_ranks and rank >= best_ranks[rkey]:
+                    continue
+                best_ranks[rkey] = rank
+                try:
+                    data_obj = json.loads(r["data_json"]) if r["data_json"] else {}
+                    if not isinstance(data_obj, dict):
+                        data_obj = {}
+                except (TypeError, json.JSONDecodeError):
+                    data_obj = {}
+                stage3_by_cw.setdefault(key, {})[tname] = {
+                    "engine": eng,
+                    "text": str(r["text"] or ""),
+                    "data": data_obj,
+                }
+
+        # Preload fallback messages only for (chat_jid, window_key) lacking Stage 3 minutes.
+        fallback_pairs = {
+            pair for pair in needed_pairs if "minutes" not in stage3_by_cw.get(pair, {})
+        }
+        fallback_msgs_by_cw: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        if fallback_pairs:
+            fb_cids = sorted({cj for cj, _ in fallback_pairs})
+            ph_fb = ",".join("?" for _ in fb_cids)
+            deduped_fb: dict[tuple[str, str], dict[str, Any]] = {}
+            for conn, is_main in ((reader.overlay_conn, False), (reader.main_conn, True)):
+                if conn is None:
+                    continue
+                for mr in conn.execute(
+                    f"""
+                    SELECT chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, sender_name,
+                           text, caption, link_title, quoted_stanza_id, quoted_preview,
+                           media_sha256, media_mime, media_filename, media_duration_s
+                    FROM messages
+                    WHERE chat_jid IN ({ph_fb})
+                      AND msg_type NOT IN (6, 10)
+                      AND sent_ts IS NOT NULL
+                    """,
+                    fb_cids,
+                ).fetchall():
+                    wkey = window_key_for_ts(mr["sent_ts"], window="month")
+                    cj = str(mr["chat_jid"])
+                    if (cj, wkey) not in fallback_pairs:
+                        continue
+                    key = (cj, str(mr["stanza_id"] or ""))
+                    row = dict(mr)
+                    row["_window_key"] = wkey
+                    prev = deduped_fb.get(key)
+                    if prev is None:
+                        deduped_fb[key] = row
+                    elif is_main:
+                        for col in ("media_sha256", "media_mime", "media_filename", "media_duration_s"):
+                            if not row.get(col) and prev.get(col):
+                                row[col] = prev[col]
+                        deduped_fb[key] = row
+
+            if deduped_fb:
+                fb_shas = {str(r["media_sha256"]) for r in deduped_fb.values() if r.get("media_sha256")}
+                fb_media_ctx, _ = _load_media_context_by_sha(reader.enrich_conn, fb_shas)
+                fb_sjs = {
+                    str(r["sender_jid"])
+                    for r in deduped_fb.values()
+                    if not r.get("is_from_me") and r.get("sender_jid")
+                }
+                resolver = reader.identity_resolver(jids=fb_sjs, chat_jids=set(fb_cids))
+                for r in deduped_fb.values():
+                    cj = str(r["chat_jid"])
+                    wkey = str(r["_window_key"])
+                    msg_text = "\n".join(
+                        str(r.get(col) or "").strip()
+                        for col in ("text", "caption", "link_title")
+                        if str(r.get(col) or "").strip()
+                    )
+                    sha = str(r["media_sha256"]) if r.get("media_sha256") else ""
+                    media_text, _, _ = fb_media_ctx.get(sha, ("", False, ""))
+                    mime = str(r.get("media_mime") or "").strip().lower()
+                    if not msg_text and not media_text and not mime:
+                        continue
+                    fallback_msgs_by_cw.setdefault((cj, wkey), []).append(
+                        {
+                            "stanza_id": str(r["stanza_id"] or ""),
+                            "sent_ts": float(r["sent_ts"]),
+                            "sender": _resolve_sender_label(r, cj, resolver),
+                            "text": msg_text,
+                            "media_text": media_text,
+                            "quoted_stanza_id": r.get("quoted_stanza_id"),
+                            "quoted_preview": r.get("quoted_preview"),
+                            "media_mime": r.get("media_mime"),
+                            "media_filename": r.get("media_filename"),
+                            "media_duration_s": r.get("media_duration_s"),
+                        }
+                    )
+
+        payloads: list[dict[str, Any]] = []
+        for target_wkey, _, tid, tr, links in candidates:
+            try:
+                parsed_ent = json.loads(tr["entities_json"] or "[]")
+                t_entities = [str(e).strip() for e in parsed_ent if str(e).strip()] if isinstance(parsed_ent, list) else []
+            except (TypeError, json.JSONDecodeError):
+                t_entities = []
+
+            ref_map: dict[str, dict[str, str]] = {}
+            chat_entries: list[dict[str, Any]] = []
+            remaining_chars = max_chars
+            num_links = len(links)
+            for idx, lk in enumerate(links):
+                cj = lk["chat_jid"]
+                code = f"C{idx + 1}"
+                share = max(200, remaining_chars // max(num_links - idx, 1)) if remaining_chars > 0 else 0
+                task_rows = stage3_by_cw.get((cj, target_wkey), {})
+                if "minutes" in task_rows:
+                    digest = _format_chat_stage3_digest(code, cj, task_rows, ref_map)
+                    if share and len(digest) > share:
+                        digest = digest[:share]
+                else:
+                    raw_msgs = fallback_msgs_by_cw.get((cj, target_wkey), [])
+                    raw_msgs.sort(key=lambda m: (m["sent_ts"], m["stanza_id"]))
+                    parts_d: list[str] = []
+                    if raw_msgs and share > 0:
+                        transcript_raw, sample_msgs = _select_recent_contiguous_transcript(
+                            raw_msgs, max_chars=share, tz=eff_tz
+                        )
+                        _, local_ref_map = format_time_aware_transcript(sample_msgs, tz=eff_tz)
+                        parts_d.append(
+                            _remap_transcript_refs(transcript_raw, local_ref_map, code, cj, ref_map)
+                        )
+                    other_tasks = {k: v for k, v in task_rows.items() if k in ("actions", "receipt")}
+                    if other_tasks:
+                        extra = _format_chat_stage3_digest(code, cj, other_tasks, ref_map)
+                        if extra:
+                            parts_d.append(extra)
+                    digest = "\n".join(p for p in parts_d if p)
+                    if share and len(digest) > share:
+                        digest = digest[:share]
+
+                remaining_chars = max(0, remaining_chars - len(digest))
+                prof = chat_profiles.get(cj) or {}
+                chat_entries.append(
+                    {
+                        "code": code,
+                        "chat_jid": cj,
+                        "chat_name": chat_names.get(cj, cj),
+                        "role": lk["role"],
+                        "category": str(prof.get("category") or ""),
+                        "relevance": str(prof.get("relevance") or ""),
+                        "digest": digest,
+                    }
+                )
+
+            payloads.append(
+                {
+                    "task": "topic_briefing",
+                    "topic_id": tid,
+                    "window_key": target_wkey,
+                    "engine": engine,
+                    "lang_hint": "auto",
+                    "topic": {
+                        "name": str(tr["name"] or ""),
+                        "kind": str(tr["kind"] or "other"),
+                        "summary": str(tr["summary"] or ""),
+                        "entities": t_entities,
+                    },
+                    "chats": chat_entries,
+                    "ref_map": ref_map,
+                }
+            )
+    return payloads
+
+
+def run_topic_briefings(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    topic_id: str | None = None,
+    window_key: str | None = None,
+    refresh: bool = False,
+    limit: int | None = None,
+    max_chars: int = DEFAULT_BRIEFING_MAX_CHARS,
+    tz: Any = None,
+    runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    batch_commit: int = 5,
+) -> dict[str, Any]:
+    """Run cross-chat topic briefings into enrich.sqlite (topic_briefings)."""
+    t0 = time.monotonic()
+    db_path = init_enrich_db(vault_dir)
+    reqs = pending_topic_briefings(
+        vault_dir,
+        overlay_dir=overlay_dir,
+        engine=engine,
+        topic_id=topic_id,
+        window_key=window_key,
+        refresh=refresh,
+        limit=limit,
+        max_chars=max_chars,
+        tz=tz,
+    )
+    if progress_cb:
+        progress_cb(f"[{engine}] task=topic_briefing pending={len(reqs)}")
+
+    if not reqs:
+        if db_path.is_file():
+            chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "briefings",
+            "engine": engine,
+            "pending": 0,
+            "written": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    if runner is None:
+        try:
+            cmd, extra_env, _ = resolve_adapter_command(engine)
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(f"[{engine}] skipped: {exc}")
+            if db_path.is_file():
+                chmod_private(db_path)
+            return {
+                "vault_dir": str(vault_dir),
+                "scope": "briefings",
+                "engine": engine,
+                "pending": len(reqs),
+                "written": 0,
+                "errors": 1,
+                "sample_errors": [{"error": str(exc)}],
+                "error_detail": str(exc),
+                "elapsed_s": round(time.monotonic() - t0, 2),
+            }
+        exec_runner = run_jsonl_adapter
+    else:
+        cmd, extra_env = [engine], {}
+        exec_runner = runner
+
+    written = 0
+    pending_commit = 0
+    econn = connect_enrich(vault_dir, readonly=False)
+    try:
+        def _save(obj: dict[str, Any]) -> None:
+            nonlocal written, pending_commit
+            if obj.get("error"):
+                return
+            merged = dict(obj)
+            merged.setdefault("engine", engine)
+            if not str(merged.get("text") or "").strip():
+                raw_data = merged.get("data_json")
+                data_obj: Any = raw_data
+                if isinstance(raw_data, str) and raw_data.strip():
+                    try:
+                        data_obj = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        data_obj = None
+                merged["text"] = _fallback_briefing_text(data_obj)
+            if upsert_topic_briefing(econn, merged):
+                written += 1
+                pending_commit += 1
+                if pending_commit >= batch_commit:
+                    econn.commit()
+                    pending_commit = 0
+
+        _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+        if pending_commit > 0:
+            econn.commit()
+    finally:
+        econn.close()
+        if db_path.is_file():
+            chmod_private(db_path)
+
+    return {
+        "vault_dir": str(vault_dir),
+        "scope": "briefings",
+        "engine": engine,
+        "pending": len(reqs),
+        "written": written,
+        "errors": len(errs),
+        "sample_errors": errs[:3] if errs else [],
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
 def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str, Any]:
     """Summarize total media blobs vs stored enrichment counts per (task, engine)."""
     odir = resolve_overlay_dir(vault_dir, overlay_dir)
@@ -3010,6 +4030,7 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
     profiles_by_relevance: dict[str, int] = {}
     profiles_by_category: dict[str, int] = {}
     total_topics = 0
+    total_topic_briefings = 0
     if has_enrich_db(vault_dir):
         econn = connect_enrich(vault_dir, readonly=True)
         try:
@@ -3052,6 +4073,9 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
             if has_topic_clusters_table(econn):
                 row = econn.execute("SELECT COUNT(*) AS count FROM topic_clusters").fetchone()
                 total_topics = int(row["count"] or 0) if row is not None else 0
+            if has_topic_briefings_table(econn):
+                row = econn.execute("SELECT COUNT(*) AS count FROM topic_briefings").fetchone()
+                total_topic_briefings = int(row["count"] or 0) if row is not None else 0
         finally:
             econn.close()
 
@@ -3070,4 +4094,5 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
         "profiles_by_relevance": profiles_by_relevance,
         "profiles_by_category": profiles_by_category,
         "total_topics": total_topics,
+        "total_topic_briefings": total_topic_briefings,
     }

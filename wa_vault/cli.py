@@ -12,13 +12,16 @@ from pathlib import Path
 from wa_vault.crypto import discover_local_backups
 from wa_vault.desktop_sync import ingest_from_desktop
 from wa_vault.enrich import (
+    DEFAULT_BRIEFING_MAX_CHARS,
     DEFAULT_LLM_ENGINE,
+    DEFAULT_LLM_THREAD_MAX_CHARS,
     DEFAULT_PROFILE_MAX_CHARS,
     DEFAULT_THREAD_MAX_CHARS,
     enrich_status,
     run_enrich,
     run_profile_chats,
     run_thread_enrich,
+    run_topic_briefings,
     run_topic_clustering,
 )
 from wa_vault.ingest import (
@@ -176,21 +179,43 @@ def cmd_enrich(args: argparse.Namespace) -> None:
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return
     if args.scope == "thread":
-        max_chars = args.max_chars if args.max_chars is not None else DEFAULT_THREAD_MAX_CHARS
+        selected = args.engine or [DEFAULT_LLM_ENGINE]
         res = run_thread_enrich(
             vault_dir,
             overlay_dir=overlay_dir,
-            engines=args.engine or None,
+            engines=selected,
             tasks=args.task or None,
             window=args.window,
             window_key=args.window_key,
             chat_jid=args.chat,
+            active_days=args.active_days,
             newest_first=not args.oldest_first,
             limit=args.limit,
-            max_chars=max_chars,
+            max_chars=args.max_chars,
+            refresh=bool(args.refresh),
+            include_low=bool(args.include_low),
             progress_cb=lambda msg: print(msg, flush=True),
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    if args.scope == "briefings":
+        selected = args.engine or [DEFAULT_LLM_ENGINE]
+        max_chars = args.max_chars if args.max_chars is not None else DEFAULT_BRIEFING_MAX_CHARS
+        results = [
+            run_topic_briefings(
+                vault_dir,
+                overlay_dir=overlay_dir,
+                engine=eng,
+                window_key=args.window_key,
+                refresh=bool(args.refresh),
+                limit=args.limit,
+                max_chars=max_chars,
+                progress_cb=lambda msg: print(msg, flush=True),
+            )
+            for eng in selected
+        ]
+        out = results[0] if len(results) == 1 else {"scope": "briefings", "engines": results}
+        print(json.dumps(out, indent=2, ensure_ascii=False))
         return
     res = run_enrich(
         vault_dir,
@@ -297,9 +322,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_enr.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
     p_enr.add_argument(
         "--scope",
-        choices=("media", "profile", "topics", "thread"),
+        choices=("media", "profile", "topics", "thread", "briefings"),
         default="media",
-        help="Enrichment scope: media blobs (default), profile, topics, or thread windows.",
+        help="Enrichment scope: media blobs (default), profile, topics, thread windows, or cross-chat briefings.",
     )
     p_enr.add_argument(
         "--window",
@@ -310,32 +335,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_enr.add_argument(
         "--window-key",
         default=None,
-        help="Optional specific UTC window key (YYYY-MM or YYYY-MM-DD) for --scope thread.",
+        help="Optional specific window key (YYYY-MM or YYYY-MM-DD) for --scope thread or briefings.",
     )
     p_enr.add_argument(
         "--max-chars",
         type=int,
         default=None,
         help=(
-            f"Max transcript characters packed per unit "
-            f"(default: {DEFAULT_THREAD_MAX_CHARS} for thread, {DEFAULT_PROFILE_MAX_CHARS} for profile)."
+            f"Max transcript/digest characters packed per unit "
+            f"(default: {DEFAULT_LLM_THREAD_MAX_CHARS} for LLM thread, {DEFAULT_THREAD_MAX_CHARS} for apple-fm-26 thread, "
+            f"{DEFAULT_PROFILE_MAX_CHARS} for profile, {DEFAULT_BRIEFING_MAX_CHARS} for briefings)."
         ),
     )
     p_enr.add_argument(
         "--active-days",
         type=int,
         default=None,
-        help="Limit --scope profile to chats active within N days of the latest message in the vault.",
+        help="Limit --scope profile or thread to items active within N days of the latest message in the vault.",
     )
     p_enr.add_argument(
         "--refresh",
         action="store_true",
-        help="Re-profile chats even if already present in chat_profiles for this engine.",
+        help="Re-run even if already present for this engine.",
+    )
+    p_enr.add_argument(
+        "--include-low",
+        action="store_true",
+        help="Include low-relevance/noise chats when running --scope thread.",
     )
     p_enr.add_argument(
         "--engine",
         action="append",
-        help="Engine ID to run (repeatable), e.g. apple-vision-26, apple-dictation:zh_HK, whisper-v3-turbo:auto, qwen2.5-vl-3b-1024, internvl3-9b-1024, apple-fm-26. Defaults to built-in default engines.",
+        help=(
+            f"Engine ID to run (repeatable), e.g. {DEFAULT_LLM_ENGINE}, apple-vision-26, "
+            "apple-dictation:zh_HK, whisper-v3-turbo:auto, qwen2.5-vl-3b-1024, internvl3-9b-1024, apple-fm-26. "
+            "Defaults to built-in default engines."
+        ),
     )
     p_enr.add_argument(
         "--task",
