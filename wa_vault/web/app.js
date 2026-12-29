@@ -155,6 +155,13 @@
     actionsKind: "",
     actionsItems: [],
     actionsCounts: { event: 0, task: 0, reminder: 0 },
+    topicsMode: "topics",
+    topicsKind: "",
+    topicsItems: [],
+    topicsCounts: null,
+    profilesRelevance: "",
+    profilesItems: [],
+    profilesCounts: null,
     latestSnapshotDate: null,
     snapshotCount: 0,
     sourcesCache: [],
@@ -408,6 +415,9 @@
     });
     $$(".view").forEach((v) => v.classList.remove("active"));
     $(`#view-${viewName}`).classList.add("active");
+    if (viewName === "topics") {
+      loadTopicsSection();
+    }
     if (viewName === "receipts") {
       loadReceiptsView();
     }
@@ -433,6 +443,7 @@
   }
 
   function reloadActivePanelView() {
+    if (state.view === "topics") loadTopicsSection();
     if (state.view === "receipts") loadReceiptsView();
     if (state.view === "actions") loadActionsView();
     if (state.view === "storage") loadStorageTable();
@@ -3705,6 +3716,15 @@
     state.actionsItems = [];
     state.actionsKind = "";
     state.actionsCounts = { event: 0, task: 0, reminder: 0 };
+    topicsLoadSeq += 1;
+    profilesLoadSeq += 1;
+    state.topicsMode = "topics";
+    state.topicsKind = "";
+    state.topicsItems = [];
+    state.topicsCounts = null;
+    state.profilesRelevance = "";
+    state.profilesItems = [];
+    state.profilesCounts = null;
     state.infoThreadData = null;
     state.infoThreadWindow = null;
     state.infoThreadEngineByTask = {};
@@ -3726,6 +3746,20 @@
     $("#actions-search").value = "";
     $("#actions-chat-filter").value = "";
     $("#actions-list").innerHTML = "";
+    $("#topics-search").value = "";
+    $("#topics-list").innerHTML = "";
+    $("#profiles-search").value = "";
+    $("#profiles-category-filter").value = "";
+    $("#profiles-list").innerHTML = "";
+    $("#topics-pane").classList.remove("hidden");
+    $("#profiles-pane").classList.add("hidden");
+    $$("#topics-mode-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.mode || "topics") === "topics"));
+    $$("#topics-kind-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.kind || "") === ""));
+    $$("#profiles-relevance-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.relevance || "") === ""));
+    renderFilterPillCounts("#topics-kind-pills", "kind", TOPIC_KIND_LABELS, null);
+    renderFilterPillCounts("#profiles-relevance-pills", "relevance", PROFILE_RELEVANCE_LABELS, null);
+    renderTopicsKpis([], null);
+    renderProfilesKpis([], null);
     $$("#receipts-category-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.category || "") === ""));
     $$("#actions-kind-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.kind || "") === ""));
     $("#conversation-active").classList.add("hidden");
@@ -4436,6 +4470,101 @@
   // =========================================================================
   let receiptsLoadSeq = 0;
   let actionsLoadSeq = 0;
+  let topicsLoadSeq = 0;
+  let profilesLoadSeq = 0;
+
+  const TOPIC_KIND_LABELS = {
+    "": "All",
+    project: "Project",
+    family: "Family",
+    finance: "Finance",
+    vendor: "Vendor",
+    social: "Social",
+    other: "Other",
+  };
+
+  const PROFILE_RELEVANCE_LABELS = {
+    "": "All",
+    high: "High",
+    medium: "Medium",
+    low: "Low",
+    noise: "Noise",
+  };
+
+  const PROFILE_CATEGORY_LABELS = {
+    work_project: "Work Project",
+    family_household: "Family & Household",
+    personal: "Personal",
+    vendor_service: "Vendor & Service",
+    finance_admin: "Finance & Admin",
+    community_banter: "Community Banter",
+    broadcast_info: "Broadcast & Info",
+  };
+
+  function relevanceBadgeMeta(relevance) {
+    const key = String(relevance || "").trim().toLowerCase();
+    if (key === "high") return { key: "high", label: "High", cls: "badge-rel-high" };
+    if (key === "medium") return { key: "medium", label: "Medium", cls: "badge-rel-medium" };
+    if (key === "low") return { key: "low", label: "Low", cls: "badge-rel-low" };
+    if (key === "noise") return { key: "noise", label: "Noise", cls: "badge-rel-noise" };
+    return null;
+  }
+
+  function formatTopicKindLabel(kind) {
+    const key = String(kind || "").trim().toLowerCase();
+    return TOPIC_KIND_LABELS[key] || (key ? key.charAt(0).toUpperCase() + key.slice(1) : "Other");
+  }
+
+  function formatProfileCategoryLabel(category) {
+    const key = String(category || "").trim().toLowerCase();
+    if (PROFILE_CATEGORY_LABELS[key]) return PROFILE_CATEGORY_LABELS[key];
+    return key ? key.replace(/_/g, " ") : "";
+  }
+
+  function renderFilterPillCounts(containerSel, attrName, labelsMap, countsObj) {
+    const pills = $$(`${containerSel} .pill`);
+    let total = 0;
+    const hasCounts = countsObj && typeof countsObj === "object";
+    if (hasCounts) {
+      if (countsObj.total !== undefined) {
+        total = Number(countsObj.total || 0);
+      } else {
+        for (const [k, v] of Object.entries(countsObj)) {
+          if (k !== "total") total += Number(v || 0);
+        }
+      }
+    }
+    pills.forEach((pill) => {
+      const key = pill.dataset[attrName] || "";
+      const label = labelsMap[key] || key;
+      if (hasCounts) {
+        const count = key === "" ? total : Number(countsObj[key] || 0);
+        pill.innerHTML = `${escapeHtml(label)} <span class="pill-count">${count.toLocaleString()}</span>`;
+      } else {
+        pill.textContent = label;
+      }
+    });
+  }
+
+  function renderEntityChips(entities) {
+    const list = Array.isArray(entities)
+      ? entities.map((e) => String(e || "").trim()).filter(Boolean)
+      : [];
+    if (!list.length) return "";
+    return `<div class="entity-chips">${list.map((e) => `<span class="entity-chip">${escapeHtml(e)}</span>`).join("")}</div>`;
+  }
+
+  function wireOpenChatButtons(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-open-chat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const jid = btn.dataset.openChat;
+        if (!jid) return;
+        const sid = btn.dataset.stanza;
+        openChat(jid, sid ? { aroundStanzaId: sid } : {});
+      });
+    });
+  }
 
   function syncChatFilterOptions(selectEl, items, extraChats = []) {
     if (!selectEl) return;
@@ -4766,6 +4895,334 @@
       state.actionsKind = pill.dataset.kind || "";
       $$("#actions-kind-pills .pill").forEach((p) => p.classList.toggle("active", p === pill));
       loadActionsView();
+    });
+  });
+
+  // =========================================================================
+  // Part B Slice 3 Step 5: Topics & Chat Profiles Inspection View
+  // =========================================================================
+  function setTopicsMode(mode, opts = {}) {
+    const nextMode = mode === "profiles" ? "profiles" : "topics";
+    state.topicsMode = nextMode;
+    $$("#topics-mode-pills .pill").forEach((p) => {
+      p.classList.toggle("active", (p.dataset.mode || "topics") === nextMode);
+    });
+    $("#topics-pane").classList.toggle("hidden", nextMode !== "topics");
+    $("#profiles-pane").classList.toggle("hidden", nextMode !== "profiles");
+    if (!opts.skipLoad) {
+      loadTopicsSection();
+    }
+  }
+
+  function loadTopicsSection() {
+    if (state.topicsMode === "profiles") {
+      return loadProfilesView();
+    }
+    return loadTopicsView();
+  }
+
+  function renderTopicsKpis(items, data) {
+    const countsByKind = data?.counts_by_kind;
+    let totalTopics = items.length;
+    if (data?.total_topics !== undefined && data?.total_topics !== null) {
+      totalTopics = Number(data.total_topics || 0);
+    } else if (data?.total !== undefined && data?.total !== null && !state.topicsKind && !$("#topics-search").value.trim()) {
+      totalTopics = Number(data.total || 0);
+    } else if (countsByKind && typeof countsByKind === "object") {
+      totalTopics = countsByKind.total !== undefined
+        ? Number(countsByKind.total || 0)
+        : Object.entries(countsByKind).filter(([k]) => k !== "total").reduce((acc, [, v]) => acc + Number(v || 0), 0);
+    }
+
+    const multiCount = data?.multi_chat_count !== undefined && data?.multi_chat_count !== null
+      ? Number(data.multi_chat_count || 0)
+      : items.filter((t) => Array.isArray(t.chats) && t.chats.length > 1).length;
+
+    let linkedCount = 0;
+    if (data?.linked_chats_count !== undefined && data?.linked_chats_count !== null) {
+      linkedCount = Number(data.linked_chats_count || 0);
+    } else {
+      const linkedSet = new Set();
+      for (const t of items) {
+        for (const ch of Array.isArray(t.chats) ? t.chats : []) {
+          if (ch?.chat_jid) linkedSet.add(ch.chat_jid);
+        }
+      }
+      linkedCount = linkedSet.size;
+    }
+
+    const profiledRaw = data?.profiled_chats ?? data?.profiled_count ?? data?.total_profiled ?? 0;
+    $("#kpi-topics-total").textContent = totalTopics.toLocaleString();
+    $("#kpi-topics-multi").textContent = multiCount.toLocaleString();
+    $("#kpi-topics-linked").textContent = linkedCount.toLocaleString();
+    $("#kpi-topics-profiled").textContent = Number(profiledRaw || 0).toLocaleString();
+  }
+
+  function renderTopicsList(items, hasFilters) {
+    const listEl = $("#topics-list");
+    if (!items.length) {
+      const cmdProfile = "wa-vault enrich --vault <dir> --scope profile --active-days 60";
+      const cmdTopics = "wa-vault enrich --vault <dir> --scope topics";
+      listEl.innerHTML = `
+        <div class="domain-empty-state">
+          <h3>${hasFilters ? "No topics match these filters" : "No Topics Grouped Yet"}</h3>
+          <p>${hasFilters ? "Try clearing your search or kind filter." : "Profile your active chats first, then run cross-chat topic clustering locally."}</p>
+          <div class="cmd-snippet-stack">
+            <div class="cmd-snippet"><code>${escapeHtml(cmdProfile)}</code></div>
+            <div class="cmd-snippet"><code>${escapeHtml(cmdTopics)}</code></div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = `<div class="topics-card-grid">${items.map((t) => {
+      const kindKey = String(t.kind || "other").trim().toLowerCase();
+      const kindLabel = formatTopicKindLabel(kindKey);
+      const chats = Array.isArray(t.chats) ? t.chats : [];
+      const chatsHtml = chats.length
+        ? `<div class="topic-chats-list">${chats.map((ch) => {
+            const chatName = ch.chat_name || ch.display_name || ch.chat_jid || "Chat";
+            const relMeta = relevanceBadgeMeta(ch.relevance);
+            return `
+              <div class="topic-chat-row">
+                <div class="topic-chat-info">
+                  <span class="topic-chat-name" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
+                  ${ch.role ? `<span class="badge badge-topic-role">${escapeHtml(ch.role)}</span>` : ""}
+                  ${relMeta ? `<span class="badge ${relMeta.cls}">${escapeHtml(relMeta.label)}</span>` : ""}
+                </div>
+                ${ch.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(ch.chat_jid)}">Open chat ↗</button>` : ""}
+              </div>
+            `;
+          }).join("")}</div>`
+        : "";
+
+      return `
+        <article class="topic-card">
+          <div class="topic-card-top">
+            <h3 class="topic-name">${escapeHtml(t.name || t.topic_id || "Untitled Topic")}</h3>
+            <span class="badge badge-topic-kind badge-topic-kind-${escapeHtml(kindKey)}">${escapeHtml(kindLabel)}</span>
+          </div>
+          ${t.summary ? `<div class="topic-summary">${escapeHtml(t.summary)}</div>` : ""}
+          ${renderEntityChips(t.entities)}
+          ${t.rationale ? `<div class="topic-rationale muted small">${escapeHtml(t.rationale)}</div>` : ""}
+          ${chatsHtml}
+        </article>
+      `;
+    }).join("")}</div>`;
+
+    wireOpenChatButtons(listEl);
+  }
+
+  async function loadTopicsView() {
+    const seq = ++topicsLoadSeq;
+    const listEl = $("#topics-list");
+    listEl.innerHTML = loadingMarkup("Loading topics…");
+
+    const q = $("#topics-search").value.trim();
+    const kind = state.topicsKind;
+
+    const params = new URLSearchParams({ limit: "200" });
+    params.set("kind", kind);
+    params.set("q", q);
+
+    let data;
+    try {
+      data = await api(`/api/enrichments/topics?${params}`);
+    } catch (err) {
+      if (seq !== topicsLoadSeq) return;
+      state.topicsItems = [];
+      state.topicsCounts = null;
+      renderTopicsKpis([], null);
+      renderFilterPillCounts("#topics-kind-pills", "kind", TOPIC_KIND_LABELS, null);
+      listEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load topics: ${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== topicsLoadSeq) return;
+
+    const items = Array.isArray(data?.items) ? data.items : (Array.isArray(data?.topics) ? data.topics : []);
+    state.topicsItems = items;
+    state.topicsCounts = data?.counts_by_kind || null;
+    renderFilterPillCounts("#topics-kind-pills", "kind", TOPIC_KIND_LABELS, state.topicsCounts);
+    renderTopicsKpis(items, data);
+    const hasFilters = Boolean(kind || q);
+    renderTopicsList(items, hasFilters);
+  }
+
+  function renderProfilesKpis(items, countsByRel) {
+    const counts = { high: 0, medium: 0, low: 0, noise: 0 };
+    if (countsByRel && typeof countsByRel === "object") {
+      counts.high = Number(countsByRel.high || 0);
+      counts.medium = Number(countsByRel.medium || 0);
+      counts.low = Number(countsByRel.low || 0);
+      counts.noise = Number(countsByRel.noise || 0);
+    } else {
+      for (const it of items) {
+        const k = String(it.relevance || "").trim().toLowerCase();
+        if (k in counts) counts[k] += 1;
+      }
+    }
+    $("#kpi-profiles-high").textContent = counts.high.toLocaleString();
+    $("#kpi-profiles-medium").textContent = counts.medium.toLocaleString();
+    $("#kpi-profiles-low").textContent = counts.low.toLocaleString();
+    $("#kpi-profiles-noise").textContent = counts.noise.toLocaleString();
+  }
+
+  function formatProfileMetaLine(item) {
+    const stats = item?.stats && typeof item.stats === "object" ? item.stats : item;
+    if (!stats) return "";
+    const parts = [];
+    const meRatio = stats.me_ratio;
+    const workRatio = stats.work_hours_ratio;
+    const wkndRatio = stats.weekend_ratio;
+    const bursts = stats.burst_count;
+    if (meRatio !== undefined && meRatio !== null && Number.isFinite(Number(meRatio))) {
+      parts.push(`Me: ${Math.round(Number(meRatio) * 100)}%`);
+    }
+    if (workRatio !== undefined && workRatio !== null && Number.isFinite(Number(workRatio))) {
+      parts.push(`Work hrs: ${Math.round(Number(workRatio) * 100)}%`);
+    }
+    if (wkndRatio !== undefined && wkndRatio !== null && Number.isFinite(Number(wkndRatio))) {
+      parts.push(`Wknd: ${Math.round(Number(wkndRatio) * 100)}%`);
+    }
+    if (bursts !== undefined && bursts !== null && Number.isFinite(Number(bursts))) {
+      const b = Math.round(Number(bursts));
+      parts.push(`${b.toLocaleString()} burst${b === 1 ? "" : "s"}`);
+    }
+    return parts.join(" · ");
+  }
+
+  function renderProfilesList(items, hasFilters) {
+    const listEl = $("#profiles-list");
+    if (!items.length) {
+      const cmd = "wa-vault enrich --vault <dir> --scope profile --active-days 60";
+      listEl.innerHTML = `
+        <div class="domain-empty-state">
+          <h3>${hasFilters ? "No chat profiles match these filters" : "No Chat Profiles Generated Yet"}</h3>
+          <p>${hasFilters ? "Try clearing your search, relevance, or category filters." : "Run local Stage 1 chat profiling on active chats to score relevance and summarize context."}</p>
+          <div class="cmd-snippet"><code>${escapeHtml(cmd)}</code></div>
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = `<div class="topics-card-grid">${items.map((item) => {
+      const chatName = item.chat_name || item.display_name || item.chat_jid || "Chat";
+      const relMeta = relevanceBadgeMeta(item.relevance);
+      const catLabel = formatProfileCategoryLabel(item.category);
+      const metaLine = formatProfileMetaLine(item);
+      const topics = Array.isArray(item.topics) ? item.topics : [];
+      const topicChips = topics
+        .map((tp) => (typeof tp === "string" ? tp : (tp?.name || tp?.topic_name || tp?.topic_id || "")))
+        .map((name) => String(name || "").trim())
+        .filter(Boolean);
+
+      const topicChipsHtml = topicChips.length
+        ? `<div class="profile-topics-row">${topicChips.map((name) => `<button type="button" class="topic-link-chip" data-jump-topic="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")}</div>`
+        : "";
+
+      return `
+        <article class="profile-card">
+          <div class="profile-card-top">
+            <h3 class="profile-chat-name" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</h3>
+            <div class="profile-badges">
+              ${relMeta ? `<span class="badge ${relMeta.cls}">${escapeHtml(relMeta.label)}</span>` : ""}
+              ${catLabel ? `<span class="badge badge-profile-category">${escapeHtml(catLabel)}</span>` : ""}
+            </div>
+          </div>
+          ${item.summary ? `<div class="profile-summary">${escapeHtml(item.summary)}</div>` : ""}
+          ${renderEntityChips(item.entities)}
+          ${metaLine ? `<div class="profile-meta-line muted small">${escapeHtml(metaLine)}</div>` : ""}
+          ${topicChipsHtml}
+          ${item.rationale ? `<div class="profile-rationale muted small">${escapeHtml(item.rationale)}</div>` : ""}
+          <div class="profile-card-foot">
+            <span class="muted small">${escapeHtml(item.chat_jid || "")}</span>
+            ${item.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(item.chat_jid)}">Open chat ↗</button>` : ""}
+          </div>
+        </article>
+      `;
+    }).join("")}</div>`;
+
+    wireOpenChatButtons(listEl);
+    listEl.querySelectorAll("[data-jump-topic]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const topicName = btn.dataset.jumpTopic || "";
+        state.topicsKind = "";
+        $$("#topics-kind-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.kind || "") === ""));
+        $("#topics-search").value = topicName;
+        setTopicsMode("topics");
+      });
+    });
+  }
+
+  async function loadProfilesView() {
+    const seq = ++profilesLoadSeq;
+    const listEl = $("#profiles-list");
+    listEl.innerHTML = loadingMarkup("Loading chat profiles…");
+
+    const q = $("#profiles-search").value.trim();
+    const category = $("#profiles-category-filter").value;
+    const relevance = state.profilesRelevance;
+
+    const params = new URLSearchParams({ limit: "300" });
+    params.set("relevance", relevance);
+    params.set("category", category);
+    params.set("q", q);
+
+    let data;
+    try {
+      data = await api(`/api/enrichments/profiles?${params}`);
+    } catch (err) {
+      if (seq !== profilesLoadSeq) return;
+      state.profilesItems = [];
+      state.profilesCounts = null;
+      renderProfilesKpis([], null);
+      renderFilterPillCounts("#profiles-relevance-pills", "relevance", PROFILE_RELEVANCE_LABELS, null);
+      listEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load chat profiles: ${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== profilesLoadSeq) return;
+
+    const items = Array.isArray(data?.items) ? data.items : (Array.isArray(data?.profiles) ? data.profiles : []);
+    state.profilesItems = items;
+    state.profilesCounts = data?.counts_by_relevance || null;
+    renderFilterPillCounts("#profiles-relevance-pills", "relevance", PROFILE_RELEVANCE_LABELS, state.profilesCounts);
+    renderProfilesKpis(items, state.profilesCounts);
+    const hasFilters = Boolean(relevance || category || q);
+    renderProfilesList(items, hasFilters);
+  }
+
+  $("#topics-refresh-btn").addEventListener("click", loadTopicsSection);
+  $$("#topics-mode-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      setTopicsMode(pill.dataset.mode || "topics");
+    });
+  });
+
+  let topicsSearchDebounce = null;
+  $("#topics-search").addEventListener("input", () => {
+    clearTimeout(topicsSearchDebounce);
+    topicsSearchDebounce = setTimeout(loadTopicsView, 180);
+  });
+  $$("#topics-kind-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.topicsKind = pill.dataset.kind || "";
+      $$("#topics-kind-pills .pill").forEach((p) => p.classList.toggle("active", p === pill));
+      loadTopicsView();
+    });
+  });
+
+  let profilesSearchDebounce = null;
+  $("#profiles-search").addEventListener("input", () => {
+    clearTimeout(profilesSearchDebounce);
+    profilesSearchDebounce = setTimeout(loadProfilesView, 180);
+  });
+  $("#profiles-category-filter").addEventListener("change", loadProfilesView);
+  $$("#profiles-relevance-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.profilesRelevance = pill.dataset.relevance || "";
+      $$("#profiles-relevance-pills .pill").forEach((p) => p.classList.toggle("active", p === pill));
+      loadProfilesView();
     });
   });
 

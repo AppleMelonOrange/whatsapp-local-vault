@@ -1481,9 +1481,23 @@ class LayeredVaultReader:
     def _has_thread_enrich(self) -> bool:
         if not self.has_enrich or self.enrich_conn is None:
             return False
-        from wa_vault.enrich import has_thread_enrich_table
+        from .enrich import has_thread_enrich_table
 
         return bool(has_thread_enrich_table(self.enrich_conn))
+
+    def _has_chat_profiles(self) -> bool:
+        if not self.has_enrich or self.enrich_conn is None:
+            return False
+        from .enrich import has_chat_profiles_table
+
+        return bool(has_chat_profiles_table(self.enrich_conn))
+
+    def _has_topic_clusters(self) -> bool:
+        if not self.has_enrich or self.enrich_conn is None:
+            return False
+        from .enrich import has_topic_clusters_table
+
+        return bool(has_topic_clusters_table(self.enrich_conn))
 
     def _lookup_chats_meta(self, jids: Iterable[str]) -> dict[str, dict[str, Any]]:
         uniq = sorted({str(j) for j in jids if j})
@@ -1495,40 +1509,78 @@ class LayeredVaultReader:
             ph = ",".join("?" for _ in chunk)
             if self.has_live and self.overlay_conn is not None:
                 for r in self.overlay_conn.execute(
-                    f"SELECT chat_jid, chat_type, display_name FROM chats WHERE chat_jid IN ({ph})",
+                    f"SELECT chat_jid, chat_type, display_name, last_post_ts, message_count FROM chats WHERE chat_jid IN ({ph})",
                     chunk,
                 ).fetchall():
-                    chat_rows[str(r["chat_jid"])] = dict(r)
+                    d = dict(r)
+                    d["message_count"] = int(d.get("message_count") or 0)
+                    chat_rows[str(r["chat_jid"])] = d
             if self.has_main and self.main_conn is not None:
+                live_only_counts: dict[str, int] = {}
+                if self.has_live:
+                    for lc in self.main_conn.execute(
+                        f"""
+                        SELECT lm.chat_jid, COUNT(*)
+                        FROM live.messages lm
+                        LEFT JOIN messages m
+                            ON m.chat_jid = lm.chat_jid AND m.stanza_id = lm.stanza_id
+                        WHERE lm.chat_jid IN ({ph}) AND m.id IS NULL
+                        GROUP BY lm.chat_jid
+                        """,
+                        chunk,
+                    ).fetchall():
+                        live_only_counts[str(lc[0])] = int(lc[1] or 0)
                 for r in self.main_conn.execute(
-                    f"SELECT chat_jid, chat_type, display_name FROM chats WHERE chat_jid IN ({ph})",
+                    f"SELECT chat_jid, chat_type, display_name, last_post_ts, message_count FROM chats WHERE chat_jid IN ({ph})",
                     chunk,
                 ).fetchall():
                     jid = str(r["chat_jid"])
                     prev = chat_rows.get(jid)
                     d = dict(r)
-                    if prev and not d.get("display_name") and prev.get("display_name"):
-                        d["display_name"] = prev["display_name"]
+                    d["message_count"] = int(d.get("message_count") or 0) + live_only_counts.get(jid, 0)
+                    if prev:
+                        if not d.get("display_name") and prev.get("display_name"):
+                            d["display_name"] = prev["display_name"]
+                        prev_ts = prev.get("last_post_ts")
+                        cur_ts = d.get("last_post_ts")
+                        if prev_ts is not None and (cur_ts is None or float(prev_ts) > float(cur_ts)):
+                            d["last_post_ts"] = prev_ts
                     chat_rows[jid] = d
         return chat_rows
 
-    def _lookup_chat_names(self, jids: Iterable[str]) -> dict[str, str]:
+    def _resolve_chats_info(self, jids: Iterable[str]) -> dict[str, dict[str, Any]]:
         uniq = sorted({str(j) for j in jids if j})
         if not uniq:
             return {}
         chat_rows = self._lookup_chats_meta(uniq)
         dm_jids = [jid for jid in uniq if (chat_rows.get(jid) or {}).get("chat_type") in (None, "dm")]
         resolver = self.identity_resolver(jids=dm_jids, chat_jids=uniq)
-        names: dict[str, str] = {}
+        info: dict[str, dict[str, Any]] = {}
         for jid in uniq:
             row = chat_rows.get(jid)
             if row is None:
-                names[jid] = resolver.resolve(jid)["display_name"]
-            elif row.get("chat_type") == "dm":
-                names[jid] = resolver.resolve(jid, fallback_name=row.get("display_name"))["display_name"]
+                chat_name = resolver.resolve(jid)["display_name"]
+                chat_type = None
+                last_post_ts = None
+                message_count = 0
             else:
-                names[jid] = (row.get("display_name") or "").strip() or jid
-        return names
+                chat_type = row.get("chat_type")
+                last_post_ts = row.get("last_post_ts")
+                message_count = int(row.get("message_count") or 0)
+                if chat_type == "dm":
+                    chat_name = resolver.resolve(jid, fallback_name=row.get("display_name"))["display_name"]
+                else:
+                    chat_name = (row.get("display_name") or "").strip() or jid
+            info[jid] = {
+                "chat_name": chat_name,
+                "chat_type": chat_type,
+                "last_post_ts": last_post_ts,
+                "message_count": message_count,
+            }
+        return info
+
+    def _lookup_chat_names(self, jids: Iterable[str]) -> dict[str, str]:
+        return {jid: meta["chat_name"] for jid, meta in self._resolve_chats_info(jids).items()}
 
     def _lookup_messages_meta(
         self,
@@ -1991,6 +2043,405 @@ class LayeredVaultReader:
         total = len(filtered)
         items = filtered[:limit] if limit > 0 else filtered
         return {"has_enrich": True, "total": total, "items": items}
+
+    def _pick_best_chat_profiles(
+        self,
+        *,
+        engine: str | None = None,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, sqlite3.Row]:
+        assert self.enrich_conn is not None
+        from .enrich import effective_preferred_engines, preferred_engine_rank
+
+        eff_pref = effective_preferred_engines(preferred)
+        eng_filter = (engine or "").strip()
+        if eng_filter:
+            rows = self.enrich_conn.execute(
+                """
+                SELECT chat_jid, engine, category, relevance, summary,
+                       entities_json, data_json, elapsed_ms, created_at
+                FROM chat_profiles
+                WHERE engine = ?
+                """,
+                (eng_filter,),
+            ).fetchall()
+            return {str(r["chat_jid"]): r for r in rows}
+
+        rows = self.enrich_conn.execute(
+            """
+            SELECT chat_jid, engine, category, relevance, summary,
+                   entities_json, data_json, elapsed_ms, created_at
+            FROM chat_profiles
+            """
+        ).fetchall()
+        best_by_chat: dict[str, tuple[tuple[int, str], sqlite3.Row]] = {}
+        for r in rows:
+            cjid = str(r["chat_jid"])
+            rank = preferred_engine_rank("profile_chat", str(r["engine"]), eff_pref)
+            prev = best_by_chat.get(cjid)
+            if prev is None or rank < prev[0]:
+                best_by_chat[cjid] = (rank, r)
+        return {cjid: pair[1] for cjid, pair in best_by_chat.items()}
+
+    def _pick_cluster_engine(
+        self,
+        *,
+        engine: str | None = None,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> str | None:
+        assert self.enrich_conn is not None
+        eng_filter = (engine or "").strip()
+        if eng_filter:
+            return eng_filter
+        from .enrich import effective_preferred_engines, preferred_engine_rank
+
+        eff_pref = effective_preferred_engines(preferred)
+        engines = [
+            str(r[0])
+            for r in self.enrich_conn.execute("SELECT DISTINCT engine FROM topic_clusters").fetchall()
+            if r[0]
+        ]
+        if not engines:
+            return None
+        engines.sort(key=lambda e: preferred_engine_rank("cluster_topics", e, eff_pref))
+        return engines[0]
+
+    def list_chat_profiles(
+        self,
+        *,
+        engine: str | None = None,
+        relevance: str | None = None,
+        category: str | None = None,
+        q: str | None = None,
+        limit: int = 300,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """List Stage 1 per-chat profiles with resolved chat metadata, topic links, and facet counts."""
+        from .enrich import PROFILE_RELEVANCES
+
+        empty_rel_counts = {rel: 0 for rel in PROFILE_RELEVANCES}
+        if not self._has_chat_profiles():
+            return {
+                "has_enrich": False,
+                "total": 0,
+                "counts_by_relevance": empty_rel_counts,
+                "counts_by_category": {},
+                "items": [],
+            }
+        assert self.enrich_conn is not None
+
+        best_rows = self._pick_best_chat_profiles(engine=engine, preferred=preferred)
+        chats_info = self._resolve_chats_info(best_rows.keys())
+
+        topics_by_chat: dict[str, list[dict[str, Any]]] = {}
+        if self._has_topic_clusters():
+            cluster_engine = self._pick_cluster_engine(preferred=preferred)
+            if cluster_engine:
+                for tr in self.enrich_conn.execute(
+                    """
+                    SELECT tc.chat_jid, tc.topic_id, t.name, t.kind, tc.role
+                    FROM topic_chats tc
+                    JOIN topic_clusters t
+                      ON t.topic_id = tc.topic_id AND t.engine = tc.engine
+                    WHERE tc.engine = ?
+                    ORDER BY t.name COLLATE NOCASE ASC, tc.topic_id ASC
+                    """,
+                    (cluster_engine,),
+                ).fetchall():
+                    topics_by_chat.setdefault(str(tr["chat_jid"]), []).append(
+                        {
+                            "topic_id": str(tr["topic_id"]),
+                            "name": str(tr["name"] or ""),
+                            "kind": str(tr["kind"] or ""),
+                            "role": tr["role"],
+                        }
+                    )
+
+        q_norm = (q or "").strip().lower()
+        pre_facet_items: list[dict[str, Any]] = []
+        for cjid, r in best_rows.items():
+            cinfo = chats_info.get(cjid) or {
+                "chat_name": cjid,
+                "chat_type": None,
+                "last_post_ts": None,
+                "message_count": 0,
+            }
+            entities_raw = _parse_json_obj(r["entities_json"])
+            entities = entities_raw if isinstance(entities_raw, list) else []
+            data_raw = _parse_json_obj(r["data_json"])
+            data = data_raw if isinstance(data_raw, dict) else {}
+            extract_hints = data.get("extract_hints")
+            if extract_hints is None:
+                extract_hints = []
+            rationale = str(data.get("rationale") or "")
+            structural_stats = data.get("structural_stats")
+            if not isinstance(structural_stats, dict):
+                structural_stats = {}
+
+            cat_val = str(r["category"] or "").strip()
+            rel_val = str(r["relevance"] or "").strip().lower()
+            summary_val = str(r["summary"] or "")
+
+            if q_norm:
+                hay = " ".join(
+                    [
+                        cinfo["chat_name"],
+                        summary_val,
+                        " ".join(str(e) for e in entities),
+                        cat_val,
+                        rationale,
+                    ]
+                ).lower()
+                if q_norm not in hay:
+                    continue
+
+            pre_facet_items.append(
+                {
+                    "chat_jid": cjid,
+                    "chat_name": cinfo["chat_name"],
+                    "chat_type": cinfo["chat_type"],
+                    "last_post_ts": cinfo["last_post_ts"],
+                    "message_count": cinfo["message_count"],
+                    "engine": str(r["engine"]),
+                    "category": cat_val,
+                    "relevance": rel_val,
+                    "summary": summary_val,
+                    "entities": entities,
+                    "extract_hints": extract_hints,
+                    "rationale": rationale,
+                    "structural_stats": structural_stats,
+                    "topics": topics_by_chat.get(cjid, []),
+                    "elapsed_ms": r["elapsed_ms"],
+                    "created_at": r["created_at"],
+                }
+            )
+
+        counts_by_relevance = dict(empty_rel_counts)
+        raw_cat_counts: dict[str, int] = {}
+        for item in pre_facet_items:
+            rel_k = item["relevance"]
+            if rel_k:
+                counts_by_relevance[rel_k] = counts_by_relevance.get(rel_k, 0) + 1
+            cat_k = item["category"]
+            if cat_k:
+                raw_cat_counts[cat_k] = raw_cat_counts.get(cat_k, 0) + 1
+        counts_by_category = dict(
+            sorted(raw_cat_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        )
+
+        rel_norm = (relevance or "").strip().lower()
+        cat_norm = (category or "").strip().lower()
+        filtered = [
+            it
+            for it in pre_facet_items
+            if (not rel_norm or it["relevance"] == rel_norm)
+            and (not cat_norm or it["category"].lower() == cat_norm)
+        ]
+
+        rel_rank = {rel: idx for idx, rel in enumerate(PROFILE_RELEVANCES)}
+        filtered.sort(
+            key=lambda it: (
+                rel_rank.get(it["relevance"], len(PROFILE_RELEVANCES)),
+                0 if it["last_post_ts"] is not None else 1,
+                -float(it["last_post_ts"]) if it["last_post_ts"] is not None else 0.0,
+                it["chat_name"].lower(),
+                it["chat_jid"],
+            )
+        )
+
+        total = len(filtered)
+        items = filtered[:limit] if limit > 0 else filtered
+        return {
+            "has_enrich": True,
+            "total": total,
+            "counts_by_relevance": counts_by_relevance,
+            "counts_by_category": counts_by_category,
+            "items": items,
+        }
+
+    def list_topics(
+        self,
+        *,
+        engine: str | None = None,
+        kind: str | None = None,
+        q: str | None = None,
+        limit: int = 200,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """List Stage 2 cross-chat topic clusters enriched with chat metadata and Stage 1 profiles."""
+        if not self._has_topic_clusters():
+            return {
+                "has_enrich": False,
+                "total": 0,
+                "multi_chat_count": 0,
+                "linked_chats_count": 0,
+                "profiled_chats_count": 0,
+                "counts_by_kind": {},
+                "items": [],
+            }
+        assert self.enrich_conn is not None
+
+        has_profiles = self._has_chat_profiles()
+        profiles_by_chat: dict[str, sqlite3.Row] = (
+            self._pick_best_chat_profiles(preferred=preferred) if has_profiles else {}
+        )
+        profiled_chats_count = len(profiles_by_chat)
+
+        chosen_engine = self._pick_cluster_engine(engine=engine, preferred=preferred)
+        if not chosen_engine:
+            return {
+                "has_enrich": True,
+                "total": 0,
+                "multi_chat_count": 0,
+                "linked_chats_count": 0,
+                "profiled_chats_count": profiled_chats_count,
+                "counts_by_kind": {},
+                "items": [],
+            }
+
+        topic_rows = self.enrich_conn.execute(
+            """
+            SELECT topic_id, engine, name, kind, summary, entities_json, data_json, elapsed_ms, created_at
+            FROM topic_clusters
+            WHERE engine = ?
+            """,
+            (chosen_engine,),
+        ).fetchall()
+        tc_rows = self.enrich_conn.execute(
+            """
+            SELECT topic_id, engine, chat_jid, role, confidence
+            FROM topic_chats
+            WHERE engine = ?
+            """,
+            (chosen_engine,),
+        ).fetchall()
+
+        chats_info = self._resolve_chats_info(str(r["chat_jid"]) for r in tc_rows)
+        chats_by_topic: dict[str, list[dict[str, Any]]] = {}
+        for tc in tc_rows:
+            tid = str(tc["topic_id"])
+            cjid = str(tc["chat_jid"])
+            cinfo = chats_info.get(cjid) or {
+                "chat_name": cjid,
+                "chat_type": None,
+                "last_post_ts": None,
+                "message_count": 0,
+            }
+            prof = profiles_by_chat.get(cjid)
+            chats_by_topic.setdefault(tid, []).append(
+                {
+                    "chat_jid": cjid,
+                    "chat_name": cinfo["chat_name"],
+                    "chat_type": cinfo["chat_type"],
+                    "last_post_ts": cinfo["last_post_ts"],
+                    "category": str(prof["category"] or "").strip() if prof else None,
+                    "relevance": str(prof["relevance"] or "").strip().lower() if prof else None,
+                    "summary": str(prof["summary"] or "") if prof else None,
+                    "role": tc["role"],
+                    "confidence": tc["confidence"],
+                }
+            )
+
+        q_norm = (q or "").strip().lower()
+        pre_kind_items: list[dict[str, Any]] = []
+        for tr in topic_rows:
+            tid = str(tr["topic_id"])
+            name_val = str(tr["name"] or "")
+            kind_val = str(tr["kind"] or "").strip()
+            summary_val = str(tr["summary"] or "")
+            entities_raw = _parse_json_obj(tr["entities_json"])
+            entities = entities_raw if isinstance(entities_raw, list) else []
+            data_raw = _parse_json_obj(tr["data_json"])
+            data = data_raw if isinstance(data_raw, dict) else {}
+            rationale = str(data.get("rationale") or "")
+
+            linked_chats = list(chats_by_topic.get(tid, []))
+            linked_chats.sort(
+                key=lambda c: (
+                    0 if c["last_post_ts"] is not None else 1,
+                    -float(c["last_post_ts"]) if c["last_post_ts"] is not None else 0.0,
+                    c["chat_name"].lower(),
+                    c["chat_jid"],
+                )
+            )
+            max_ts: float | None = None
+            for c in linked_chats:
+                ts = c.get("last_post_ts")
+                if ts is not None and (max_ts is None or float(ts) > max_ts):
+                    max_ts = float(ts)
+
+            if q_norm:
+                hay = " ".join(
+                    [
+                        name_val,
+                        summary_val,
+                        " ".join(str(e) for e in entities),
+                        rationale,
+                        " ".join(c["chat_name"] for c in linked_chats),
+                    ]
+                ).lower()
+                if q_norm not in hay:
+                    continue
+
+            pre_kind_items.append(
+                {
+                    "topic_id": tid,
+                    "engine": str(tr["engine"]),
+                    "name": name_val,
+                    "kind": kind_val,
+                    "summary": summary_val,
+                    "entities": entities,
+                    "rationale": rationale,
+                    "chats": linked_chats,
+                    "last_post_ts": max_ts,
+                    "elapsed_ms": tr["elapsed_ms"],
+                    "created_at": tr["created_at"],
+                }
+            )
+
+        raw_kind_counts: dict[str, int] = {}
+        multi_chat_count = 0
+        linked_jids: set[str] = set()
+        for item in pre_kind_items:
+            k_val = item["kind"]
+            if k_val:
+                raw_kind_counts[k_val] = raw_kind_counts.get(k_val, 0) + 1
+            if len(item["chats"]) >= 2:
+                multi_chat_count += 1
+            for c in item["chats"]:
+                linked_jids.add(c["chat_jid"])
+        counts_by_kind = dict(
+            sorted(raw_kind_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        )
+
+        kind_norm = (kind or "").strip().lower()
+        filtered = (
+            [it for it in pre_kind_items if it["kind"].lower() == kind_norm]
+            if kind_norm
+            else pre_kind_items
+        )
+
+        filtered.sort(
+            key=lambda it: (
+                0 if len(it["chats"]) >= 2 else 1,
+                0 if it["last_post_ts"] is not None else 1,
+                -float(it["last_post_ts"]) if it["last_post_ts"] is not None else 0.0,
+                it["name"].lower(),
+                it["topic_id"],
+            )
+        )
+
+        total = len(filtered)
+        items = filtered[:limit] if limit > 0 else filtered
+        return {
+            "has_enrich": True,
+            "total": total,
+            "multi_chat_count": multi_chat_count,
+            "linked_chats_count": len(linked_jids),
+            "profiled_chats_count": profiled_chats_count,
+            "counts_by_kind": counts_by_kind,
+            "items": items,
+        }
 
     def find_media_blob(self, sha256: str) -> tuple[dict[str, Any], Path, Path] | None:
         """Return (blob_row, file_path, cache_base_dir) checking archive first then live overlay."""

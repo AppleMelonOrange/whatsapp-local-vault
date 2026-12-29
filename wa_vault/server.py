@@ -762,6 +762,10 @@ def _make_handler(app: VaultApp):
                 return self._handle_enrichments_actions(qs)
             if path == "/api/enrichments/minutes":
                 return self._handle_enrichments_minutes(qs)
+            if path == "/api/enrichments/topics":
+                return self._handle_enrichments_topics(qs)
+            if path == "/api/enrichments/profiles":
+                return self._handle_enrichments_profiles(qs)
             if path == "/api/search":
                 return self._handle_search(qs)
             if path == "/api/export/cleanup-checklist":
@@ -2426,6 +2430,71 @@ def _make_handler(app: VaultApp):
                 payload = reader.list_minutes(
                     chat_jid=chat_jid,
                     window_key=window_key,
+                    q=q,
+                    limit=limit,
+                )
+            self._send_json(payload)
+
+        def _handle_enrichments_topics(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json(
+                    {
+                        "has_enrich": False,
+                        "total": 0,
+                        "multi_chat_count": 0,
+                        "linked_chats_count": 0,
+                        "profiled_chats_count": 0,
+                        "counts_by_kind": {},
+                        "items": [],
+                    }
+                )
+            kind = (qs.get("kind", [""])[0] or "").strip() or None
+            q = (qs.get("q", [""])[0] or "").strip() or None
+            engine = (qs.get("engine", [""])[0] or "").strip() or None
+            limit = self._parse_query_limit(qs, 200, 500)
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.list_topics(
+                    engine=engine,
+                    kind=kind,
+                    q=q,
+                    limit=limit,
+                )
+            self._send_json(payload)
+
+        def _handle_enrichments_profiles(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json(
+                    {
+                        "has_enrich": False,
+                        "total": 0,
+                        "counts_by_relevance": {
+                            "high": 0,
+                            "medium": 0,
+                            "low": 0,
+                            "noise": 0,
+                        },
+                        "counts_by_category": {},
+                        "items": [],
+                    }
+                )
+            relevance = (qs.get("relevance", [""])[0] or "").strip() or None
+            category = (qs.get("category", [""])[0] or "").strip() or None
+            q = (qs.get("q", [""])[0] or "").strip() or None
+            engine = (qs.get("engine", [""])[0] or "").strip() or None
+            limit = self._parse_query_limit(qs, 300, 500)
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.list_chat_profiles(
+                    engine=engine,
+                    relevance=relevance,
+                    category=category,
                     q=q,
                     limit=limit,
                 )

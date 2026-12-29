@@ -2388,11 +2388,10 @@ code {
   }
   .rail-btn {
     width: auto;
-    min-width: 42px;
+    min-width: 50px;
     height: 46px;
-    padding: 4px 2px;
-    flex: 1 0 42px;
-    max-width: 72px;
+    padding: 4px 6px;
+    flex: 0 0 auto;
   }
   .rail-btn svg {
     width: 19px;
@@ -2564,10 +2563,13 @@ code {
   }
   .toolbar #storage-search,
   .toolbar #receipts-search,
-  .toolbar #actions-search {
+  .toolbar #actions-search,
+  .toolbar #topics-search,
+  .toolbar #profiles-search {
     flex: 1 1 100%;
   }
-  .domain-card-grid {
+  .domain-card-grid,
+  .topics-card-grid {
     grid-template-columns: 1fr;
   }
   .table-wrap {
@@ -3190,4 +3192,218 @@ code {
 .source-chip-btn:hover {
   background: var(--accent-soft);
   border-color: var(--accent);
+}
+
+/* Part B Slice 3 Step 5: Topics & Chat Profiles Inspection View */
+.accent-info {
+  color: var(--info);
+}
+.topics-mode-pills {
+  margin-bottom: 14px;
+}
+.pill-count {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 11px;
+  opacity: 0.78;
+}
+.cmd-snippet-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.topics-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+.topic-card,
+.profile-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+.topic-card-top,
+.profile-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.topic-name,
+.profile-chat-name {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-main);
+  word-break: break-word;
+  min-width: 0;
+}
+.profile-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.topic-summary,
+.profile-summary {
+  font-size: 13px;
+  color: var(--text-main);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.topic-rationale,
+.profile-rationale {
+  line-height: 1.4;
+  word-break: break-word;
+}
+.entity-chips,
+.profile-topics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.entity-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--bg-input);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  max-width: 100%;
+  word-break: break-word;
+}
+.topic-link-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+  max-width: 100%;
+  word-break: break-word;
+}
+.topic-link-chip:hover {
+  filter: brightness(0.96);
+}
+.topic-chats-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.topic-chat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--bg-header);
+  min-width: 0;
+}
+.topic-chat-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.topic-chat-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-main);
+  word-break: break-word;
+}
+.topic-chat-row .link-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.profile-meta-line {
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+.profile-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.profile-card-foot .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 68%;
+}
+
+.badge-rel-high {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.badge-rel-medium {
+  background: var(--info-bg);
+  color: var(--info);
+}
+.badge-rel-low {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.badge-rel-noise {
+  background: var(--bg-input);
+  color: var(--text-muted);
+}
+.badge-topic-role,
+.badge-profile-category {
+  background: var(--bg-input);
+  color: var(--text-muted);
+  text-transform: capitalize;
+}
+.badge-topic-kind {
+  flex-shrink: 0;
+  background: var(--bg-input);
+  color: var(--text-muted);
+}
+.badge-topic-kind-project {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.badge-topic-kind-family {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.badge-topic-kind-finance {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.badge-topic-kind-vendor {
+  background: var(--info-bg);
+  color: var(--info);
+}
+.badge-topic-kind-social {
+  background: var(--bg-quote);
+  color: var(--text-main);
+}
+.badge-topic-kind-other {
+  background: var(--bg-input);
+  color: var(--text-muted);
 }

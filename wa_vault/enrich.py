@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sqlite3
+import statistics
 import subprocess
 import sys
 import time
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from wa_vault.crypto import chmod_private
-from wa_vault.identity import UNRESOLVED_LID_LABEL
+from wa_vault.identity import UNRESOLVED_LID_LABEL, canonicalize_jid, strip_device_suffix
 from wa_vault.layered import LayeredVaultReader, has_any_layer, resolve_overlay_dir
 from wa_vault.schema import connect_vault
 
@@ -29,6 +30,57 @@ THREAD_ENGINE_ID = "apple-fm-26"
 DEFAULT_THREAD_ENGINE_ORDER: tuple[str, ...] = (THREAD_ENGINE_ID,)
 DEFAULT_THREAD_MAX_CHARS = 5500
 DEFAULT_THREAD_MAX_TOKENS = 2000
+DEFAULT_PROFILE_MAX_CHARS = 12000
+
+LLM_ENGINE_MODELS: dict[str, tuple[str, str]] = {
+    "qwen3.6-35b-a3b-4bit": ("Qwen3.6-35B-A3B-4bit", "models--mlx-community--Qwen3.6-35B-A3B-4bit"),
+    "qwen3.8-27b-4bit": ("Qwen3.8-27B-4bit", "models--mlx-community--Qwen3.8-27B-4bit"),
+    "qwen3.5-27b-4bit": ("mlx-community--Qwen3.5-27B-4bit", "models--mlx-community--Qwen3.5-27B-4bit"),
+}
+DEFAULT_LLM_ENGINE = "qwen3.6-35b-a3b-4bit"
+
+PROFILE_CATEGORIES: tuple[str, ...] = (
+    "work_project",
+    "family_household",
+    "personal",
+    "vendor_service",
+    "finance_admin",
+    "community_banter",
+    "broadcast_info",
+)
+PROFILE_RELEVANCES: tuple[str, ...] = ("high", "medium", "low", "noise")
+TOPIC_KINDS: tuple[str, ...] = (
+    "project",
+    "family",
+    "finance",
+    "vendor",
+    "social",
+    "other",
+)
+
+_TOPIC_NAME_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "group",
+        "chat",
+        "family",
+        "hong",
+        "kong",
+        "the",
+        "and",
+        "for",
+        "with",
+        "team",
+        "all",
+        "new",
+        "old",
+        "test",
+    }
+)
+_TOPIC_NAME_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3400-\u4dbf\u4e00-\u9fff]+")
+_TOPIC_WORK_FIN_FAM_CATEGORIES: frozenset[str] = frozenset(
+    {"work_project", "finance_admin", "family_household"}
+)
+
 THREAD_TASKS_BY_ENGINE: dict[str, tuple[str, ...]] = {
     THREAD_ENGINE_ID: THREAD_TASKS,
 }
@@ -53,6 +105,8 @@ DEFAULT_PREFERRED_ENGINES: dict[str, list[str]] = {
     "minutes": ["apple-fm-26"],
     "actions": ["apple-fm-26"],
     "receipt": ["apple-fm-26"],
+    "profile_chat": [DEFAULT_LLM_ENGINE],
+    "cluster_topics": [DEFAULT_LLM_ENGINE],
 }
 
 IMAGE_MIMES = ("image/",)
@@ -194,6 +248,98 @@ CREATE TRIGGER IF NOT EXISTS thread_enrichments_au AFTER UPDATE ON thread_enrich
     INSERT INTO thread_enrichments_fts(rowid, text)
     VALUES (new.rowid, COALESCE(new.text, ''));
 END;
+
+CREATE TABLE IF NOT EXISTS chat_profiles (
+    chat_jid      TEXT NOT NULL,
+    engine        TEXT NOT NULL,
+    category      TEXT NOT NULL,
+    relevance     TEXT NOT NULL,
+    summary       TEXT NOT NULL,
+    entities_json TEXT NOT NULL,
+    data_json     TEXT,
+    elapsed_ms    INTEGER,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY (chat_jid, engine)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_profiles_rel
+    ON chat_profiles (engine, relevance, category);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chat_profiles_fts USING fts5(
+    summary,
+    entities_json,
+    content='chat_profiles',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS chat_profiles_ai AFTER INSERT ON chat_profiles BEGIN
+    INSERT INTO chat_profiles_fts(rowid, summary, entities_json)
+    VALUES (new.rowid, COALESCE(new.summary, ''), COALESCE(new.entities_json, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS chat_profiles_ad AFTER DELETE ON chat_profiles BEGIN
+    INSERT INTO chat_profiles_fts(chat_profiles_fts, rowid, summary, entities_json)
+    VALUES ('delete', old.rowid, COALESCE(old.summary, ''), COALESCE(old.entities_json, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS chat_profiles_au AFTER UPDATE ON chat_profiles BEGIN
+    INSERT INTO chat_profiles_fts(chat_profiles_fts, rowid, summary, entities_json)
+    VALUES ('delete', old.rowid, COALESCE(old.summary, ''), COALESCE(old.entities_json, ''));
+    INSERT INTO chat_profiles_fts(rowid, summary, entities_json)
+    VALUES (new.rowid, COALESCE(new.summary, ''), COALESCE(new.entities_json, ''));
+END;
+
+CREATE TABLE IF NOT EXISTS topic_clusters (
+    topic_id      TEXT NOT NULL,
+    engine        TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    summary       TEXT NOT NULL,
+    entities_json TEXT NOT NULL,
+    data_json     TEXT,
+    elapsed_ms    INTEGER,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY (topic_id, engine)
+);
+
+CREATE TABLE IF NOT EXISTS topic_chats (
+    topic_id   TEXT NOT NULL,
+    engine     TEXT NOT NULL,
+    chat_jid   TEXT NOT NULL,
+    role       TEXT,
+    confidence REAL,
+    PRIMARY KEY (topic_id, engine, chat_jid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_chats_chat
+    ON topic_chats (chat_jid, engine);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS topic_clusters_fts USING fts5(
+    name,
+    summary,
+    entities_json,
+    content='topic_clusters',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS topic_clusters_ai AFTER INSERT ON topic_clusters BEGIN
+    INSERT INTO topic_clusters_fts(rowid, name, summary, entities_json)
+    VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.summary, ''), COALESCE(new.entities_json, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS topic_clusters_ad AFTER DELETE ON topic_clusters BEGIN
+    INSERT INTO topic_clusters_fts(topic_clusters_fts, rowid, name, summary, entities_json)
+    VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.summary, ''), COALESCE(old.entities_json, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS topic_clusters_au AFTER UPDATE ON topic_clusters BEGIN
+    INSERT INTO topic_clusters_fts(topic_clusters_fts, rowid, name, summary, entities_json)
+    VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.summary, ''), COALESCE(old.entities_json, ''));
+    INSERT INTO topic_clusters_fts(rowid, name, summary, entities_json)
+    VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.summary, ''), COALESCE(new.entities_json, ''));
+END;
 """
 
 
@@ -239,6 +385,20 @@ def _now_iso() -> str:
 def has_thread_enrich_table(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_enrichments'"
+    ).fetchone()
+    return row is not None
+
+
+def has_chat_profiles_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_profiles'"
+    ).fetchone()
+    return row is not None
+
+
+def has_topic_clusters_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topic_clusters'"
     ).fetchone()
     return row is not None
 
@@ -318,6 +478,186 @@ def upsert_thread_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> b
         (chat_jid, window_key, task, engine, lang_str, text_str, data_json, elapsed_ms, created_at),
     )
     return True
+
+
+def _encode_json_field(val: Any) -> str | None:
+    if isinstance(val, str):
+        return val
+    if val is not None:
+        return json.dumps(val, ensure_ascii=False)
+    return None
+
+
+def _encode_entities_json(row: dict[str, Any]) -> str:
+    if "entities_json" in row and row["entities_json"] is not None:
+        raw = row["entities_json"]
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            return stripped if stripped else "[]"
+        return json.dumps(raw, ensure_ascii=False)
+    raw = row.get("entities")
+    if isinstance(raw, list):
+        return json.dumps(raw, ensure_ascii=False)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return "[]"
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return json.dumps(parsed, ensure_ascii=False)
+        except json.JSONDecodeError:
+            pass
+        return json.dumps([stripped], ensure_ascii=False)
+    return "[]"
+
+
+def upsert_chat_profile(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
+    """Persist one Stage 1 chat profile row. Rejects errors and invalid enums."""
+    if row.get("error"):
+        return False
+    chat_jid = str(row.get("chat_jid") or "").strip()
+    engine = str(row.get("engine") or "").strip()
+    category = str(row.get("category") or "").strip().lower()
+    relevance = str(row.get("relevance") or "").strip().lower()
+    if (
+        not chat_jid
+        or not engine
+        or category not in PROFILE_CATEGORIES
+        or relevance not in PROFILE_RELEVANCES
+    ):
+        return False
+    summary = str(row.get("summary") or "").strip()
+    entities_json = _encode_entities_json(row)
+    data_json = _encode_json_field(row.get("data_json"))
+    elapsed_raw = row.get("elapsed_ms")
+    elapsed_ms = int(elapsed_raw) if isinstance(elapsed_raw, (int, float)) else None
+    created_at = str(row.get("created_at") or _now_iso())
+
+    conn.execute(
+        """
+        INSERT INTO chat_profiles
+            (chat_jid, engine, category, relevance, summary, entities_json, data_json, elapsed_ms, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_jid, engine) DO UPDATE SET
+            category = excluded.category,
+            relevance = excluded.relevance,
+            summary = excluded.summary,
+            entities_json = excluded.entities_json,
+            data_json = excluded.data_json,
+            elapsed_ms = excluded.elapsed_ms,
+            created_at = excluded.created_at
+        """,
+        (chat_jid, engine, category, relevance, summary, entities_json, data_json, elapsed_ms, created_at),
+    )
+    return True
+
+
+def replace_topics_for_engine(
+    conn: sqlite3.Connection,
+    engine: str,
+    topics: list[dict[str, Any]],
+    *,
+    elapsed_ms: int | None = None,
+) -> int:
+    """Atomically replace all Stage 2 topic_clusters and topic_chats for one engine."""
+    eng = str(engine or "").strip()
+    if not eng:
+        raise ValueError("engine must be non-empty")
+
+    default_elapsed = int(elapsed_ms) if isinstance(elapsed_ms, (int, float)) else None
+    prepared: list[tuple[tuple[Any, ...], list[tuple[Any, ...]]]] = []
+    seen_topic_ids: set[str] = set()
+    for item in topics:
+        if not isinstance(item, dict):
+            continue
+        topic_id = str(item.get("topic_id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not topic_id or not name or topic_id in seen_topic_ids:
+            continue
+        seen_topic_ids.add(topic_id)
+        raw_kind = str(item.get("kind") or "").strip().lower()
+        kind = raw_kind if raw_kind in TOPIC_KINDS else "other"
+        summary = str(item.get("summary") or "").strip()
+        entities_json = _encode_entities_json(item)
+
+        data_obj = item.get("data_json")
+        rationale = str(item.get("rationale") or "").strip()
+        if isinstance(data_obj, dict):
+            merged_data = dict(data_obj)
+            if rationale and "rationale" not in merged_data:
+                merged_data["rationale"] = rationale
+            data_json = json.dumps(merged_data, ensure_ascii=False)
+        elif isinstance(data_obj, str):
+            data_json = data_obj
+        elif rationale:
+            data_json = json.dumps({"rationale": rationale}, ensure_ascii=False)
+        else:
+            data_json = None
+
+        t_elapsed_raw = item.get("elapsed_ms")
+        eff_elapsed = int(t_elapsed_raw) if isinstance(t_elapsed_raw, (int, float)) else default_elapsed
+        created_at = str(item.get("created_at") or _now_iso())
+
+        chat_rows: list[tuple[Any, ...]] = []
+        seen_chats: set[str] = set()
+        raw_chats = item.get("chats")
+        if isinstance(raw_chats, list):
+            for ch in raw_chats:
+                if not isinstance(ch, dict):
+                    continue
+                cj = str(ch.get("chat_jid") or "").strip()
+                if not cj or cj in seen_chats:
+                    continue
+                seen_chats.add(cj)
+                role_raw = ch.get("role")
+                role = str(role_raw).strip() if role_raw is not None and str(role_raw).strip() else None
+                conf_raw = ch.get("confidence")
+                conf: float | None
+                if isinstance(conf_raw, (int, float)) and not isinstance(conf_raw, bool):
+                    conf = round(max(0.0, min(1.0, float(conf_raw))), 4)
+                else:
+                    conf = None
+                chat_rows.append((topic_id, eng, cj, role, conf))
+
+        prepared.append(
+            (
+                (topic_id, eng, name, kind, summary, entities_json, data_json, eff_elapsed, created_at),
+                chat_rows,
+            )
+        )
+
+    was_in_tx = conn.in_transaction
+    conn.execute("SAVEPOINT replace_topics_sp")
+    try:
+        conn.execute("DELETE FROM topic_chats WHERE engine = ?", (eng,))
+        conn.execute("DELETE FROM topic_clusters WHERE engine = ?", (eng,))
+        for cluster_row, chat_rows in prepared:
+            conn.execute(
+                """
+                INSERT INTO topic_clusters
+                    (topic_id, engine, name, kind, summary, entities_json, data_json, elapsed_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                cluster_row,
+            )
+            if chat_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO topic_chats
+                        (topic_id, engine, chat_jid, role, confidence)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    chat_rows,
+                )
+        conn.execute("RELEASE SAVEPOINT replace_topics_sp")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT replace_topics_sp")
+        conn.execute("RELEASE SAVEPOINT replace_topics_sp")
+        raise
+    if not was_in_tx:
+        conn.commit()
+    return len(prepared)
 
 
 def effective_preferred_engines(preferred: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
@@ -857,6 +1197,10 @@ def _vlm_adapter_script() -> Path:
     return Path(__file__).resolve().parent / "adapters" / "mlx_vlm_adapter.py"
 
 
+def _llm_adapter_script() -> Path:
+    return Path(__file__).resolve().parent / "adapters" / "mlx_llm_adapter.py"
+
+
 def default_apple_bin_path() -> Path:
     override = os.environ.get("WA_VAULT_APPLE_ENRICH_BIN", "").strip()
     if override:
@@ -997,6 +1341,75 @@ def find_mlx_vlm_runtime(engine: str) -> tuple[str, str] | None:
     return None
 
 
+def _is_valid_mlx_model_dir(path: Path) -> bool:
+    return path.is_dir() and (path / "config.json").is_file() and any(path.glob("*.safetensors"))
+
+
+def find_mlx_llm_runtime(engine: str) -> tuple[str, str] | None:
+    """Locate offline Python executable with mlx_lm and local/cached LLM model directory."""
+    model_spec = LLM_ENGINE_MODELS.get(engine)
+    if not model_spec:
+        return None
+    local_name, hf_repo = model_spec
+
+    py_candidates: list[str] = []
+    env_py = os.environ.get("WA_VAULT_LLM_PYTHON", "").strip()
+    if env_py:
+        py_candidates.append(env_py)
+    if sys.executable not in py_candidates:
+        py_candidates.append(sys.executable)
+    bench_py = Path.home() / "mlx-bench-venv" / "bin" / "python"
+    if bench_py.is_file() and str(bench_py) not in py_candidates:
+        py_candidates.append(str(bench_py))
+
+    probe_env = os.environ.copy()
+    probe_env.update(
+        {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "KMP_DUPLICATE_LIB_OK": "TRUE",
+        }
+    )
+
+    chosen_py = None
+    for cand in py_candidates:
+        if not Path(cand).is_file():
+            continue
+        chk = subprocess.run(
+            [cand, "-c", "import mlx_lm"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=probe_env,
+        )
+        if chk.returncode == 0:
+            chosen_py = cand
+            break
+    if not chosen_py:
+        return None
+
+    env_model = os.environ.get("WA_VAULT_LLM_MODEL", "").strip()
+    if env_model:
+        env_path = Path(env_model).expanduser()
+        if env_path.is_dir():
+            return chosen_py, str(env_path)
+
+    home = Path.home()
+    for local_dir in (
+        home / "models" / "llm-mlx" / "mlx-models" / local_name,
+        home / "models" / "llm-mlx" / "exo" / local_name,
+    ):
+        if _is_valid_mlx_model_dir(local_dir):
+            return chosen_py, str(local_dir)
+
+    snaps = home / ".cache" / "huggingface" / "hub" / hf_repo / "snapshots"
+    if snaps.is_dir():
+        for snap in sorted(snaps.iterdir()):
+            if _is_valid_mlx_model_dir(snap):
+                return chosen_py, str(snap)
+    return None
+
+
 def resolve_adapter_command(engine: str) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     """Return (command, extra_env, mime_prefixes) for a built-in engine ID."""
     if engine in THREAD_TASKS_BY_ENGINE:
@@ -1036,6 +1449,23 @@ def resolve_adapter_command(engine: str) -> tuple[list[str], dict[str, str], tup
             [py_exe, str(_vlm_adapter_script()), "--engine-id", engine, "--model-path", snap_dir],
             env,
             IMAGE_MIMES + VIDEO_MIMES,
+        )
+    if engine in LLM_ENGINE_MODELS:
+        rt = find_mlx_llm_runtime(engine)
+        if rt is None:
+            raise RuntimeError(
+                f"Offline mlx_lm or cached model snapshot for {engine} not found."
+            )
+        py_exe, model_dir = rt
+        env = {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "KMP_DUPLICATE_LIB_OK": "TRUE",
+        }
+        return (
+            [py_exe, str(_llm_adapter_script()), "--engine-id", engine, "--model-path", model_dir],
+            env,
+            (),
         )
     raise ValueError(f"Unsupported engine ID: {engine!r}")
 
@@ -1575,6 +2005,993 @@ def run_thread_enrich(
     return summary
 
 
+def _format_duration_compact(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m"
+    if sec < 86400:
+        h, rem = divmod(sec, 3600)
+        m = rem // 60
+        return f"{h}h {m}m" if m else f"{h}h"
+    d, rem = divmod(sec, 86400)
+    h = rem // 3600
+    return f"{d}d {h}h" if h else f"{d}d"
+
+
+def _clean_single_line(val: str) -> str:
+    return " / ".join(ln.strip() for ln in str(val or "").splitlines() if ln.strip())
+
+
+def _clean_preview(val: str, max_len: int = 80) -> str:
+    collapsed = " ".join(str(val or "").split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max(0, max_len - 3)].rstrip() + "..."
+
+
+def _media_placeholder(msg: dict[str, Any]) -> str:
+    mime = str(msg.get("media_mime") or "").strip().lower()
+    if not mime:
+        return ""
+    dur = msg.get("media_duration_s")
+    fname = str(msg.get("media_filename") or "").strip()
+    if mime.startswith("image/"):
+        return "[image attached]"
+    if mime.startswith("audio/"):
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+            return f"[audio {_format_duration_compact(float(dur))} attached]"
+        return "[audio attached]"
+    if mime.startswith("video/"):
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+            return f"[video {_format_duration_compact(float(dur))} attached]"
+        return "[video attached]"
+    if mime == "application/pdf":
+        return f"[pdf attached: {fname}]" if fname else "[pdf attached]"
+    if fname:
+        return f"[document attached: {fname}]"
+    return f"[attachment: {mime}]"
+
+
+def _has_transcript_content(msg: dict[str, Any]) -> bool:
+    return bool(
+        str(msg.get("text") or "").strip()
+        or str(msg.get("media_text") or "").strip()
+        or str(msg.get("media_mime") or "").strip()
+    )
+
+
+def format_time_aware_transcript(
+    messages: list[dict[str, Any]],
+    *,
+    tz: Any = None,
+    gap_divider_s: int = 7200,
+) -> tuple[str, dict[str, str]]:
+    """Format chronological messages with local timestamps, episode gaps, and reply refs."""
+    eff_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
+    sortable = [m for m in messages if m.get("sent_ts") is not None]
+    sortable.sort(key=lambda m: (float(m["sent_ts"]), str(m.get("stanza_id") or "")))
+
+    lines: list[str] = []
+    ref_map: dict[str, str] = {}
+    stanza_to_ref: dict[str, str] = {}
+    prev_ts: float | None = None
+
+    for msg in sortable:
+        text = _clean_single_line(msg.get("text") or "")
+        media_text = _clean_single_line(msg.get("media_text") or "")
+        body_parts: list[str] = []
+        if text:
+            body_parts.append(text)
+        if media_text:
+            body_parts.append(media_text)
+        elif msg.get("media_mime"):
+            ph = _media_placeholder(msg)
+            if ph:
+                body_parts.append(ph)
+        if not body_parts:
+            continue
+
+        ts_val = float(msg["sent_ts"])
+        delta = (ts_val - prev_ts) if prev_ts is not None else None
+        had_gap = False
+        if delta is not None and delta >= gap_divider_s:
+            lines.append(f"--- [gap: {_format_duration_compact(delta)}] ---")
+            had_gap = True
+
+        ref_id = f"M{len(ref_map) + 1}"
+        stanza_id = str(msg.get("stanza_id") or "")
+        ref_map[ref_id] = stanza_id
+        if stanza_id:
+            stanza_to_ref[stanza_id] = ref_id
+
+        dt_local = datetime.fromtimestamp(ts_val, tz=eff_tz)
+        ts_part = dt_local.strftime("%Y-%m-%d %a %H:%M:%S")
+        delta_part = (
+            f" (+{_format_duration_compact(delta)})"
+            if delta is not None and not had_gap and 0 <= delta < gap_divider_s
+            else ""
+        )
+        sender = " ".join(str(msg.get("sender") or "Unknown").split()) or "Unknown"
+
+        quoted_sid = str(msg.get("quoted_stanza_id") or "").strip()
+        quoted_prev = _clean_preview(str(msg.get("quoted_preview") or ""), max_len=80)
+        reply_prefix = ""
+        if quoted_sid and quoted_sid in stanza_to_ref:
+            qref = stanza_to_ref[quoted_sid]
+            if quoted_prev:
+                reply_prefix = f'(replying to {qref}: "{quoted_prev}") '
+            else:
+                reply_prefix = f"(replying to {qref}) "
+        elif quoted_prev:
+            reply_prefix = f'(replying to earlier: "{quoted_prev}") '
+
+        body = " | ".join(body_parts)
+        lines.append(f"[{ref_id}] {ts_part}{delta_part} {sender}: {reply_prefix}{body}")
+        prev_ts = ts_val
+
+    return "\n".join(lines), ref_map
+
+
+def compute_chat_temporal_stats(
+    messages: list[dict[str, Any]],
+    *,
+    tz: Any = None,
+    active_member_count: int = 0,
+    gap_divider_s: int = 7200,
+) -> dict[str, Any]:
+    """Compute deterministic structural and local-time activity stats for one chat."""
+    eff_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
+    sortable = [m for m in messages if m.get("sent_ts") is not None]
+    sortable.sort(key=lambda m: (float(m["sent_ts"]), str(m.get("stanza_id") or "")))
+
+    if not sortable:
+        return {
+            "total_messages": 0,
+            "me_messages": 0,
+            "me_ratio": 0.0,
+            "unique_senders": 0,
+            "active_member_count": int(active_member_count),
+            "work_hours_ratio": 0.0,
+            "weekend_ratio": 0.0,
+            "active_days": 0,
+            "burst_count": 0,
+            "median_gap_s": None,
+            "media_image_ratio": 0.0,
+            "media_doc_ratio": 0.0,
+            "media_audio_ratio": 0.0,
+            "first_ts_local": None,
+            "last_ts_local": None,
+            "latest_ts": None,
+        }
+
+    total = len(sortable)
+    me_messages = 0
+    senders: set[str] = set()
+    work_hours = 0
+    weekend = 0
+    active_day_keys: set[str] = set()
+    img_count = 0
+    doc_count = 0
+    audio_count = 0
+    dts: list[datetime] = []
+    ts_list: list[float] = []
+
+    for msg in sortable:
+        is_me = bool(msg["is_from_me"]) if "is_from_me" in msg else (msg.get("sender") == "Me")
+        if is_me:
+            me_messages += 1
+            senders.add("__me__")
+        else:
+            sid = str(msg.get("sender_jid") or msg.get("sender") or "").strip()
+            if sid:
+                senders.add(sid)
+
+        ts_val = float(msg["sent_ts"])
+        ts_list.append(ts_val)
+        dt_local = datetime.fromtimestamp(ts_val, tz=eff_tz)
+        dts.append(dt_local)
+        if dt_local.weekday() >= 5:
+            weekend += 1
+        elif 9 <= dt_local.hour < 19:
+            work_hours += 1
+        active_day_keys.add(dt_local.date().isoformat())
+
+        mime = str(msg.get("media_mime") or "").strip().lower()
+        fname = str(msg.get("media_filename") or "").strip()
+        if mime.startswith("image/"):
+            img_count += 1
+        elif mime.startswith("audio/"):
+            audio_count += 1
+        elif mime.startswith("application/") or (
+            fname and not mime.startswith(("image/", "audio/", "video/"))
+        ):
+            doc_count += 1
+
+    gaps = [ts_list[i] - ts_list[i - 1] for i in range(1, total)]
+    burst_count = 1 + sum(1 for g in gaps if g >= gap_divider_s)
+    median_gap_s = round(float(statistics.median(gaps)), 1) if gaps else None
+
+    return {
+        "total_messages": total,
+        "me_messages": me_messages,
+        "me_ratio": round(me_messages / total, 4),
+        "unique_senders": len(senders),
+        "active_member_count": int(active_member_count),
+        "work_hours_ratio": round(work_hours / total, 4),
+        "weekend_ratio": round(weekend / total, 4),
+        "active_days": len(active_day_keys),
+        "burst_count": burst_count,
+        "median_gap_s": median_gap_s,
+        "media_image_ratio": round(img_count / total, 4),
+        "media_doc_ratio": round(doc_count / total, 4),
+        "media_audio_ratio": round(audio_count / total, 4),
+        "first_ts_local": dts[0].strftime("%Y-%m-%d %H:%M:%S"),
+        "last_ts_local": dts[-1].strftime("%Y-%m-%d %H:%M:%S"),
+        "latest_ts": ts_list[-1],
+    }
+
+
+def _select_recent_contiguous_transcript(
+    content_msgs: list[dict[str, Any]],
+    *,
+    max_chars: int,
+    tz: Any,
+    gap_divider_s: int = 7200,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Select the newest contiguous burst-preserving suffix fitting within max_chars."""
+    if not content_msgs:
+        return "", []
+    if max_chars <= 0:
+        return "", []
+
+    # Backward rough upper-bound scan to avoid O(N^2) formatting on huge chats.
+    start = len(content_msgs)
+    est_chars = 0
+    for idx in range(len(content_msgs) - 1, -1, -1):
+        m = content_msgs[idx]
+        line_est = (
+            len(str(m.get("sender") or ""))
+            + len(str(m.get("text") or ""))
+            + len(str(m.get("media_text") or ""))
+            + min(len(str(m.get("quoted_preview") or "")), 80)
+            + 80
+        )
+        if idx < len(content_msgs) - 1:
+            gap = float(content_msgs[idx + 1]["sent_ts"]) - float(m["sent_ts"])
+            if gap >= gap_divider_s:
+                line_est += 28
+        if start < len(content_msgs) and est_chars + line_est > max_chars * 2:
+            break
+        start = idx
+        est_chars += line_est
+
+    sample = content_msgs[start:]
+    transcript, _ = format_time_aware_transcript(sample, tz=tz, gap_divider_s=gap_divider_s)
+    # Trim strictly from the oldest end to preserve the newest contiguous suffix.
+    while len(transcript) > max_chars and len(sample) > 1:
+        sample = sample[1:]
+        transcript, _ = format_time_aware_transcript(sample, tz=tz, gap_divider_s=gap_divider_s)
+
+    if len(transcript) > max_chars and len(sample) == 1:
+        trimmed = dict(sample[0])
+        overflow = len(transcript) - max_chars
+        text = str(trimmed.get("text") or "")
+        media_text = str(trimmed.get("media_text") or "")
+        if len(text) >= overflow:
+            trimmed["text"] = text[: max(0, len(text) - overflow)]
+        else:
+            rem = overflow - len(text)
+            trimmed["text"] = ""
+            trimmed["media_text"] = media_text[: max(0, len(media_text) - rem)]
+        sample = [trimmed]
+        transcript, _ = format_time_aware_transcript(sample, tz=tz, gap_divider_s=gap_divider_s)
+        if len(transcript) > max_chars:
+            transcript = transcript[:max_chars]
+
+    return transcript, sample
+
+
+def _resolve_sender_label(
+    row: dict[str, Any],
+    chat_jid: str,
+    resolver: Any,
+) -> str:
+    if row.get("is_from_me"):
+        return "Me"
+    sjid = str(row.get("sender_jid") or "").strip() or None
+    sname = str(row.get("sender_name") or "").strip() or None
+    if sjid:
+        resolved = resolver.resolve(sjid, chat_jid=chat_jid, fallback_name=sname)["display_name"]
+        if resolved == UNRESOLVED_LID_LABEL:
+            return sname or sjid or "Unknown"
+        return resolved or sname or sjid or "Unknown"
+    return sname or "Unknown"
+
+
+def _load_merged_lid_map(reader: LayeredVaultReader) -> dict[str, str]:
+    lid_map: dict[str, str] = {}
+    for conn in (reader.overlay_conn, reader.main_conn):
+        if conn is None:
+            continue
+        for r in conn.execute("SELECT lid_jid, canonical_jid FROM lid_mappings").fetchall():
+            lid = strip_device_suffix(str(r["lid_jid"] or "").strip())
+            canon = strip_device_suffix(str(r["canonical_jid"] or "").strip())
+            if lid and canon:
+                lid_map[lid] = canon
+    return lid_map
+
+
+def pending_profile_chats(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    chat_jid: str | None = None,
+    active_days: int | None = None,
+    newest_first: bool = True,
+    limit: int | None = None,
+    max_chars: int = DEFAULT_PROFILE_MAX_CHARS,
+    refresh: bool = False,
+    tz: Any = None,
+) -> list[dict[str, Any]]:
+    """Derive pending Stage 1 chat-profiling payloads read-only across layers."""
+    if not has_any_layer(vault_dir, overlay_dir):
+        return []
+    eff_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
+
+    with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
+        done_jids: set[str] = set()
+        if not refresh and reader.enrich_conn is not None and has_chat_profiles_table(reader.enrich_conn):
+            if chat_jid:
+                rows = reader.enrich_conn.execute(
+                    "SELECT chat_jid FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                    (engine, chat_jid),
+                ).fetchall()
+            else:
+                rows = reader.enrich_conn.execute(
+                    "SELECT chat_jid FROM chat_profiles WHERE engine = ?",
+                    (engine,),
+                ).fetchall()
+            done_jids = {str(r["chat_jid"]) for r in rows}
+
+        # Deterministic cutoff relative to the latest non-system message across the entire vault.
+        vault_max_ts: float | None = None
+        if active_days is not None:
+            for conn in (reader.overlay_conn, reader.main_conn):
+                if conn is None:
+                    continue
+                row = conn.execute(
+                    "SELECT MAX(sent_ts) AS mx FROM messages WHERE msg_type NOT IN (6, 10) AND sent_ts IS NOT NULL"
+                ).fetchone()
+                if row is not None and row["mx"] is not None:
+                    mx = float(row["mx"])
+                    if vault_max_ts is None or mx > vault_max_ts:
+                        vault_max_ts = mx
+
+        lid_map = _load_merged_lid_map(reader)
+        chat_names: dict[str, str] = {}
+        chat_types: dict[str, str] = {}
+        active_members_by_chat: dict[str, dict[str, tuple[int, str | None]]] = {}
+        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+
+        msg_where = ["sent_ts IS NOT NULL", "msg_type NOT IN (6, 10)"]
+        msg_params: list[Any] = []
+        gm_where = []
+        gm_params: list[Any] = []
+        if chat_jid:
+            msg_where.append("chat_jid = ?")
+            msg_params.append(chat_jid)
+            gm_where.append("chat_jid = ?")
+            gm_params.append(chat_jid)
+        msg_sql = (
+            "SELECT chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, sender_name, "
+            "text, caption, link_title, quoted_stanza_id, quoted_preview, "
+            "media_sha256, media_mime, media_filename, media_duration_s "
+            f"FROM messages WHERE {' AND '.join(msg_where)}"
+        )
+        gm_sql = "SELECT chat_jid, member_jid, display_name, is_active FROM group_members"
+        if gm_where:
+            gm_sql += f" WHERE {' AND '.join(gm_where)}"
+
+        def _load_layer(conn: sqlite3.Connection | None, *, is_main: bool) -> None:
+            if conn is None:
+                return
+            for cr in conn.execute("SELECT chat_jid, display_name, chat_type FROM chats").fetchall():
+                cj = str(cr["chat_jid"])
+                dn = str(cr["display_name"] or "").strip()
+                ct = str(cr["chat_type"] or "").strip()
+                if dn and (is_main or cj not in chat_names):
+                    chat_names[cj] = dn
+                if ct and (is_main or cj not in chat_types):
+                    chat_types[cj] = ct
+            for gr in conn.execute(gm_sql, gm_params).fetchall():
+                cj = str(gr["chat_jid"])
+                mjid = canonicalize_jid(gr["member_jid"], lid_map)
+                if not mjid:
+                    continue
+                is_act = int(gr["is_active"] or 0)
+                dname = str(gr["display_name"] or "").strip() or None
+                slot = active_members_by_chat.setdefault(cj, {})
+                if is_main or mjid not in slot:
+                    slot[mjid] = (is_act, dname)
+            for mr in conn.execute(msg_sql, msg_params).fetchall():
+                cj = str(mr["chat_jid"])
+                if cj in done_jids:
+                    continue
+                stz = str(mr["stanza_id"] or "")
+                key = (cj, stz)
+                row = dict(mr)
+                prev = deduped.get(key)
+                if prev is None:
+                    deduped[key] = row
+                elif is_main:
+                    for col in ("media_sha256", "media_mime", "media_filename", "media_duration_s"):
+                        if not row.get(col) and prev.get(col):
+                            row[col] = prev[col]
+                    deduped[key] = row
+
+        _load_layer(reader.overlay_conn, is_main=False)
+        _load_layer(reader.main_conn, is_main=True)
+
+        if not deduped:
+            return []
+
+        by_chat: dict[str, list[dict[str, Any]]] = {}
+        for r in deduped.values():
+            by_chat.setdefault(str(r["chat_jid"]), []).append(r)
+
+        if active_days is not None and vault_max_ts is not None:
+            cutoff_ts = vault_max_ts - (float(active_days) * 86400.0)
+            by_chat = {
+                cj: rows
+                for cj, rows in by_chat.items()
+                if max(float(r["sent_ts"]) for r in rows) >= cutoff_ts
+            }
+        if not by_chat:
+            return []
+
+        media_shas = {
+            str(r["media_sha256"])
+            for rows in by_chat.values()
+            for r in rows
+            if r.get("media_sha256")
+        }
+        media_ctx = _load_media_context_by_sha(reader.enrich_conn, media_shas)
+
+        active_member_jids_by_chat: dict[str, list[tuple[str, str | None]]] = {}
+        jids_to_resolve: set[str] = set()
+        for cj, rows in by_chat.items():
+            act_list = sorted(
+                (mjid, dname)
+                for mjid, (is_act, dname) in active_members_by_chat.get(cj, {}).items()
+                if is_act == 1
+            )
+            active_member_jids_by_chat[cj] = act_list
+            for mjid, _ in act_list[:12]:
+                jids_to_resolve.add(mjid)
+            for r in rows:
+                if not r.get("is_from_me") and r.get("sender_jid"):
+                    jids_to_resolve.add(str(r["sender_jid"]))
+
+        resolver = reader.identity_resolver(jids=jids_to_resolve, chat_jids=set(by_chat.keys()))
+
+        candidates: list[tuple[float, str, dict[str, Any]]] = []
+        for cj, rows in by_chat.items():
+            rows.sort(key=lambda r: (float(r["sent_ts"]), str(r.get("stanza_id") or "")))
+            act_list = active_member_jids_by_chat.get(cj, [])
+            member_names: list[str] = []
+            seen_names: set[str] = set()
+            for mjid, fallback in act_list:
+                if len(member_names) >= 12:
+                    break
+                resolved = resolver.resolve(mjid, chat_jid=cj, fallback_name=fallback)["display_name"]
+                if resolved == UNRESOLVED_LID_LABEL:
+                    label = fallback or mjid
+                else:
+                    label = resolved or fallback or mjid
+                if label and label not in seen_names:
+                    seen_names.add(label)
+                    member_names.append(label)
+
+            formatted_msgs: list[dict[str, Any]] = []
+            for r in rows:
+                text_parts = [
+                    str(r.get(col) or "").strip()
+                    for col in ("text", "caption", "link_title")
+                ]
+                msg_text = "\n".join(p for p in text_parts if p)
+                sha = str(r["media_sha256"]) if r.get("media_sha256") else ""
+                media_text, _ = media_ctx.get(sha, ("", False))
+                formatted_msgs.append(
+                    {
+                        "stanza_id": str(r.get("stanza_id") or ""),
+                        "sent_ts": float(r["sent_ts"]),
+                        "is_from_me": bool(r.get("is_from_me")),
+                        "sender_jid": str(r["sender_jid"]).strip() if r.get("sender_jid") else None,
+                        "sender": _resolve_sender_label(r, cj, resolver),
+                        "text": msg_text,
+                        "media_text": media_text,
+                        "quoted_stanza_id": r.get("quoted_stanza_id"),
+                        "quoted_preview": r.get("quoted_preview"),
+                        "media_mime": r.get("media_mime"),
+                        "media_filename": r.get("media_filename"),
+                        "media_duration_s": r.get("media_duration_s"),
+                    }
+                )
+
+            content_msgs = [m for m in formatted_msgs if _has_transcript_content(m)]
+            if not content_msgs:
+                continue
+
+            stats = compute_chat_temporal_stats(
+                formatted_msgs,
+                tz=eff_tz,
+                active_member_count=len(act_list),
+            )
+            transcript, sample_msgs = _select_recent_contiguous_transcript(
+                content_msgs,
+                max_chars=max_chars,
+                tz=eff_tz,
+            )
+            latest_ts = float(stats["latest_ts"] or 0.0)
+            tz_label = datetime.fromtimestamp(latest_ts, tz=eff_tz).tzname() or str(eff_tz)
+            payload = {
+                "task": "profile_chat",
+                "chat_jid": cj,
+                "chat_name": chat_names.get(cj, cj),
+                "chat_type": chat_types.get(cj, "group" if cj.endswith("@g.us") else "dm"),
+                "timezone": tz_label,
+                "structural_stats": stats,
+                "member_names": member_names,
+                "transcript": transcript,
+                "_latest_msg_ts": stats["latest_ts"],
+                "_sample_msg_count": len(sample_msgs),
+            }
+            candidates.append((latest_ts, cj, payload))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=newest_first)
+    if limit is not None and limit >= 0:
+        candidates = candidates[:limit]
+    return [item[2] for item in candidates]
+
+
+def run_profile_chats(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    chat_jid: str | None = None,
+    active_days: int | None = None,
+    newest_first: bool = True,
+    limit: int | None = None,
+    max_chars: int = DEFAULT_PROFILE_MAX_CHARS,
+    refresh: bool = False,
+    runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    batch_commit: int = 5,
+) -> dict[str, Any]:
+    """Run Stage 1 LLM chat profiling into enrich.sqlite (chat_profiles)."""
+    t0 = time.monotonic()
+    db_path = init_enrich_db(vault_dir)
+    reqs = pending_profile_chats(
+        vault_dir,
+        overlay_dir=overlay_dir,
+        engine=engine,
+        chat_jid=chat_jid,
+        active_days=active_days,
+        newest_first=newest_first,
+        limit=limit,
+        max_chars=max_chars,
+        refresh=refresh,
+    )
+    if progress_cb:
+        progress_cb(f"[{engine}] task=profile_chat pending={len(reqs)}")
+
+    if not reqs:
+        if db_path.is_file():
+            chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "profile",
+            "engine": engine,
+            "pending": 0,
+            "written": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    if runner is None:
+        try:
+            cmd, extra_env, _ = resolve_adapter_command(engine)
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(f"[{engine}] skipped: {exc}")
+            if db_path.is_file():
+                chmod_private(db_path)
+            return {
+                "vault_dir": str(vault_dir),
+                "scope": "profile",
+                "engine": engine,
+                "pending": len(reqs),
+                "written": 0,
+                "errors": 1,
+                "sample_errors": [{"error": str(exc)}],
+                "error_detail": str(exc),
+                "elapsed_s": round(time.monotonic() - t0, 2),
+            }
+        exec_runner = run_jsonl_adapter
+    else:
+        cmd, extra_env = [engine], {}
+        exec_runner = runner
+
+    meta_by_chat = {r["chat_jid"]: r for r in reqs}
+    written = 0
+    pending_commit = 0
+    econn = connect_enrich(vault_dir, readonly=False)
+    try:
+        def _save(obj: dict[str, Any]) -> None:
+            nonlocal written, pending_commit
+            if obj.get("error"):
+                return
+            merged = dict(obj)
+            merged.setdefault("engine", engine)
+            cj = str(merged.get("chat_jid") or "").strip()
+            meta = meta_by_chat.get(cj)
+            raw_data = merged.get("data_json")
+            data_obj: dict[str, Any] = {}
+            if isinstance(raw_data, dict):
+                data_obj = dict(raw_data)
+            elif isinstance(raw_data, str) and raw_data.strip():
+                try:
+                    parsed = json.loads(raw_data)
+                    if isinstance(parsed, dict):
+                        data_obj = parsed
+                except json.JSONDecodeError:
+                    data_obj = {}
+            if meta is not None:
+                data_obj.setdefault("structural_stats", meta["structural_stats"])
+                data_obj.setdefault("latest_msg_ts", meta["_latest_msg_ts"])
+                data_obj.setdefault("sample_msg_count", meta["_sample_msg_count"])
+                merged["data_json"] = data_obj
+            if upsert_chat_profile(econn, merged):
+                written += 1
+                pending_commit += 1
+                if pending_commit >= batch_commit:
+                    econn.commit()
+                    pending_commit = 0
+
+        _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+        if pending_commit > 0:
+            econn.commit()
+    finally:
+        econn.close()
+        if db_path.is_file():
+            chmod_private(db_path)
+
+    return {
+        "vault_dir": str(vault_dir),
+        "scope": "profile",
+        "engine": engine,
+        "pending": len(reqs),
+        "written": written,
+        "errors": len(errs),
+        "sample_errors": errs[:3] if errs else [],
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def _extract_topic_name_tokens(name: str) -> set[str]:
+    out: set[str] = set()
+    for tok in _TOPIC_NAME_TOKEN_RE.findall(str(name or "").lower()):
+        if len(tok) >= 3 and tok not in _TOPIC_NAME_STOP_WORDS:
+            out.add(tok)
+    return out
+
+
+def build_topic_candidate_graph(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    max_group_members: int = 40,
+    small_group_members: int = 15,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build Stage 2 non-noise chat nodes and deterministic candidate overlap edges."""
+    if not has_enrich_db(vault_dir) or not has_any_layer(vault_dir, overlay_dir):
+        return [], []
+
+    with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
+        if reader.enrich_conn is None or not has_chat_profiles_table(reader.enrich_conn):
+            return [], []
+        profile_rows = reader.enrich_conn.execute(
+            """
+            SELECT chat_jid, category, relevance, summary, entities_json
+            FROM chat_profiles
+            WHERE engine = ? AND relevance != 'noise'
+            ORDER BY chat_jid
+            """,
+            (engine,),
+        ).fetchall()
+        if not profile_rows:
+            return [], []
+
+        lid_map = _load_merged_lid_map(reader)
+        raw_self_jids: set[str] = set()
+        chat_names: dict[str, str] = {}
+        chat_types: dict[str, str] = {}
+        gm_state: dict[str, dict[str, int]] = {}
+        msg_senders: dict[str, set[str]] = {}
+
+        profiled_set = {str(r["chat_jid"]) for r in profile_rows}
+
+        def _load_layer(conn: sqlite3.Connection | None, *, is_main: bool) -> None:
+            if conn is None:
+                return
+            for sr in conn.execute(
+                "SELECT account_jid FROM sources WHERE account_jid IS NOT NULL"
+            ).fetchall():
+                acct = strip_device_suffix(str(sr["account_jid"] or "").strip())
+                if acct:
+                    raw_self_jids.add(acct)
+            for cr in conn.execute("SELECT chat_jid, display_name, chat_type FROM chats").fetchall():
+                cj = str(cr["chat_jid"])
+                if cj not in profiled_set:
+                    continue
+                dn = str(cr["display_name"] or "").strip()
+                ct = str(cr["chat_type"] or "").strip()
+                if dn and (is_main or cj not in chat_names):
+                    chat_names[cj] = dn
+                if ct and (is_main or cj not in chat_types):
+                    chat_types[cj] = ct
+            for gr in conn.execute("SELECT chat_jid, member_jid, is_active FROM group_members").fetchall():
+                cj = str(gr["chat_jid"])
+                if cj not in profiled_set:
+                    continue
+                mjid = canonicalize_jid(gr["member_jid"], lid_map)
+                if not mjid:
+                    continue
+                slot = gm_state.setdefault(cj, {})
+                if is_main or mjid not in slot:
+                    slot[mjid] = int(gr["is_active"] or 0)
+            for mr in conn.execute(
+                """
+                SELECT DISTINCT chat_jid, sender_jid
+                FROM messages
+                WHERE sender_jid IS NOT NULL AND is_from_me = 0 AND msg_type NOT IN (6, 10)
+                """
+            ).fetchall():
+                cj = str(mr["chat_jid"])
+                if cj not in profiled_set:
+                    continue
+                sjid = canonicalize_jid(mr["sender_jid"], lid_map)
+                if sjid:
+                    msg_senders.setdefault(cj, set()).add(sjid)
+
+        _load_layer(reader.overlay_conn, is_main=False)
+        _load_layer(reader.main_conn, is_main=True)
+
+    self_jids = {canonicalize_jid(j, lid_map) or j for j in raw_self_jids} | raw_self_jids
+
+    chats_list: list[dict[str, Any]] = []
+    categories: dict[str, str] = {}
+    is_dm_map: dict[str, bool] = {}
+    members_map: dict[str, set[str]] = {}
+    entities_norm_map: dict[str, set[str]] = {}
+    name_tokens_map: dict[str, set[str]] = {}
+
+    for pr in profile_rows:
+        cj = str(pr["chat_jid"])
+        ctype = chat_types.get(cj, "group" if cj.endswith("@g.us") else "dm")
+        is_dm = ctype == "dm" and not cj.endswith("@g.us")
+        cname = chat_names.get(cj, cj)
+        category = str(pr["category"])
+        relevance = str(pr["relevance"])
+        summary = str(pr["summary"] or "")
+        try:
+            parsed_ent = json.loads(pr["entities_json"] or "[]")
+            raw_entities = [str(e).strip() for e in parsed_ent if str(e).strip()] if isinstance(parsed_ent, list) else []
+        except (TypeError, json.JSONDecodeError):
+            raw_entities = []
+
+        if cj in gm_state:
+            member_set = {m for m, is_act in gm_state[cj].items() if is_act == 1 and m not in self_jids}
+        else:
+            member_set = {m for m in msg_senders.get(cj, set()) if m not in self_jids}
+        if is_dm:
+            peer_canon = canonicalize_jid(cj, lid_map)
+            if peer_canon and peer_canon not in self_jids:
+                member_set.add(peer_canon)
+
+        categories[cj] = category
+        is_dm_map[cj] = is_dm
+        members_map[cj] = member_set
+        entities_norm_map[cj] = {e.lower().strip() for e in raw_entities if e.strip()}
+        name_tokens_map[cj] = _extract_topic_name_tokens(cname)
+
+        chats_list.append(
+            {
+                "chat_jid": cj,
+                "chat_name": cname,
+                "chat_type": ctype,
+                "category": category,
+                "relevance": relevance,
+                "summary": summary,
+                "entities": raw_entities,
+                "member_count": len(member_set),
+            }
+        )
+
+    jids = [c["chat_jid"] for c in chats_list]
+    edges_list: list[dict[str, Any]] = []
+    for i in range(len(jids)):
+        a = jids[i]
+        ma = members_map[a]
+        mega_a = len(ma) > max_group_members
+        for j in range(i + 1, len(jids)):
+            b = jids[j]
+            mb = members_map[b]
+            mega_b = len(mb) > max_group_members
+
+            shared_entities = sorted(entities_norm_map[a] & entities_norm_map[b])
+            shared_name_tokens = sorted(name_tokens_map[a] & name_tokens_map[b])
+            if mega_a or mega_b:
+                shared_members = 0
+                member_jaccard = 0.0
+            else:
+                inter = ma & mb
+                union = ma | mb
+                shared_members = len(inter)
+                member_jaccard = round(len(inter) / len(union), 4) if union else 0.0
+
+            one_dm_one_small_group = (
+                (is_dm_map[a] and not is_dm_map[b] and len(mb) <= small_group_members)
+                or (is_dm_map[b] and not is_dm_map[a] and len(ma) <= small_group_members)
+            )
+            emit_edge = (
+                bool(shared_entities)
+                or bool(shared_name_tokens)
+                or shared_members >= 2
+                or (
+                    one_dm_one_small_group
+                    and shared_members >= 1
+                    and categories[a] in _TOPIC_WORK_FIN_FAM_CATEGORIES
+                    and categories[b] in _TOPIC_WORK_FIN_FAM_CATEGORIES
+                )
+            )
+            if emit_edge:
+                edges_list.append(
+                    {
+                        "a": a,
+                        "b": b,
+                        "shared_entities": shared_entities,
+                        "shared_name_tokens": shared_name_tokens,
+                        "shared_members": shared_members,
+                        "member_jaccard": member_jaccard,
+                    }
+                )
+
+    edges_list.sort(
+        key=lambda e: (
+            -(len(e["shared_entities"]) * 3 + len(e["shared_name_tokens"]) * 2 + e["shared_members"]),
+            -e["member_jaccard"],
+            e["a"],
+            e["b"],
+        )
+    )
+    return chats_list, edges_list
+
+
+def run_topic_clustering(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    max_group_members: int = 40,
+    runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run Stage 2 cross-chat topic clustering into enrich.sqlite (topic_clusters/topic_chats)."""
+    t0 = time.monotonic()
+    db_path = init_enrich_db(vault_dir)
+    chats_list, edges_list = build_topic_candidate_graph(
+        vault_dir,
+        overlay_dir=overlay_dir,
+        engine=engine,
+        max_group_members=max_group_members,
+    )
+    if progress_cb:
+        progress_cb(
+            f"[{engine}] task=cluster_topics chats={len(chats_list)} candidate_edges={len(edges_list)}"
+        )
+
+    if not chats_list:
+        econn = connect_enrich(vault_dir, readonly=False)
+        try:
+            replace_topics_for_engine(econn, engine, [])
+        finally:
+            econn.close()
+            if db_path.is_file():
+                chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "topics",
+            "engine": engine,
+            "profiled_non_noise": 0,
+            "candidate_edges": 0,
+            "topics_written": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    if runner is None:
+        try:
+            cmd, extra_env, _ = resolve_adapter_command(engine)
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(f"[{engine}] skipped: {exc}")
+            if db_path.is_file():
+                chmod_private(db_path)
+            return {
+                "vault_dir": str(vault_dir),
+                "scope": "topics",
+                "engine": engine,
+                "profiled_non_noise": len(chats_list),
+                "candidate_edges": len(edges_list),
+                "topics_written": 0,
+                "errors": 1,
+                "sample_errors": [{"error": str(exc)}],
+                "error_detail": str(exc),
+                "elapsed_s": round(time.monotonic() - t0, 2),
+            }
+        exec_runner = run_jsonl_adapter
+    else:
+        cmd, extra_env = [engine], {}
+        exec_runner = runner
+
+    req = {
+        "task": "cluster_topics",
+        "chats": chats_list,
+        "candidate_edges": edges_list,
+    }
+    results, errs = exec_runner(cmd, [req], extra_env=extra_env)
+
+    topics_written = 0
+    if results:
+        last_res = results[-1]
+        raw_topics = last_res.get("topics")
+        if isinstance(raw_topics, list):
+            econn = connect_enrich(vault_dir, readonly=False)
+            try:
+                topics_written = replace_topics_for_engine(
+                    econn,
+                    engine,
+                    raw_topics,
+                    elapsed_ms=last_res.get("elapsed_ms"),
+                )
+            finally:
+                econn.close()
+                if db_path.is_file():
+                    chmod_private(db_path)
+    elif db_path.is_file():
+        chmod_private(db_path)
+
+    return {
+        "vault_dir": str(vault_dir),
+        "scope": "topics",
+        "engine": engine,
+        "profiled_non_noise": len(chats_list),
+        "candidate_edges": len(edges_list),
+        "topics_written": topics_written,
+        "errors": len(errs),
+        "sample_errors": errs[:3] if errs else [],
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
 def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str, Any]:
     """Summarize total media blobs vs stored enrichment counts per (task, engine)."""
     odir = resolve_overlay_dir(vault_dir, overlay_dir)
@@ -1589,6 +3006,10 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
     total_thread_rows = 0
     by_thread_task: dict[str, int] = {}
     by_thread_engine: dict[str, int] = {}
+    total_chat_profiles = 0
+    profiles_by_relevance: dict[str, int] = {}
+    profiles_by_category: dict[str, int] = {}
+    total_topics = 0
     if has_enrich_db(vault_dir):
         econn = connect_enrich(vault_dir, readonly=True)
         try:
@@ -1618,6 +3039,19 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
                     eng = str(r["engine"])
                     by_thread_task[t] = by_thread_task.get(t, 0) + cnt
                     by_thread_engine[eng] = by_thread_engine.get(eng, 0) + cnt
+            if has_chat_profiles_table(econn):
+                for r in econn.execute(
+                    "SELECT relevance, category, COUNT(*) AS count FROM chat_profiles GROUP BY relevance, category"
+                ).fetchall():
+                    cnt = int(r["count"] or 0)
+                    total_chat_profiles += cnt
+                    rel = str(r["relevance"])
+                    cat = str(r["category"])
+                    profiles_by_relevance[rel] = profiles_by_relevance.get(rel, 0) + cnt
+                    profiles_by_category[cat] = profiles_by_category.get(cat, 0) + cnt
+            if has_topic_clusters_table(econn):
+                row = econn.execute("SELECT COUNT(*) AS count FROM topic_clusters").fetchone()
+                total_topics = int(row["count"] or 0) if row is not None else 0
         finally:
             econn.close()
 
@@ -1632,4 +3066,8 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
         "total_thread_rows": total_thread_rows,
         "by_thread_task": by_thread_task,
         "by_thread_engine": by_thread_engine,
+        "total_chat_profiles": total_chat_profiles,
+        "profiles_by_relevance": profiles_by_relevance,
+        "profiles_by_category": profiles_by_category,
+        "total_topics": total_topics,
     }

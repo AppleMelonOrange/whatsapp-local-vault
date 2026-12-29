@@ -31,6 +31,15 @@
         </svg>
         <span class="rail-label">Chats</span>
       </button>
+      <button class="rail-btn" data-view="topics" title="Topics &amp; Chat Context">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="5" r="2.5"/>
+          <circle cx="5.5" cy="18" r="2.5"/>
+          <circle cx="18.5" cy="18" r="2.5"/>
+          <path d="M10.8 7.2L6.7 15.8M13.2 7.2l4.1 8.6M8 18h8"/>
+        </svg>
+        <span class="rail-label">Topics</span>
+      </button>
       <button class="rail-btn" data-view="receipts" title="Receipts">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M5 3h14v18l-2.5-1.5L14 21l-2-1.5L10 21l-2.5-1.5L5 21V3z"/>
@@ -611,6 +620,118 @@
           </div>
 
           <div id="actions-list"></div>
+        </div>
+      </section>
+
+      <!-- TOPICS & CHAT CONTEXT VIEW -->
+      <section id="view-topics" class="view">
+        <div class="panel-page">
+          <header class="panel-header">
+            <div>
+              <h1>Topics &amp; Chat Context</h1>
+              <p class="muted">Local AI chat relevance profiling and cross-chat topic grouping</p>
+            </div>
+            <div class="header-actions">
+              <button id="topics-refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
+            </div>
+          </header>
+
+          <div class="filter-pills domain-filter-pills topics-mode-pills" id="topics-mode-pills">
+            <button type="button" class="pill active" data-mode="topics">Topics</button>
+            <button type="button" class="pill" data-mode="profiles">Chat Profiles</button>
+          </div>
+
+          <!-- Topics Mode Pane -->
+          <div id="topics-pane">
+            <div class="kpi-grid" id="topics-kpis">
+              <div class="kpi-card">
+                <div class="kpi-label">Topics</div>
+                <div class="kpi-value" id="kpi-topics-total">0</div>
+                <div class="kpi-sub">Cross-chat &amp; project streams</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Multi-chat</div>
+                <div class="kpi-value accent-ok" id="kpi-topics-multi">0</div>
+                <div class="kpi-sub">Spanning 2+ chats</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Linked chats</div>
+                <div class="kpi-value" id="kpi-topics-linked">0</div>
+                <div class="kpi-sub">Unique chats grouped</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Profiled chats</div>
+                <div class="kpi-value" id="kpi-topics-profiled">0</div>
+                <div class="kpi-sub">Stage 1 chat profiles</div>
+              </div>
+            </div>
+
+            <div class="filter-pills domain-filter-pills" id="topics-kind-pills">
+              <button type="button" class="pill active" data-kind="">All</button>
+              <button type="button" class="pill" data-kind="project">Project</button>
+              <button type="button" class="pill" data-kind="family">Family</button>
+              <button type="button" class="pill" data-kind="finance">Finance</button>
+              <button type="button" class="pill" data-kind="vendor">Vendor</button>
+              <button type="button" class="pill" data-kind="social">Social</button>
+              <button type="button" class="pill" data-kind="other">Other</button>
+            </div>
+
+            <div class="toolbar">
+              <input id="topics-search" type="search" class="compact-input flex-1" placeholder="Search topics, entities, summaries, chats...">
+            </div>
+
+            <div id="topics-list"></div>
+          </div>
+
+          <!-- Chat Profiles Mode Pane -->
+          <div id="profiles-pane" class="hidden">
+            <div class="kpi-grid" id="profiles-kpis">
+              <div class="kpi-card">
+                <div class="kpi-label">High</div>
+                <div class="kpi-value accent-ok" id="kpi-profiles-high">0</div>
+                <div class="kpi-sub">Core projects, family &amp; finance</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Medium</div>
+                <div class="kpi-value accent-info" id="kpi-profiles-medium">0</div>
+                <div class="kpi-sub">Relevant active chats</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Low</div>
+                <div class="kpi-value accent-warn" id="kpi-profiles-low">0</div>
+                <div class="kpi-sub">Occasional or peripheral</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Noise</div>
+                <div class="kpi-value" id="kpi-profiles-noise">0</div>
+                <div class="kpi-sub">Broadcasts, promos &amp; banter</div>
+              </div>
+            </div>
+
+            <div class="filter-pills domain-filter-pills" id="profiles-relevance-pills">
+              <button type="button" class="pill active" data-relevance="">All</button>
+              <button type="button" class="pill" data-relevance="high">High</button>
+              <button type="button" class="pill" data-relevance="medium">Medium</button>
+              <button type="button" class="pill" data-relevance="low">Low</button>
+              <button type="button" class="pill" data-relevance="noise">Noise</button>
+            </div>
+
+            <div class="toolbar">
+              <input id="profiles-search" type="search" class="compact-input flex-1" placeholder="Search chat names, summaries, entities...">
+              <select id="profiles-category-filter" class="compact-select">
+                <option value="">All categories</option>
+                <option value="work_project">Work Project</option>
+                <option value="family_household">Family &amp; Household</option>
+                <option value="personal">Personal</option>
+                <option value="vendor_service">Vendor &amp; Service</option>
+                <option value="finance_admin">Finance &amp; Admin</option>
+                <option value="community_banter">Community Banter</option>
+                <option value="broadcast_info">Broadcast &amp; Info</option>
+              </select>
+            </div>
+
+            <div id="profiles-list"></div>
+          </div>
         </div>
       </section>
     </main>

@@ -15,25 +15,34 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from wa_vault.adapters import mlx_vlm_adapter
+from wa_vault.adapters import mlx_llm_adapter, mlx_vlm_adapter
 from wa_vault.enrich import (
+    DEFAULT_LLM_ENGINE,
     DEFAULT_THREAD_MAX_CHARS,
     DEFAULT_THREAD_MAX_TOKENS,
     _estimate_prompt_tokens,
+    build_topic_candidate_graph,
+    compute_chat_temporal_stats,
     connect_enrich,
     enrich_db_path,
     enrich_status,
+    format_time_aware_transcript,
     group_enrichments_by_sha,
     init_enrich_db,
     pending_blobs,
+    pending_profile_chats,
     pending_thread_windows,
+    replace_topics_for_engine,
     run_enrich,
+    run_profile_chats,
     run_thread_enrich,
+    run_topic_clustering,
     should_run_vlm_on_blob,
+    upsert_chat_profile,
     upsert_enrichment,
     upsert_thread_enrichment,
     window_key_for_ts,
@@ -1458,6 +1467,800 @@ class TestEnrichSlice3(unittest.TestCase):
                         for r in body_search["results"]
                     )
                 )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+class TestEnrichStagedStage12(unittest.TestCase):
+    def test_format_time_aware_transcript_and_temporal_stats(self) -> None:
+        tz = timezone(timedelta(hours=8))
+        t0 = datetime(2025, 2, 10, 10, 0, 0, tzinfo=tz).timestamp()  # Mon 10:00:00 (work hours)
+        t1 = t0 + 45.0  # Mon 10:00:45 (+45s)
+        t2 = t1 + 180.0  # Mon 10:03:45 (+3m)
+        t3 = t2 + 7200.0  # Mon 12:03:45 (exact 2h gap divider)
+        t4 = datetime(2025, 2, 15, 11, 0, 0, tzinfo=tz).timestamp()  # Sat 11:00:00 (weekend)
+
+        messages = [
+            {
+                "stanza_id": "STZ-1",
+                "sent_ts": t0,
+                "is_from_me": False,
+                "sender_jid": "100001@s.whatsapp.net",
+                "sender": "Alice",
+                "text": "Morning team",
+                "media_text": "",
+                "media_mime": "image/jpeg",
+            },
+            {
+                "stanza_id": "STZ-2",
+                "sent_ts": t1,
+                "is_from_me": True,
+                "sender_jid": None,
+                "sender": "Me",
+                "text": "On it",
+                "media_text": "[ocr] Invoice INV-88",
+                "quoted_stanza_id": "STZ-1",
+                "quoted_preview": "Morning team",
+            },
+            {
+                "stanza_id": "STZ-3",
+                "sent_ts": t2,
+                "is_from_me": False,
+                "sender_jid": "100002@s.whatsapp.net",
+                "sender": "Bob",
+                "text": "Voice note",
+                "media_text": "",
+                "media_mime": "audio/ogg",
+                "media_duration_s": 18,
+                "quoted_stanza_id": "STZ-OLD",
+                "quoted_preview": "Yesterday schedule",
+            },
+            {
+                "stanza_id": "STZ-4",
+                "sent_ts": t3,
+                "is_from_me": True,
+                "sender_jid": None,
+                "sender": "Me",
+                "text": "See plan",
+                "media_text": "",
+                "media_mime": "application/pdf",
+                "media_filename": "plan.pdf",
+            },
+            {
+                "stanza_id": "STZ-5",
+                "sent_ts": t4,
+                "is_from_me": False,
+                "sender_jid": "100001@s.whatsapp.net",
+                "sender": "Alice",
+                "text": "Weekend check-in",
+                "media_text": "",
+            },
+        ]
+
+        transcript, ref_map = format_time_aware_transcript(messages, tz=tz)
+        self.assertEqual(
+            ref_map,
+            {"M1": "STZ-1", "M2": "STZ-2", "M3": "STZ-3", "M4": "STZ-4", "M5": "STZ-5"},
+        )
+        lines = transcript.splitlines()
+        self.assertEqual(
+            lines,
+            [
+                "[M1] 2025-02-10 Mon 10:00:00 Alice: Morning team | [image attached]",
+                '[M2] 2025-02-10 Mon 10:00:45 (+45s) Me: (replying to M1: "Morning team") On it | [ocr] Invoice INV-88',
+                '[M3] 2025-02-10 Mon 10:03:45 (+3m) Bob: (replying to earlier: "Yesterday schedule") Voice note | [audio 18s attached]',
+                "--- [gap: 2h] ---",
+                "[M4] 2025-02-10 Mon 12:03:45 Me: See plan | [pdf attached: plan.pdf]",
+                "--- [gap: 4d 22h] ---",
+                "[M5] 2025-02-15 Sat 11:00:00 Alice: Weekend check-in",
+            ],
+        )
+
+        stats = compute_chat_temporal_stats(messages, tz=tz, active_member_count=5)
+        self.assertEqual(stats["total_messages"], 5)
+        self.assertEqual(stats["me_messages"], 2)
+        self.assertAlmostEqual(stats["me_ratio"], 0.4, places=4)
+        self.assertAlmostEqual(stats["work_hours_ratio"], 0.8, places=4)
+        self.assertAlmostEqual(stats["weekend_ratio"], 0.2, places=4)
+        self.assertEqual(stats["burst_count"], 3)
+        self.assertEqual(stats["unique_senders"], 3)
+        self.assertEqual(stats["active_member_count"], 5)
+        self.assertAlmostEqual(stats["media_image_ratio"], 0.2, places=4)
+        self.assertAlmostEqual(stats["media_audio_ratio"], 0.2, places=4)
+        self.assertAlmostEqual(stats["media_doc_ratio"], 0.2, places=4)
+
+    def test_mlx_llm_adapter_helpers_and_offline_env(self) -> None:
+        self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+        self.assertEqual(os.environ.get("TRANSFORMERS_OFFLINE"), "1")
+        self.assertEqual(os.environ.get("KMP_DUPLICATE_LIB_OK"), "TRUE")
+
+        raw_fenced = (
+            "<think>\nLet me analyze carefully.\n</think>\n"
+            "```json\n"
+            '{"category": "work_project", "relevance": "high", "summary": "Project chat"}\n'
+            "```"
+        )
+        self.assertEqual(
+            mlx_llm_adapter.extract_json_object(raw_fenced),
+            {"category": "work_project", "relevance": "high", "summary": "Project chat"},
+        )
+
+        raw_prose = (
+            "<think>checking</think>\n"
+            "Sure, here is the result:\n"
+            '{"topics": [{"name": "SMCC", "kind": "project"}]}\n'
+            "End of response."
+        )
+        self.assertEqual(
+            mlx_llm_adapter.extract_json_object(raw_prose),
+            {"topics": [{"name": "SMCC", "kind": "project"}]},
+        )
+
+        with self.assertRaises(ValueError):
+            mlx_llm_adapter.extract_json_object("no json at all")
+
+        prof = mlx_llm_adapter._sanitize_profile_output(
+            {
+                "category": "INVALID_CAT",
+                "relevance": "CRITICAL",
+                "summary": "  Cleaned summary  ",
+                "entities": ["SMCC", "smcc", "Phase 2", "", "x" * 70],
+                "extract_hints": {"has_actions": 1, "has_receipts": 0, "has_events": True},
+                "rationale": "  Weekday work coordination  ",
+            }
+        )
+        self.assertEqual(prof["category"], "personal")
+        self.assertEqual(prof["relevance"], "low")
+        self.assertEqual(prof["summary"], "Cleaned summary")
+        self.assertEqual(prof["entities"], ["SMCC", "Phase 2"])
+        self.assertEqual(
+            prof["data_json"],
+            {
+                "extract_hints": {
+                    "has_actions": True,
+                    "has_receipts": False,
+                    "has_events": True,
+                },
+                "rationale": "Weekday work coordination",
+            },
+        )
+
+        allowed_jids = {"111001@g.us", "111002@g.us"}
+        topics = mlx_llm_adapter._sanitize_topics_output(
+            {
+                "topics": [
+                    {
+                        "topic_id": "SMCC Project!",
+                        "name": "SMCC",
+                        "kind": "unknown_kind",
+                        "summary": "Cross-chat SMCC stream",
+                        "entities": ["SMCC", "smcc", "Design"],
+                        "chats": [
+                            {"chat_jid": "111001@g.us", "role": "design", "confidence": 1.8},
+                            {"chat_jid": "999999@g.us", "role": "hallucinated", "confidence": 0.9},
+                            {"chat_jid": "111002@g.us", "role": "site", "confidence": -0.3},
+                        ],
+                        "rationale": "Shared team and entity",
+                    },
+                    {
+                        "topic_id": "SMCC Project!",
+                        "name": "SMCC Duplicate Slug",
+                        "kind": "PROJECT",
+                        "summary": "Second topic with colliding slug",
+                        "chats": [
+                            {"chat_jid": "111002@g.us", "role": "lead", "confidence": "bad"},
+                        ],
+                    },
+                    {
+                        "topic_id": "ghost-topic",
+                        "name": "Ghost Topic",
+                        "kind": "other",
+                        "chats": [
+                            {"chat_jid": "888888@g.us", "role": "only-hallucinated", "confidence": 0.8},
+                        ],
+                    },
+                ]
+            },
+            allowed_jids,
+        )
+        self.assertEqual(len(topics), 2)
+        self.assertEqual(topics[0]["topic_id"], "smcc-project")
+        self.assertEqual(topics[0]["kind"], "other")
+        self.assertEqual(topics[0]["entities"], ["SMCC", "Design"])
+        self.assertEqual(
+            topics[0]["chats"],
+            [
+                {"chat_jid": "111001@g.us", "role": "design", "confidence": 1.0},
+                {"chat_jid": "111002@g.us", "role": "site", "confidence": 0.0},
+            ],
+        )
+        self.assertEqual(topics[1]["topic_id"], "smcc-project-2")
+        self.assertEqual(topics[1]["kind"], "project")
+        self.assertEqual(topics[1]["chats"][0]["confidence"], 0.7)
+
+    def test_stage1_stage2_schema_pipeline_and_graph(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+
+            self_jid = "900001@s.whatsapp.net"
+            grp_a = "111001@g.us"
+            grp_b = "111002@g.us"
+            grp_mega = "111003@g.us"
+            grp_noise = "111004@g.us"
+            member_1_canon = "200001@s.whatsapp.net"
+            member_1_lid = "200001@lid"
+            member_2 = "200002@s.whatsapp.net"
+
+            ts_base = datetime(2025, 2, 12, 10, 0, tzinfo=timezone.utc).timestamp()
+            vconn = connect_vault(vault_dir)
+            try:
+                vconn.execute(
+                    """
+                    INSERT INTO sources (source_id, label, source_type, uri, account_jid, ingested_at)
+                    VALUES ('src-1', 'Test Phone', 'backup', '/tmp/fake', ?, '2025-02-12T10:00:00Z')
+                    """,
+                    (self_jid,),
+                )
+                vconn.execute(
+                    "INSERT INTO lid_mappings (lid_jid, canonical_jid) VALUES (?, ?)",
+                    (member_1_lid, member_1_canon),
+                )
+                vconn.execute(
+                    "INSERT INTO contacts (jid, display_name) VALUES (?, ?)",
+                    (member_1_canon, "Alex Architect"),
+                )
+                vconn.execute(
+                    "INSERT INTO contacts (jid, display_name) VALUES (?, ?)",
+                    (member_2, "Bella Engineer"),
+                )
+                for cj, name, ts in (
+                    (grp_a, "Alpha Design", ts_base + 100),
+                    (grp_b, "Site Coordination", ts_base + 200),
+                    (grp_mega, "Alumni Mega", ts_base + 300),
+                    (grp_noise, "Daily Lunch Menu", ts_base + 400),
+                ):
+                    vconn.execute(
+                        "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, 'group', ?)",
+                        (cj, name, ts),
+                    )
+
+                # Group A & Group B share self_jid + member_1 (via lid_mappings in B) + member_2.
+                for mjid in (self_jid, member_1_canon, member_2):
+                    vconn.execute(
+                        "INSERT INTO group_members (chat_jid, member_jid, is_active) VALUES (?, ?, 1)",
+                        (grp_a, mjid),
+                    )
+                for mjid in (self_jid, member_1_lid, member_2):
+                    vconn.execute(
+                        "INSERT INTO group_members (chat_jid, member_jid, is_active) VALUES (?, ?, 1)",
+                        (grp_b, mjid),
+                    )
+                # Mega-group has 42 active non-self members (> 40), including member_1_canon and member_2.
+                vconn.execute(
+                    "INSERT INTO group_members (chat_jid, member_jid, is_active) VALUES (?, ?, 1)",
+                    (grp_mega, self_jid),
+                )
+                vconn.execute(
+                    "INSERT INTO group_members (chat_jid, member_jid, is_active) VALUES (?, ?, 1)",
+                    (grp_mega, member_1_canon),
+                )
+                vconn.execute(
+                    "INSERT INTO group_members (chat_jid, member_jid, is_active) VALUES (?, ?, 1)",
+                    (grp_mega, member_2),
+                )
+                for idx in range(40):
+                    vconn.execute(
+                        "INSERT INTO group_members (chat_jid, member_jid, is_active) VALUES (?, ?, 1)",
+                        (grp_mega, f"30{idx:04d}@s.whatsapp.net"),
+                    )
+
+                vconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, msg_type, text) VALUES (?, 'STZ-A1', ?, 1, NULL, 0, ?)",
+                    (grp_a, ts_base + 100, "SMCC façade drawings updated"),
+                )
+                vconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, msg_type, text) VALUES (?, 'STZ-B1', ?, 0, ?, 0, ?)",
+                    (grp_b, ts_base + 200, member_1_lid, "SMCC site inspection tomorrow"),
+                )
+                vconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, msg_type, text) VALUES (?, 'STZ-M1', ?, 0, ?, 0, ?)",
+                    (grp_mega, ts_base + 300, member_2, "Annual alumni dinner RSVP"),
+                )
+                vconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, sender_name, msg_type, text) VALUES (?, 'STZ-N1', ?, 0, '400001@s.whatsapp.net', 'Lunch Bot', 0, ?)",
+                    (grp_noise, ts_base + 400, "Today lunch menu: roast duck rice"),
+                )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            db_path = init_enrich_db(vault_dir)
+            self.assertEqual(os.stat(db_path).st_mode & 0o777, 0o600)
+
+            econn = connect_enrich(vault_dir)
+            try:
+                tables = {
+                    r[0]
+                    for r in econn.execute(
+                        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+                    ).fetchall()
+                }
+                self.assertTrue(
+                    {"chat_profiles", "chat_profiles_fts", "topic_clusters", "topic_chats", "topic_clusters_fts"}.issubset(tables)
+                )
+                self.assertFalse(
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": grp_a,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "error": "adapter failed",
+                        },
+                    )
+                )
+                self.assertFalse(
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": grp_a,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "bogus_category",
+                            "relevance": "high",
+                        },
+                    )
+                )
+                self.assertFalse(
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": grp_a,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "bogus_rel",
+                        },
+                    )
+                )
+            finally:
+                econn.close()
+
+            pending_all = pending_profile_chats(vault_dir)
+            self.assertEqual(len(pending_all), 4)
+
+            def fake_profile_runner(cmd, reqs, extra_env=None, on_result=None):
+                out = []
+                for req in reqs:
+                    cj = req["chat_jid"]
+                    if cj == grp_a:
+                        row = {
+                            "chat_jid": cj,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "summary": "SMCC 建築設計團隊協調與圖紙審閱。",
+                            "entities": ["SMCC", "Façade"],
+                            "data_json": {
+                                "extract_hints": {"has_actions": True, "has_receipts": False, "has_events": True},
+                                "rationale": "Active work coordination",
+                            },
+                            "elapsed_ms": 120,
+                        }
+                    elif cj == grp_b:
+                        row = {
+                            "chat_jid": cj,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "summary": "SMCC site coordination and inspection updates.",
+                            "entities": ["SMCC"],
+                            "data_json": {
+                                "extract_hints": {"has_actions": True, "has_receipts": False, "has_events": True},
+                                "rationale": "Site schedule updates",
+                            },
+                            "elapsed_ms": 110,
+                        }
+                    elif cj == grp_mega:
+                        row = {
+                            "chat_jid": cj,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "community_banter",
+                            "relevance": "low",
+                            "summary": "Large alumni event announcements.",
+                            "entities": ["Alumni"],
+                            "data_json": {"extract_hints": {}, "rationale": "Large passive group"},
+                            "elapsed_ms": 90,
+                        }
+                    else:
+                        row = {
+                            "chat_jid": cj,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "broadcast_info",
+                            "relevance": "noise",
+                            "summary": "Daily restaurant menu broadcast.",
+                            "entities": [],
+                            "data_json": {"extract_hints": {}, "rationale": "Menu bot"},
+                            "elapsed_ms": 60,
+                        }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            prof_res = run_profile_chats(vault_dir, runner=fake_profile_runner)
+            self.assertEqual(prof_res["pending"], 4)
+            self.assertEqual(prof_res["written"], 4)
+            self.assertEqual(prof_res["errors"], 0)
+
+            self.assertEqual(pending_profile_chats(vault_dir), [])
+            self.assertEqual(len(pending_profile_chats(vault_dir, refresh=True)), 4)
+
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                fts_en = econn.execute(
+                    "SELECT p.chat_jid FROM chat_profiles_fts f JOIN chat_profiles p ON p.rowid = f.rowid WHERE chat_profiles_fts MATCH ?",
+                    (_fts_escape_query("inspection"),),
+                ).fetchall()
+                self.assertEqual([r["chat_jid"] for r in fts_en], [grp_b])
+
+                fts_cjk = econn.execute(
+                    "SELECT p.chat_jid FROM chat_profiles_fts f JOIN chat_profiles p ON p.rowid = f.rowid WHERE chat_profiles_fts MATCH ?",
+                    (_fts_escape_query("建築設計"),),
+                ).fetchall()
+                self.assertEqual([r["chat_jid"] for r in fts_cjk], [grp_a])
+            finally:
+                econn.close()
+
+            nodes, edges = build_topic_candidate_graph(vault_dir)
+            node_map = {n["chat_jid"]: n for n in nodes}
+            self.assertEqual(set(node_map.keys()), {grp_a, grp_b, grp_mega})
+            self.assertNotIn(grp_noise, node_map)
+            self.assertEqual(node_map[grp_a]["member_count"], 2)
+            self.assertEqual(node_map[grp_b]["member_count"], 2)
+            self.assertEqual(node_map[grp_mega]["member_count"], 42)
+
+            self.assertEqual(len(edges), 1)
+            self.assertEqual({edges[0]["a"], edges[0]["b"]}, {grp_a, grp_b})
+            self.assertEqual(edges[0]["shared_entities"], ["smcc"])
+            self.assertEqual(edges[0]["shared_members"], 2)
+            self.assertEqual(edges[0]["member_jaccard"], 1.0)
+
+            def fake_topic_runner_v1(cmd, reqs, extra_env=None):
+                return (
+                    [
+                        {
+                            "task": "cluster_topics",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "elapsed_ms": 200,
+                            "topics": [
+                                {
+                                    "topic_id": "smcc",
+                                    "name": "SMCC",
+                                    "kind": "project",
+                                    "summary": "SMCC 建築設計與地盤協調項目。",
+                                    "entities": ["SMCC", "Façade"],
+                                    "chats": [
+                                        {"chat_jid": grp_a, "role": "Design", "confidence": 0.95},
+                                        {"chat_jid": grp_b, "role": "Site", "confidence": 0.9},
+                                    ],
+                                    "rationale": "Shared SMCC entity and core team",
+                                }
+                            ],
+                        }
+                    ],
+                    [],
+                )
+
+            topic_res1 = run_topic_clustering(vault_dir, runner=fake_topic_runner_v1)
+            self.assertEqual(topic_res1["profiled_non_noise"], 3)
+            self.assertEqual(topic_res1["candidate_edges"], 1)
+            self.assertEqual(topic_res1["topics_written"], 1)
+
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                t_fts_cjk = econn.execute(
+                    "SELECT t.topic_id FROM topic_clusters_fts f JOIN topic_clusters t ON t.rowid = f.rowid WHERE topic_clusters_fts MATCH ?",
+                    (_fts_escape_query("地盤協調"),),
+                ).fetchall()
+                self.assertEqual([r["topic_id"] for r in t_fts_cjk], ["smcc"])
+            finally:
+                econn.close()
+
+            # Erroring clustering run must preserve previously persisted topics.
+            def fake_topic_runner_err(cmd, reqs, extra_env=None):
+                return [], [{"error": "model crashed"}]
+
+            topic_err = run_topic_clustering(vault_dir, runner=fake_topic_runner_err)
+            self.assertEqual(topic_err["topics_written"], 0)
+            self.assertEqual(topic_err["errors"], 1)
+
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                preserved = econn.execute("SELECT topic_id FROM topic_clusters").fetchall()
+                self.assertEqual([r["topic_id"] for r in preserved], ["smcc"])
+            finally:
+                econn.close()
+
+            # Successful re-run atomically replaces old topics.
+            def fake_topic_runner_v2(cmd, reqs, extra_env=None):
+                return (
+                    [
+                        {
+                            "task": "cluster_topics",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "elapsed_ms": 180,
+                            "topics": [
+                                {
+                                    "topic_id": "smcc-v2",
+                                    "name": "SMCC Project",
+                                    "kind": "project",
+                                    "summary": "Updated SMCC cross-chat stream.",
+                                    "entities": ["SMCC"],
+                                    "chats": [
+                                        {"chat_jid": grp_a, "role": "Design", "confidence": 0.96},
+                                        {"chat_jid": grp_b, "role": "Site", "confidence": 0.91},
+                                    ],
+                                    "rationale": "Updated cluster",
+                                }
+                            ],
+                        }
+                    ],
+                    [],
+                )
+
+            topic_res2 = run_topic_clustering(vault_dir, runner=fake_topic_runner_v2)
+            self.assertEqual(topic_res2["topics_written"], 1)
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                replaced = econn.execute("SELECT topic_id FROM topic_clusters").fetchall()
+                self.assertEqual([r["topic_id"] for r in replaced], ["smcc-v2"])
+                linked_chats = econn.execute("SELECT topic_id, chat_jid FROM topic_chats ORDER BY chat_jid").fetchall()
+                self.assertEqual([(r["topic_id"], r["chat_jid"]) for r in linked_chats], [("smcc-v2", grp_a), ("smcc-v2", grp_b)])
+            finally:
+                econn.close()
+
+            st = enrich_status(vault_dir)
+            self.assertEqual(st["total_chat_profiles"], 4)
+            self.assertEqual(st["profiles_by_relevance"], {"high": 2, "low": 1, "noise": 1})
+            self.assertEqual(
+                st["profiles_by_category"],
+                {"work_project": 2, "community_banter": 1, "broadcast_info": 1},
+            )
+            self.assertEqual(st["total_topics"], 1)
+
+    def test_layered_reader_and_http_topics_profiles_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault_dir = tmp / "vault"
+            init_vault_db(vault_dir)
+
+            chat_a = "121001@g.us"
+            chat_b = "121002@g.us"
+            chat_c = "121003@s.whatsapp.net"
+            chat_d = "121004@g.us"
+            ts_base = datetime(2025, 2, 14, 9, 0, tzinfo=timezone.utc).timestamp()
+
+            vconn = connect_vault(vault_dir)
+            try:
+                for cj, name, ctype, lts in (
+                    (chat_a, "SMCC Design", "group", ts_base + 100),
+                    (chat_b, "SMCC Site", "group", ts_base + 200),
+                    (chat_c, "Home Bills", "dm", ts_base + 500),
+                    (chat_d, "Food Promos", "group", ts_base + 600),
+                ):
+                    vconn.execute(
+                        "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts, message_count) VALUES (?, ?, ?, ?, 10)",
+                        (cj, name, ctype, lts),
+                    )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            # Older Slice 1/2-style enrich.sqlite without chat_profiles / topic_clusters
+            db_path = enrich_db_path(vault_dir)
+            sconn = sqlite3.connect(str(db_path))
+            try:
+                sconn.execute(
+                    """
+                    CREATE TABLE media_enrichments (
+                        sha256 TEXT NOT NULL,
+                        task TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        lang TEXT,
+                        text TEXT,
+                        data_json TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (sha256, task, engine)
+                    )
+                    """
+                )
+                sconn.execute(
+                    """
+                    CREATE TABLE thread_enrichments (
+                        chat_jid TEXT NOT NULL,
+                        window_key TEXT NOT NULL,
+                        task TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        lang TEXT,
+                        text TEXT,
+                        data_json TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (chat_jid, window_key, task, engine)
+                    )
+                    """
+                )
+                sconn.commit()
+            finally:
+                sconn.close()
+
+            with LayeredVaultReader(vault_dir) as reader:
+                empty_prof = reader.list_chat_profiles()
+                self.assertFalse(empty_prof["has_enrich"])
+                self.assertEqual(empty_prof["total"], 0)
+                self.assertEqual(empty_prof["counts_by_relevance"], {"high": 0, "medium": 0, "low": 0, "noise": 0})
+                self.assertEqual(empty_prof["counts_by_category"], {})
+                self.assertEqual(empty_prof["items"], [])
+
+                empty_topics = reader.list_topics()
+                self.assertFalse(empty_topics["has_enrich"])
+                self.assertEqual(empty_topics["total"], 0)
+                self.assertEqual(empty_topics["multi_chat_count"], 0)
+                self.assertEqual(empty_topics["linked_chats_count"], 0)
+                self.assertEqual(empty_topics["profiled_chats_count"], 0)
+                self.assertEqual(empty_topics["counts_by_kind"], {})
+                self.assertEqual(empty_topics["items"], [])
+
+            # Upgrade to full Stage 1 + Stage 2 schema and populate data
+            init_enrich_db(vault_dir)
+            econn = connect_enrich(vault_dir)
+            try:
+                for row in (
+                    {
+                        "chat_jid": chat_a,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "work_project",
+                        "relevance": "high",
+                        "summary": "SMCC architectural design stream",
+                        "entities": ["SMCC", "Façade"],
+                        "data_json": {"extract_hints": {"has_actions": True}, "rationale": "Design lead"},
+                    },
+                    {
+                        "chat_jid": chat_b,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "work_project",
+                        "relevance": "medium",
+                        "summary": "SMCC site inspection notes",
+                        "entities": ["SMCC"],
+                        "data_json": {"extract_hints": {"has_events": True}, "rationale": "Site team"},
+                    },
+                    {
+                        "chat_jid": chat_c,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "finance_admin",
+                        "relevance": "low",
+                        "summary": "Monthly utility bills",
+                        "entities": ["CLP"],
+                        "data_json": {"extract_hints": {"has_receipts": True}, "rationale": "Bills"},
+                    },
+                    {
+                        "chat_jid": chat_d,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "broadcast_info",
+                        "relevance": "noise",
+                        "summary": "Restaurant coupons",
+                        "entities": [],
+                        "data_json": {"extract_hints": {}, "rationale": "Promo"},
+                    },
+                ):
+                    self.assertTrue(upsert_chat_profile(econn, row))
+
+                replace_topics_for_engine(
+                    econn,
+                    DEFAULT_LLM_ENGINE,
+                    [
+                        {
+                            "topic_id": "smcc-stream",
+                            "name": "SMCC",
+                            "kind": "project",
+                            "summary": "Cross-chat SMCC design and site coordination",
+                            "entities": ["SMCC"],
+                            "chats": [
+                                {"chat_jid": chat_a, "role": "Design", "confidence": 0.95},
+                                {"chat_jid": chat_b, "role": "Site", "confidence": 0.9},
+                            ],
+                            "rationale": "Shared SMCC scope",
+                        },
+                        {
+                            "topic_id": "home-bills",
+                            "name": "Household Bills",
+                            "kind": "finance",
+                            "summary": "Electricity and water bill tracking",
+                            "entities": ["CLP"],
+                            "chats": [
+                                {"chat_jid": chat_c, "role": "Billing", "confidence": 0.88},
+                            ],
+                            "rationale": "Single-chat finance stream",
+                        },
+                    ],
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            with LayeredVaultReader(vault_dir) as reader:
+                prof_all = reader.list_chat_profiles()
+                self.assertTrue(prof_all["has_enrich"])
+                self.assertEqual(prof_all["total"], 4)
+                self.assertEqual([it["relevance"] for it in prof_all["items"]], ["high", "medium", "low", "noise"])
+                self.assertEqual([t["topic_id"] for t in prof_all["items"][0]["topics"]], ["smcc-stream"])
+
+                # counts_by_relevance and counts_by_category computed BEFORE relevance/category filters
+                prof_filtered = reader.list_chat_profiles(relevance="high")
+                self.assertEqual(prof_filtered["total"], 1)
+                self.assertEqual(prof_filtered["items"][0]["chat_jid"], chat_a)
+                self.assertEqual(prof_filtered["counts_by_relevance"], {"high": 1, "medium": 1, "low": 1, "noise": 1})
+                self.assertEqual(
+                    prof_filtered["counts_by_category"],
+                    {"work_project": 2, "broadcast_info": 1, "finance_admin": 1},
+                )
+
+                prof_q = reader.list_chat_profiles(q="SMCC")
+                self.assertEqual(prof_q["total"], 2)
+                self.assertEqual({it["chat_jid"] for it in prof_q["items"]}, {chat_a, chat_b})
+
+                topics_all = reader.list_topics()
+                self.assertTrue(topics_all["has_enrich"])
+                self.assertEqual(topics_all["total"], 2)
+                self.assertEqual(topics_all["multi_chat_count"], 1)
+                self.assertEqual(topics_all["linked_chats_count"], 3)
+                self.assertEqual(topics_all["profiled_chats_count"], 4)
+                self.assertEqual(topics_all["counts_by_kind"], {"finance": 1, "project": 1})
+                # Multi-chat topic sorted first even though home-bills has newer last_post_ts
+                self.assertEqual([it["topic_id"] for it in topics_all["items"]], ["smcc-stream", "home-bills"])
+
+                topics_kind = reader.list_topics(kind="finance")
+                self.assertEqual(topics_kind["counts_by_kind"], {"finance": 1, "project": 1})
+                self.assertEqual(topics_kind["total"], 1)
+                self.assertEqual(topics_kind["items"][0]["topic_id"], "home-bills")
+
+                topics_q = reader.list_topics(q="Design")
+                self.assertEqual([it["topic_id"] for it in topics_q["items"]], ["smcc-stream"])
+
+            server = create_server(
+                vault_dir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=tmp / "locations.json",
+            )
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                def _get_json(path: str) -> tuple[int, dict[str, Any]]:
+                    with urllib.request.urlopen(f"{base}{path}", timeout=10) as resp:
+                        return resp.status, json.loads(resp.read())
+
+                st_t, body_t = _get_json("/api/enrichments/topics?kind=project")
+                self.assertEqual(st_t, 200)
+                self.assertTrue(body_t["has_enrich"])
+                self.assertEqual(body_t["multi_chat_count"], 1)
+                self.assertEqual(body_t["linked_chats_count"], 3)
+                self.assertEqual(body_t["profiled_chats_count"], 4)
+                self.assertEqual(body_t["counts_by_kind"], {"finance": 1, "project": 1})
+                self.assertEqual([it["topic_id"] for it in body_t["items"]], ["smcc-stream"])
+
+                st_p, body_p = _get_json("/api/enrichments/profiles?relevance=medium&q=SMCC")
+                self.assertEqual(st_p, 200)
+                self.assertTrue(body_p["has_enrich"])
+                self.assertEqual(body_p["total"], 1)
+                self.assertEqual(body_p["counts_by_relevance"], {"high": 1, "medium": 1, "low": 0, "noise": 0})
+                self.assertEqual(body_p["counts_by_category"], {"work_project": 2})
+                self.assertEqual(body_p["items"][0]["chat_jid"], chat_b)
             finally:
                 server.shutdown()
                 server.server_close()

@@ -12,10 +12,14 @@ from pathlib import Path
 from wa_vault.crypto import discover_local_backups
 from wa_vault.desktop_sync import ingest_from_desktop
 from wa_vault.enrich import (
+    DEFAULT_LLM_ENGINE,
+    DEFAULT_PROFILE_MAX_CHARS,
     DEFAULT_THREAD_MAX_CHARS,
     enrich_status,
     run_enrich,
+    run_profile_chats,
     run_thread_enrich,
+    run_topic_clustering,
 )
 from wa_vault.ingest import (
     check_watched_backups,
@@ -136,7 +140,43 @@ def cmd_enrich(args: argparse.Namespace) -> None:
     if args.status:
         print(json.dumps(enrich_status(vault_dir, overlay_dir=overlay_dir), indent=2, ensure_ascii=False))
         return
+    if args.scope == "profile":
+        selected = args.engine or [DEFAULT_LLM_ENGINE]
+        max_chars = args.max_chars if args.max_chars is not None else DEFAULT_PROFILE_MAX_CHARS
+        results = [
+            run_profile_chats(
+                vault_dir,
+                overlay_dir=overlay_dir,
+                engine=eng,
+                chat_jid=args.chat,
+                active_days=args.active_days,
+                newest_first=not args.oldest_first,
+                limit=args.limit,
+                max_chars=max_chars,
+                refresh=bool(args.refresh),
+                progress_cb=lambda msg: print(msg, flush=True),
+            )
+            for eng in selected
+        ]
+        out = results[0] if len(results) == 1 else {"scope": "profile", "engines": results}
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    if args.scope == "topics":
+        selected = args.engine or [DEFAULT_LLM_ENGINE]
+        results = [
+            run_topic_clustering(
+                vault_dir,
+                overlay_dir=overlay_dir,
+                engine=eng,
+                progress_cb=lambda msg: print(msg, flush=True),
+            )
+            for eng in selected
+        ]
+        out = results[0] if len(results) == 1 else {"scope": "topics", "engines": results}
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
     if args.scope == "thread":
+        max_chars = args.max_chars if args.max_chars is not None else DEFAULT_THREAD_MAX_CHARS
         res = run_thread_enrich(
             vault_dir,
             overlay_dir=overlay_dir,
@@ -147,7 +187,7 @@ def cmd_enrich(args: argparse.Namespace) -> None:
             chat_jid=args.chat,
             newest_first=not args.oldest_first,
             limit=args.limit,
-            max_chars=args.max_chars,
+            max_chars=max_chars,
             progress_cb=lambda msg: print(msg, flush=True),
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -257,9 +297,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_enr.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
     p_enr.add_argument(
         "--scope",
-        choices=("media", "thread"),
+        choices=("media", "profile", "topics", "thread"),
         default="media",
-        help="Enrichment scope: media blobs (default) or thread windows.",
+        help="Enrichment scope: media blobs (default), profile, topics, or thread windows.",
     )
     p_enr.add_argument(
         "--window",
@@ -275,8 +315,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_enr.add_argument(
         "--max-chars",
         type=int,
-        default=DEFAULT_THREAD_MAX_CHARS,
-        help=f"Max transcript characters packed per thread window (default: {DEFAULT_THREAD_MAX_CHARS}).",
+        default=None,
+        help=(
+            f"Max transcript characters packed per unit "
+            f"(default: {DEFAULT_THREAD_MAX_CHARS} for thread, {DEFAULT_PROFILE_MAX_CHARS} for profile)."
+        ),
+    )
+    p_enr.add_argument(
+        "--active-days",
+        type=int,
+        default=None,
+        help="Limit --scope profile to chats active within N days of the latest message in the vault.",
+    )
+    p_enr.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Re-profile chats even if already present in chat_profiles for this engine.",
     )
     p_enr.add_argument(
         "--engine",
