@@ -2,4 +2,4 @@
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """WhatsApp Vault — multi-backup aggregator and Safari web viewer."""
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
