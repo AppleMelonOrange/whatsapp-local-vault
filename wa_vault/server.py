@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http import HTTPStatus
@@ -65,8 +66,11 @@ from wa_vault.locations import (
     location_id_for_path,
     summarize_accounts,
 )
+from wa_vault.proto import clean_quoted_preview
 from wa_vault.schema import connect_vault
 from wa_vault.snapshots import snapshot_storage_summary
+
+_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".3gp", ".webm", ".mkv"}
 
 def _resolve_web_dir() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
@@ -384,6 +388,9 @@ class VaultApp:
         self._desktop_syncs: dict[str, DesktopSyncManager] = {}
         self.mover = VaultMoveManager()
         self._transcode_lock = threading.Lock()
+        self._thumb_sem = threading.Semaphore(2)
+        self._thumb_locks_guard = threading.Lock()
+        self._thumb_locks: dict[str, threading.Lock] = {}
 
     def overlay_dir_for(self, vault_dir: Path | None = None) -> Path | None:
         target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
@@ -504,6 +511,101 @@ class VaultApp:
             chmod_private(tmp)
             tmp.replace(out_path)
             return out_path
+
+    def ensure_video_thumb(
+        self, sha256: str, src_path: Path, vault_dir: Path | None = None
+    ) -> Path | None:
+        """Generate and cache a JPEG thumbnail for a video/GIF blob."""
+        target_vault = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target_vault is None:
+            return None
+        cache_dir = target_vault / "media_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        chmod_private(cache_dir, is_dir=True)
+        out_path = cache_dir / f"{sha256}.jpg"
+        if out_path.exists() and out_path.stat().st_size > 0:
+            return out_path
+
+        lock_key = str(out_path)
+        with self._thumb_locks_guard:
+            item_lock = self._thumb_locks.get(lock_key)
+            if item_lock is None:
+                item_lock = threading.Lock()
+                self._thumb_locks[lock_key] = item_lock
+
+        with item_lock:
+            if out_path.exists() and out_path.stat().st_size > 0:
+                return out_path
+            with self._thumb_sem:
+                tmp = cache_dir / f".tmp_{sha256}.jpg"
+                try:
+                    ffmpeg = find_ffmpeg()
+                    if ffmpeg:
+                        cmds = [
+                            [
+                                ffmpeg, "-y", "-loglevel", "error",
+                                "-ss", "0.5", "-i", str(src_path),
+                                "-frames:v", "1",
+                                "-vf", "scale=480:-2:force_original_aspect_ratio=decrease",
+                                "-q:v", "4", "-f", "mjpeg", str(tmp),
+                            ],
+                            [
+                                ffmpeg, "-y", "-loglevel", "error",
+                                "-i", str(src_path),
+                                "-frames:v", "1",
+                                "-vf", "scale=480:-2:force_original_aspect_ratio=decrease",
+                                "-q:v", "4", "-f", "mjpeg", str(tmp),
+                            ],
+                        ]
+                        for cmd in cmds:
+                            tmp.unlink(missing_ok=True)
+                            res = subprocess.run(cmd, capture_output=True, timeout=15)
+                            if res.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+                                break
+
+                    if (not tmp.exists() or tmp.stat().st_size == 0) and sys.platform == "darwin":
+                        qlmanage = shutil.which("qlmanage") or (
+                            "/usr/bin/qlmanage" if Path("/usr/bin/qlmanage").exists() else None
+                        )
+                        sips = shutil.which("sips") or (
+                            "/usr/bin/sips" if Path("/usr/bin/sips").exists() else None
+                        )
+                        if qlmanage and sips:
+                            with tempfile.TemporaryDirectory(
+                                dir=cache_dir, prefix=f".qltmp_{sha256[:12]}_"
+                            ) as td:
+                                td_path = Path(td)
+                                chmod_private(td_path, is_dir=True)
+                                res = subprocess.run(
+                                    [qlmanage, "-t", "-s", "480", "-o", td, str(src_path)],
+                                    capture_output=True,
+                                    timeout=15,
+                                )
+                                png_path = td_path / f"{src_path.name}.png"
+                                if not png_path.exists():
+                                    pngs = sorted(td_path.glob("*.png"))
+                                    png_path = pngs[0] if pngs else png_path
+                                if res.returncode == 0 and png_path.exists() and png_path.stat().st_size > 0:
+                                    tmp.unlink(missing_ok=True)
+                                    subprocess.run(
+                                        [
+                                            sips, "-s", "format", "jpeg",
+                                            "-s", "formatOptions", "80",
+                                            str(png_path), "--out", str(tmp),
+                                        ],
+                                        capture_output=True,
+                                        timeout=15,
+                                    )
+
+                    if tmp.exists() and tmp.stat().st_size > 0:
+                        chmod_private(tmp)
+                        tmp.replace(out_path)
+                        return out_path
+                    tmp.unlink(missing_ok=True)
+                    return None
+                except (OSError, subprocess.SubprocessError):
+                    tmp.unlink(missing_ok=True)
+                    return None
 
 
 def _make_handler(app: VaultApp):
@@ -1986,18 +2088,28 @@ def _make_handler(app: VaultApp):
                                 chat_jid=chat_jid,
                                 fallback_name=d.get("quoted_resolved_sender"),
                             )["display_name"]
-                        q_text = (
-                            d.get("quoted_preview")
-                            or d.get("quoted_text")
-                            or d.get("quoted_caption")
-                            or d.get("quoted_media_filename")
-                        )
+                        q_exists = d.get("quoted_row_id") is not None
+                        q_msg_type = d.get("quoted_msg_type")
+                        if q_exists:
+                            # Derive quote text structurally from the joined parent row.
+                            if q_msg_type in (1, 2, 11, 15):
+                                q_text = d.get("quoted_caption") or d.get("quoted_text") or None
+                            elif q_msg_type == 8:
+                                q_text = d.get("quoted_caption") or d.get("quoted_media_filename") or None
+                            else:
+                                q_text = (
+                                    d.get("quoted_text")
+                                    or d.get("quoted_caption")
+                                    or clean_quoted_preview(d.get("quoted_preview"))
+                                )
+                        else:
+                            q_text = clean_quoted_preview(d.get("quoted_preview"))
                         d["quote"] = {
                             "stanza_id": d.get("quoted_stanza_id"),
                             "sender_name": q_sender,
                             "preview": q_text,
-                            "exists": d.get("quoted_row_id") is not None,
-                            "msg_type": d.get("quoted_msg_type"),
+                            "exists": q_exists,
+                            "msg_type": q_msg_type,
                             "media_sha256": d.get("quoted_media_sha256"),
                         }
                     else:
@@ -2220,15 +2332,28 @@ def _make_handler(app: VaultApp):
                 return self._send_json({"error": "Media not extracted"}, 404)
             blob, file_path, cache_base = found
             mime = blob["mime"] or "application/octet-stream"
-            compat = qs.get("compat", [""])[0]
-            if compat == "m4a" and (blob["ext"] in (".opus", ".ogg") or "ogg" in mime):
-                # When an external read-only preview overlay_dir is configured, keep transcode cache out of vdir.
-                cache_target = (
+
+            # When an external read-only preview overlay_dir is configured, keep derived cache out of vdir.
+            def _cache_target() -> Path:
+                return (
                     odir
                     if (app.overlay_dir is not None and odir is not None and odir != resolve_overlay_dir(vdir))
                     else cache_base
                 )
-                m4a = app.ensure_m4a_compat(sha256, file_path, vault_dir=cache_target)
+
+            if qs.get("thumb", [""])[0] == "1" and (
+                (blob["ext"] or "").lower() in _VIDEO_EXTS or mime.startswith("video/")
+            ):
+                thumb_path = app.ensure_video_thumb(sha256, file_path, vault_dir=_cache_target())
+                if not thumb_path:
+                    return self._send_json({"error": "Thumbnail unavailable"}, 404)
+                file_path = thumb_path
+                mime = "image/jpeg"
+                return self._serve_file_with_range(file_path, mime)
+
+            compat = qs.get("compat", [""])[0]
+            if compat == "m4a" and (blob["ext"] in (".opus", ".ogg") or "ogg" in mime):
+                m4a = app.ensure_m4a_compat(sha256, file_path, vault_dir=_cache_target())
                 if m4a:
                     file_path = m4a
                     mime = "audio/mp4"

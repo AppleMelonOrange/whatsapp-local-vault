@@ -490,14 +490,23 @@ class LayeredVaultReader:
         assert self.main_conn is not None
         assert self.overlay_conn is not None
 
-        # Borrow media blob from live overlay when archive message lacks media_sha256.
-        missing_media_stzs = [
+        # Borrow media blob from live overlay when archive message or its quoted
+        # parent lacks media_sha256.
+        missing_media_stzs = {
             str(r["stanza_id"])
             for r in rows
             if int(r["id"]) > 0 and not r.get("media_sha256") and r.get("stanza_id")
-        ]
-        if missing_media_stzs:
-            ph = ",".join("?" for _ in missing_media_stzs)
+        }
+        missing_quote_media_stzs = {
+            str(r["quoted_stanza_id"])
+            for r in rows
+            if r.get("quoted_row_id") is not None
+            and not r.get("quoted_media_sha256")
+            and r.get("quoted_stanza_id")
+        }
+        lookup_stzs = sorted(missing_media_stzs | missing_quote_media_stzs)
+        if lookup_stzs:
+            ph = ",".join("?" for _ in lookup_stzs)
             found = {
                 str(r["stanza_id"]): r
                 for r in self.overlay_conn.execute(
@@ -506,7 +515,7 @@ class LayeredVaultReader:
                     FROM messages
                     WHERE chat_jid = ? AND stanza_id IN ({ph}) AND media_sha256 IS NOT NULL
                     """,
-                    (chat_jid, *missing_media_stzs),
+                    (chat_jid, *lookup_stzs),
                 ).fetchall()
             }
             for r in rows:
@@ -518,6 +527,14 @@ class LayeredVaultReader:
                             r["media_size"] = hit["media_size"]
                         if not r.get("media_mime"):
                             r["media_mime"] = hit["media_mime"]
+                if (
+                    r.get("quoted_row_id") is not None
+                    and not r.get("quoted_media_sha256")
+                    and r.get("quoted_stanza_id")
+                ):
+                    q_hit = found.get(str(r["quoted_stanza_id"]))
+                    if q_hit:
+                        r["quoted_media_sha256"] = q_hit["media_sha256"]
 
         # Resolve cross-layer quoted_stanza_id (e.g., live reply quoting an archived message).
         unresolved_quotes = sorted(
@@ -529,7 +546,7 @@ class LayeredVaultReader:
         )
         if unresolved_quotes:
             ph = ",".join("?" for _ in unresolved_quotes)
-            quote_hits: dict[str, tuple[int, Any]] = {}
+            quote_hits: dict[str, tuple[int, dict[str, Any]]] = {}
             for qr in self.overlay_conn.execute(
                 f"""
                 SELECT -id AS id, stanza_id, sender_name, is_from_me, text, caption,
@@ -539,7 +556,7 @@ class LayeredVaultReader:
                 """,
                 (chat_jid, *unresolved_quotes),
             ).fetchall():
-                quote_hits[str(qr["stanza_id"])] = (int(qr["id"]), qr)
+                quote_hits[str(qr["stanza_id"])] = (int(qr["id"]), dict(qr))
             for qr in self.main_conn.execute(
                 f"""
                 SELECT id, stanza_id, sender_name, is_from_me, text, caption,
@@ -549,7 +566,13 @@ class LayeredVaultReader:
                 """,
                 (chat_jid, *unresolved_quotes),
             ).fetchall():
-                quote_hits[str(qr["stanza_id"])] = (int(qr["id"]), qr)
+                stz = str(qr["stanza_id"])
+                merged = dict(qr)
+                # Preserve live overlay media_sha256 when archive copy lacks media.
+                prev = quote_hits.get(stz)
+                if prev and not merged.get("media_sha256") and prev[1].get("media_sha256"):
+                    merged["media_sha256"] = prev[1]["media_sha256"]
+                quote_hits[stz] = (int(qr["id"]), merged)
             for r in rows:
                 q_stz = r.get("quoted_stanza_id")
                 if q_stz and r.get("quoted_row_id") is None and str(q_stz) in quote_hits:

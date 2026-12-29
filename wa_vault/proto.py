@@ -98,31 +98,130 @@ def _safe_utf8(raw: bytes) -> str | None:
     return text.strip() or None
 
 
-def _extract_quoted_preview(blob: bytes) -> str | None:
+_MEDIA_CDN_PREFIXES = (
+    "https://mmg.whatsapp.net/",
+    "https://mmg-fna.whatsapp.net/",
+    "http://mmg.whatsapp.net/",
+)
+_BARE_MIME_PREFIXES = ("image/", "video/", "audio/", "application/")
+
+
+def _is_media_noise_string(s: str) -> bool:
+    """Return True for encrypted media CDN URLs or bare MIME types."""
+    low = s.strip().lower()
+    if not low:
+        return True
+    if low.startswith(_MEDIA_CDN_PREFIXES):
+        return True
+    if " " not in low and low.startswith(_BARE_MIME_PREFIXES):
+        return True
+    return False
+
+
+def clean_quoted_preview(text: str | None) -> str | None:
+    """Strip legacy media CDN URL or bare MIME noise from a stored quote preview."""
+    if not text:
+        return None
+    stripped = text.strip()
+    if not stripped or _is_media_noise_string(stripped):
+        return None
+    return stripped
+
+
+def _first_nested_text(blob: bytes, field_nums: tuple[int, ...]) -> str | None:
+    """Return the first clean UTF-8 string among the given wire field numbers."""
+    fields = decode_wire_fields(blob)
+    if not fields:
+        return None
+    for target in field_nums:
+        for fnum, wtype, val in fields:
+            if fnum == target and wtype == 2 and isinstance(val, bytes):
+                txt = _safe_utf8(val)
+                if txt and not _is_media_noise_string(txt):
+                    return txt
+    return None
+
+
+def _extract_quoted_preview(blob: bytes, _depth: int = 0) -> str | None:
     """Extract a readable preview snippet from an embedded QuotedMessage protobuf."""
     sub_fields = decode_wire_fields(blob)
     if not sub_fields:
-        return _safe_utf8(blob)
+        return clean_quoted_preview(_safe_utf8(blob))
 
-    # Field 1 is usually the quoted message text body.
+    # Field 1 is the plain conversation text body.
     for fnum, wtype, val in sub_fields:
         if fnum == 1 and wtype == 2 and isinstance(val, bytes):
-            txt = _safe_utf8(val)
+            txt = clean_quoted_preview(_safe_utf8(val))
             if txt:
                 return txt
 
-    # Fallback: scan length-delimited sub-fields (e.g., caption, filename, nested message).
+    # Decode known WAProto.Message sub-messages structurally so we never grab
+    # field 1 (encrypted CDN url) from media messages.
+    known_seen = False
+    for fnum, wtype, val in sub_fields:
+        if wtype != 2 or not isinstance(val, bytes):
+            continue
+        if fnum == 6:  # extendedTextMessage -> text (1)
+            known_seen = True
+            res = _first_nested_text(val, (1,))
+            if res:
+                return res
+        elif fnum == 3:  # imageMessage -> caption (3)
+            known_seen = True
+            res = _first_nested_text(val, (3,))
+            if res:
+                return res
+        elif fnum == 9:  # videoMessage -> caption (7)
+            known_seen = True
+            res = _first_nested_text(val, (7,))
+            if res:
+                return res
+        elif fnum == 7:  # documentMessage -> caption (20), fileName (8), title (3)
+            known_seen = True
+            res = _first_nested_text(val, (20, 8, 3))
+            if res:
+                return res
+        elif fnum == 53:  # documentWithCaptionMessage -> message (1)
+            known_seen = True
+            if _depth < 1:
+                for nf, nw, nv in decode_wire_fields(val):
+                    if nf == 1 and nw == 2 and isinstance(nv, bytes):
+                        res = _extract_quoted_preview(nv, _depth=_depth + 1)
+                        if res:
+                            return res
+        elif fnum == 4:  # contactMessage -> displayName (1)
+            known_seen = True
+            res = _first_nested_text(val, (1,))
+            if res:
+                return res
+        elif fnum == 5:  # locationMessage -> name (3), address (4)
+            known_seen = True
+            res = _first_nested_text(val, (3, 4))
+            if res:
+                return res
+        elif fnum in (49, 50, 66):  # poll creation -> name (2)
+            known_seen = True
+            res = _first_nested_text(val, (2,))
+            if res:
+                return res
+        elif fnum in (8, 26):  # audioMessage / stickerMessage (no caption field)
+            known_seen = True
+
+    if known_seen:
+        return None
+
+    # Fallback for unrecognized sub-fields: skip media CDN URLs / bare MIME noise.
     for fnum, wtype, val in sub_fields:
         if wtype != 2 or not isinstance(val, bytes) or len(val) < 2:
             continue
-        txt = _safe_utf8(val)
+        txt = clean_quoted_preview(_safe_utf8(val))
         if txt:
             return txt
         nested = decode_wire_fields(val)
         if nested:
             for _, nw, nv in nested:
                 if nw == 2 and isinstance(nv, bytes):
-                    ntxt = _safe_utf8(nv)
+                    ntxt = clean_quoted_preview(_safe_utf8(nv))
                     if ntxt:
                         return ntxt
     return None

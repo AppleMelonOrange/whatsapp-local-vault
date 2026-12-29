@@ -266,6 +266,32 @@
     }
   }
 
+  function isVideoType(msgType) {
+    const t = Number(msgType);
+    return t === 2 || t === 11;
+  }
+
+  function mediaThumbUrlFor(sha256, msgType) {
+    if (!sha256) return null;
+    if (isVideoType(msgType)) return mediaUrlFor(sha256, "thumb=1");
+    const t = Number(msgType);
+    if (t === 1 || t === 15) return mediaUrlFor(sha256);
+    return null;
+  }
+
+  function mediaTypeIcon(msgType) {
+    switch (Number(msgType)) {
+      case 1: return "📷";
+      case 2: return "🎬";
+      case 3: return "🎤";
+      case 8: return "📄";
+      case 11: return "GIF";
+      case 15: return "🏷️";
+      case 46: return "📊";
+      default: return "";
+    }
+  }
+
   function mediaTypeLabel(msgType) {
     switch (Number(msgType)) {
       case 1: return "Photo";
@@ -1132,12 +1158,45 @@
       let quoteHtml = "";
       if (m.quote) {
         const qSender = m.quote.sender_name || "Quoted message";
-        const qText = m.quote.preview || (m.quote.msg_type ? `[${mediaTypeLabel(m.quote.msg_type)}]` : "(message unavailable)");
+        const qType = Number(m.quote.msg_type || 0);
+        const qThumbUrl = mediaThumbUrlFor(m.quote.media_sha256, qType);
+        const qPrefixMap = {
+          1: "📷 ",
+          2: "🎬 ",
+          3: "🎤 ",
+          8: "📄 ",
+          11: "GIF · ",
+          15: "Sticker · ",
+        };
+        const qEmptyMap = {
+          1: "📷 Photo",
+          2: "🎬 Video",
+          3: "🎤 Voice Note",
+          8: "📄 Document",
+          11: "GIF",
+          15: "Sticker",
+          46: "📊 Poll",
+        };
+        let qPreviewHtml;
+        if (m.quote.preview) {
+          const prefix = qPrefixMap[qType] || "";
+          qPreviewHtml = `${escapeHtml(prefix)}${renderRichText(m.quote.preview, m.mentions)}`;
+        } else if (qType) {
+          qPreviewHtml = escapeHtml(qEmptyMap[qType] || `[${mediaTypeLabel(qType)}]`);
+        } else {
+          qPreviewHtml = escapeHtml("(message unavailable)");
+        }
+        const qThumbHtml = qThumbUrl
+          ? `<div class="quote-thumb-wrap"><img class="quote-thumb${qType === 15 ? " quote-thumb-sticker" : ""}" loading="lazy" src="${escapeHtml(qThumbUrl)}" alt="">${isVideoType(qType) ? `<span class="quote-play-badge">${qType === 11 ? "GIF" : "▶"}</span>` : ""}</div>`
+          : "";
         const clickAttr = m.quote.stanza_id ? `data-jump-stanza="${escapeHtml(m.quote.stanza_id)}"` : "";
         quoteHtml = `
           <div class="quote-box" ${clickAttr} title="${m.quote.exists ? "Click to jump to original message" : "Original message not in this slice"}">
-            <div class="quote-sender">${escapeHtml(qSender)}</div>
-            <div class="quote-preview">${renderRichText(qText, m.mentions)}</div>
+            <div class="quote-body">
+              <div class="quote-sender">${escapeHtml(qSender)}</div>
+              <div class="quote-preview">${qPreviewHtml}</div>
+            </div>
+            ${qThumbHtml}
           </div>
         `;
       }
@@ -1151,7 +1210,8 @@
           bodyHtml += `<img class="media-photo" loading="lazy" src="${escapeHtml(mediaUrl)}" data-lightbox="${escapeHtml(mediaUrl)}" data-caption="${escapeHtml(m.caption || "")}" alt="Photo">`;
         } else if (m.msg_type === 2 || m.msg_type === 11) {
           bubbleExtraClass = "bubble-media";
-          bodyHtml += `<video class="media-video" controls playsinline preload="metadata" src="${escapeHtml(mediaUrl)}"></video>`;
+          const posterUrl = mediaUrlFor(m.media_sha256, "thumb=1");
+          bodyHtml += `<video class="media-video" controls playsinline preload="metadata" poster="${escapeHtml(posterUrl)}" src="${escapeHtml(mediaUrl)}"></video>`;
         } else if (m.msg_type === 3) {
           const audioUrl = mediaUrlFor(m.media_sha256, "compat=m4a");
           const dur = m.media_duration_s ? ` <span class="muted small audio-dur">${Math.floor(m.media_duration_s / 60)}:${String(m.media_duration_s % 60).padStart(2, "0")}</span>` : "";
@@ -1500,14 +1560,15 @@
 
     const stripHtml = mediaPreview.length
       ? `<div class="info-media-strip">${mediaPreview.map((item) => {
-          const isVideo = Number(item.msg_type) === 2;
+          const isVideo = isVideoType(item.msg_type);
           if (item.media_sha256 && !isVideo) {
             const url = mediaUrlFor(item.media_sha256);
             return `<div class="info-media-thumb" data-preview-lightbox="${escapeHtml(url)}" data-caption="${escapeHtml(item.caption || "")}" data-stanza="${escapeHtml(item.stanza_id || "")}"><img loading="lazy" src="${escapeHtml(url)}" alt=""></div>`;
           }
           if (item.media_sha256 && isVideo) {
-            const url = mediaUrlFor(item.media_sha256);
-            return `<div class="info-media-thumb" data-open-media="media"><video preload="metadata" muted src="${escapeHtml(url)}"></video><span class="info-play-badge">▶</span></div>`;
+            const thumbUrl = mediaUrlFor(item.media_sha256, "thumb=1");
+            const badge = Number(item.msg_type) === 11 ? "GIF" : "▶";
+            return `<div class="info-media-thumb" data-open-media="media"><img loading="lazy" src="${escapeHtml(thumbUrl)}" alt=""><span class="info-play-badge">${badge}</span></div>`;
           }
           return `<div class="info-media-thumb" data-open-media="media">${isVideo ? "🎬" : "📷"}</div>`;
         }).join("")}</div>`
@@ -1752,7 +1813,7 @@
       contentHtml = `<div class="muted small" style="padding:16px 0;text-align:center">No ${escapeHtml(tab)} in this chat.</div>`;
     } else if (tab === "media") {
       contentHtml = `<div class="drawer-media-grid">${state.infoMediaItems.map((item) => {
-        const isVideo = Number(item.msg_type) === 2;
+        const isVideo = isVideoType(item.msg_type);
         const jumpBtn = item.stanza_id
           ? `<button class="drawer-tile-jump" data-jump-stanza="${escapeHtml(item.stanza_id)}" title="Jump to message">↗</button>`
           : "";
@@ -1766,11 +1827,12 @@
           `;
         }
         if (item.media_sha256 && isVideo) {
-          const url = mediaUrlFor(item.media_sha256);
+          const thumbUrl = mediaUrlFor(item.media_sha256, "thumb=1");
+          const badge = Number(item.msg_type) === 11 ? "GIF" : "▶";
           return `
             <div class="drawer-media-tile has-thumb" data-jump-stanza="${escapeHtml(item.stanza_id || "")}">
-              <video preload="metadata" muted src="${escapeHtml(url)}"></video>
-              <span class="info-play-badge">▶</span>
+              <img loading="lazy" src="${escapeHtml(thumbUrl)}" alt="">
+              <span class="info-play-badge">${badge}</span>
             </div>
           `;
         }
@@ -1899,8 +1961,9 @@
     const listHtml = `<div class="drawer-list">${state.infoStarredItems.map((m) => {
       const sender = m.is_from_me ? "You" : (m.sender_name || "Contact");
       const preview = m.text || m.caption || m.media_filename || `[${mediaTypeLabel(m.msg_type)}]`;
-      const thumbHtml = m.media_sha256 && Number(m.msg_type) === 1
-        ? `<img class="drawer-starred-thumb" loading="lazy" src="${escapeHtml(mediaUrlFor(m.media_sha256))}" alt="">`
+      const thumbUrl = mediaThumbUrlFor(m.media_sha256, m.msg_type);
+      const thumbHtml = thumbUrl
+        ? `<img class="drawer-starred-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" alt="">`
         : "";
       return `
         <div class="drawer-starred-item" data-jump-stanza="${escapeHtml(m.stanza_id)}">
