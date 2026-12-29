@@ -314,6 +314,14 @@
             </div>
           </header>
 
+          <div id="source-breakdown-card" class="card source-breakdown-card">
+            <div class="row-between" style="margin-bottom:10px">
+              <h2 style="margin:0">Vault Breakdown</h2>
+              <span id="source-breakdown-total" class="muted small"></span>
+            </div>
+            <div id="source-breakdown-body" class="muted small">Loading breakdown…</div>
+          </div>
+
           <div id="desktop-sync-card" class="card desktop-sync-card">
             <div class="row-between" style="margin-bottom:6px">
               <div class="row-gap">
@@ -342,6 +350,12 @@
             </div>
             <div id="watched-backups-list" class="muted small">Checking backup locations…</div>
           </div>
+
+          <div class="backup-history-header">
+            <h2 class="section-heading">Backup History <span id="backup-history-count" class="muted small"></span></h2>
+            <span id="backup-history-snapshots-summary" class="muted small"></span>
+          </div>
+          <div id="sources-list" class="sources-list"></div>
 
           <div class="card">
             <h2 style="margin-top:0">Add / Locate iPhone Backup</h2>
@@ -408,9 +422,6 @@
             </div>
             <div id="import-errors" class="error-box hidden"></div>
           </div>
-
-          <h2 class="section-heading">Imported Backup History</h2>
-          <div id="sources-list" class="sources-list"></div>
         </div>
       </section>
 

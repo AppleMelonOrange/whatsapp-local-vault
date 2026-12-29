@@ -2663,3 +2663,119 @@ code {
     transform: rotate(360deg);
   }
 }
+
+/* Vault Breakdown & Backup History (Backups tab) */
+.source-breakdown-card {
+  margin-bottom: 14px;
+}
+.breakdown-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 720px) {
+  .breakdown-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.breakdown-col {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--bg-quote);
+}
+.breakdown-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.breakdown-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.breakdown-dot-backup {
+  background: var(--accent);
+}
+.breakdown-dot-desktop {
+  background: var(--info);
+}
+.breakdown-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.breakdown-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.breakdown-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.breakdown-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.breakdown-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-quote);
+  border: 1px solid var(--border);
+  display: flex;
+  overflow: hidden;
+}
+.breakdown-bar-seg {
+  height: 100%;
+  min-width: 3px;
+}
+.breakdown-bar-backup {
+  background: var(--accent);
+}
+.breakdown-bar-desktop {
+  background: var(--info);
+}
+.breakdown-footnote {
+  margin-top: 10px;
+}
+.backup-history-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 18px 0 8px;
+}
+.backup-history-header .section-heading {
+  margin: 0;
+}
+.history-card-meta {
+  margin-top: 4px;
+  word-break: break-word;
+}
+.history-metrics {
+  margin-top: 8px;
+  color: var(--text-main);
+}
+.badge-snapshot {
+  background: var(--info-bg);
+  color: var(--info);
+}
+.badge-snapshot-none {
+  background: var(--bg-quote);
+  color: var(--text-muted);
+}

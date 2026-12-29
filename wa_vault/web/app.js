@@ -2489,6 +2489,117 @@
   });
 
   // Backups & Sources View
+  function fmtPct(part, whole) {
+    if (!whole || whole <= 0) return "0%";
+    const val = (Number(part || 0) / Number(whole)) * 100;
+    if (val > 0 && val < 0.1) return "<0.1%";
+    if (val < 100 && val > 99.9) return ">99.9%";
+    return `${val.toFixed(1)}%`;
+  }
+
+  function renderSourceBreakdown(breakdown) {
+    const totalEl = $("#source-breakdown-total");
+    const bodyEl = $("#source-breakdown-body");
+    if (!totalEl || !bodyEl) return;
+
+    const b = (breakdown && breakdown.backup) || {};
+    const d = (breakdown && breakdown.desktop) || {};
+    const t = (breakdown && breakdown.total) || {};
+    const totalMsgs = Number(t.messages || 0);
+    const totalMediaFiles = Number(t.media_files || 0);
+    const totalMediaBytes = Number(t.media_bytes || 0);
+    const totalChats = Number(t.chats || 0);
+
+    if (totalMsgs === 0 && totalMediaFiles === 0) {
+      totalEl.textContent = "";
+      bodyEl.innerHTML = `<div class="muted small">No messages or media vaulted yet.</div>`;
+      return;
+    }
+
+    totalEl.textContent = `${totalMsgs.toLocaleString()} msgs · ${totalMediaFiles.toLocaleString()} media (${fmtBytes(totalMediaBytes)}) · ${totalChats.toLocaleString()} chats`;
+
+    const backupMsgs = Number(b.messages || 0);
+    const backupMediaFiles = Number(b.media_files || 0);
+    const backupMediaBytes = Number(b.media_bytes || 0);
+    const backupChats = Number(b.chats || 0);
+    const backupCount = Number(b.backup_count || 0);
+    const backupLatest = fmtSnapshotDateTime(b.latest_snapshot_date) || "None yet";
+
+    const desktopMsgs = Number(d.messages || 0);
+    const desktopMediaFiles = Number(d.media_files || 0);
+    const desktopMediaBytes = Number(d.media_bytes || 0);
+    const desktopNewChats = Number(d.chats || 0);
+    const desktopSyncedChats = Number(d.chats_synced || 0);
+    const enrichedMsgs = Number(d.enriched_backup_messages || 0);
+    const desktopLastSync = fmtSnapshotDateTime(d.last_sync_at) || "Not synced yet";
+
+    const desktopChatLabel = desktopNewChats > 0
+      ? `${desktopNewChats.toLocaleString()} new · ${desktopSyncedChats.toLocaleString()} synced`
+      : (desktopSyncedChats > 0
+          ? `0 new · ${desktopSyncedChats.toLocaleString()} synced`
+          : "0");
+
+    const msgBackupW = totalMsgs > 0 ? (backupMsgs / totalMsgs) * 100 : 0;
+    const msgDesktopW = totalMsgs > 0 ? (desktopMsgs / totalMsgs) * 100 : 0;
+    const mediaBackupW = totalMediaBytes > 0 ? (backupMediaBytes / totalMediaBytes) * 100 : 0;
+    const mediaDesktopW = totalMediaBytes > 0 ? (desktopMediaBytes / totalMediaBytes) * 100 : 0;
+
+    const backupBadge = backupCount === 1 ? "1 backup" : `${backupCount.toLocaleString()} backups`;
+    const desktopBadge = breakdown && breakdown.has_live ? "Live overlay" : "Not synced";
+    const desktopBadgeCls = breakdown && breakdown.has_live ? "badge-loc-online" : "badge-text_only";
+
+    const renderBar = (label, bVal, bW, dVal, dW, detail) => `
+      <div class="breakdown-bar-row">
+        <div class="row-between small">
+          <span>${escapeHtml(label)}</span>
+          <span class="muted">${escapeHtml(detail)}</span>
+        </div>
+        <div class="breakdown-bar-track">
+          ${bVal > 0 ? `<div class="breakdown-bar-seg breakdown-bar-backup" style="width:${bW.toFixed(4)}%" title="iPhone Backups: ${escapeHtml(fmtPct(bVal, bVal + dVal))}"></div>` : ""}
+          ${dVal > 0 ? `<div class="breakdown-bar-seg breakdown-bar-desktop" style="width:${dW.toFixed(4)}%" title="Desktop Sync: ${escapeHtml(fmtPct(dVal, bVal + dVal))}"></div>` : ""}
+        </div>
+      </div>
+    `;
+
+    const footnote = enrichedMsgs > 0
+      ? `<div class="muted small breakdown-footnote">Desktop Sync also supplies media for ${enrichedMsgs.toLocaleString()} older backup message${enrichedMsgs === 1 ? "" : "s"} not yet vaulted from a backup.</div>`
+      : "";
+
+    bodyEl.innerHTML = `
+      <div class="breakdown-grid">
+        <div class="breakdown-col">
+          <div class="breakdown-col-head">
+            <span class="row-gap"><span class="breakdown-dot breakdown-dot-backup"></span><strong>iPhone Backups</strong></span>
+            <span class="badge badge-safe_to_clear">${escapeHtml(backupBadge)}</span>
+          </div>
+          <div class="breakdown-metrics">
+            <div class="breakdown-row"><span class="muted">Messages</span><span><strong>${backupMsgs.toLocaleString()}</strong> <span class="muted">(${escapeHtml(fmtPct(backupMsgs, totalMsgs))})</span></span></div>
+            <div class="breakdown-row"><span class="muted">Vaulted media</span><span><strong>${escapeHtml(fmtFilesBytes(backupMediaFiles, backupMediaBytes))}</strong> <span class="muted">(${escapeHtml(fmtPct(backupMediaBytes, totalMediaBytes))})</span></span></div>
+            <div class="breakdown-row"><span class="muted">Chats</span><span><strong>${backupChats.toLocaleString()}</strong></span></div>
+            <div class="breakdown-row"><span class="muted">Latest backup</span><span>${escapeHtml(backupLatest)}</span></div>
+          </div>
+        </div>
+        <div class="breakdown-col">
+          <div class="breakdown-col-head">
+            <span class="row-gap"><span class="breakdown-dot breakdown-dot-desktop"></span><strong>Desktop Sync (overlay)</strong></span>
+            <span class="badge ${desktopBadgeCls}">${escapeHtml(desktopBadge)}</span>
+          </div>
+          <div class="breakdown-metrics">
+            <div class="breakdown-row"><span class="muted">New messages (not in backup)</span><span><strong>${desktopMsgs.toLocaleString()}</strong> <span class="muted">(${escapeHtml(fmtPct(desktopMsgs, totalMsgs))})</span></span></div>
+            <div class="breakdown-row"><span class="muted">Unique media</span><span><strong>${escapeHtml(fmtFilesBytes(desktopMediaFiles, desktopMediaBytes))}</strong> <span class="muted">(${escapeHtml(fmtPct(desktopMediaBytes, totalMediaBytes))})</span></span></div>
+            <div class="breakdown-row"><span class="muted">Chats</span><span><strong>${escapeHtml(desktopChatLabel)}</strong></span></div>
+            <div class="breakdown-row"><span class="muted">Last sync</span><span>${escapeHtml(desktopLastSync)}</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="breakdown-bars">
+        ${renderBar("Messages share", backupMsgs, msgBackupW, desktopMsgs, msgDesktopW, `${fmtPct(backupMsgs, totalMsgs)} backup · ${fmtPct(desktopMsgs, totalMsgs)} desktop`)}
+        ${renderBar("Media size share", backupMediaBytes, mediaBackupW, desktopMediaBytes, mediaDesktopW, `${fmtPct(backupMediaBytes, totalMediaBytes)} backup · ${fmtPct(desktopMediaBytes, totalMediaBytes)} desktop`)}
+      </div>
+      ${footnote}
+    `;
+  }
+
   async function loadSources() {
     const [data, chatsData] = await Promise.all([
       api("/api/sources"),
@@ -2497,6 +2608,8 @@
     const sources = data.sources || [];
     state.sourcesCache = sources;
     const allChats = chatsData.chats || [];
+
+    renderSourceBreakdown(data.breakdown);
 
     const iosSources = sources.filter((s) => s.source_type !== "live_desktop");
     const srcSelect = $("#import-source");
@@ -2520,33 +2633,68 @@
     if (prevChat) chatSelect.value = prevChat;
     $("#import-chat-wrap").classList.toggle("hidden", $("#import-scope").value !== "chat");
 
+    const countEl = $("#backup-history-count");
+    if (countEl) {
+      countEl.textContent = iosSources.length ? `(${iosSources.length})` : "";
+    }
+    const snapSummaryEl = $("#backup-history-snapshots-summary");
+    if (snapSummaryEl) {
+      const ss = data.snapshots_summary || {};
+      const snapCnt = Number(ss.snapshot_count || 0);
+      snapSummaryEl.textContent = snapCnt > 0
+        ? `${snapCnt.toLocaleString()} reparse snapshot${snapCnt === 1 ? "" : "s"} · ${fmtBytes(ss.total_disk_bytes)} (${ss.dedup_pct}% saved)`
+        : "";
+    }
+
     const el = $("#sources-list");
-    if (!sources.length) {
-      el.innerHTML = `<div class="card muted small">No backups imported yet.</div>`;
+    if (!iosSources.length) {
+      el.innerHTML = `<div class="card muted small">No iPhone backups imported yet.</div>`;
     } else {
-      el.innerHTML = sources.map((s) => {
-        const isDesktop = s.source_type === "live_desktop";
+      el.innerHTML = iosSources.map((s) => {
         const pending = Number(s.pending_media_files || 0);
-        const badge = isDesktop
-          ? `<span class="badge badge-loc-online">Live Desktop</span>`
-          : (pending === 0
-              ? `<span class="badge badge-safe_to_clear">Fully imported</span>`
-              : `<span class="badge badge-needs_import">${pending.toLocaleString()} pending (${fmtBytes(s.pending_media_bytes)})</span>`);
+        const stateBadge = pending === 0
+          ? `<span class="badge badge-safe_to_clear">Fully imported</span>`
+          : `<span class="badge badge-needs_import">${pending.toLocaleString()} pending (${fmtBytes(s.pending_media_bytes)})</span>`;
+        const typeBadge = s.source_type === "ssh_ios_backup"
+          ? `<span class="badge badge-text_only">SSH</span>`
+          : `<span class="badge badge-text_only">Local</span>`;
+        const encBadge = s.is_encrypted
+          ? `<span class="badge badge-text_only">Encrypted</span>`
+          : "";
+        const snap = s.snapshot;
+        const snapBadge = snap
+          ? `<span class="badge badge-snapshot">Snapshot (${snap.parent_id ? "Delta" : "Base"} · ${fmtBytes(snap.pack_bytes)}, ${snap.dedup_pct}% saved)</span>`
+          : `<span class="badge badge-snapshot-none">No snapshot</span>`;
+
+        const snapDate = fmtSnapshotDateTime(s.snapshot_date) || "Unknown date";
+        const deviceLabel = s.device_name || s.label || "iPhone Backup";
         const acctMeta = s.account_phone ? `Account: ${escapeHtml(s.account_phone)} · ` : "";
-        const typeDesc = isDesktop
-          ? "Live Mac Desktop snapshot"
-          : (s.is_encrypted ? "Encrypted iOS backup" : "Unencrypted backup");
+        const importedMeta = s.ingested_at ? `Imported ${escapeHtml(fmtSnapshotDateTime(s.ingested_at))}` : "";
+        const blobCnt = Number(s.media_blobs_count || 0);
+        const blobBytes = Number(s.media_blobs_bytes || 0);
+        const pendingDetail = pending > 0
+          ? ` · <span class="accent-warn">${escapeHtml(fmtFilesBytes(pending, s.pending_media_bytes || 0))} pending</span>`
+          : "";
+
         return `
           <div class="card">
-            <div class="row-between">
+            <div class="row-between" style="gap:10px;align-items:flex-start;flex-wrap:wrap">
               <div>
-                <strong>${escapeHtml(s.device_name || s.label)}</strong>
-                <div class="muted small">${escapeHtml(s.uri)}</div>
+                <strong>${escapeHtml(snapDate)} · ${escapeHtml(deviceLabel)}</strong>
+                <div class="muted small history-card-meta">${escapeHtml(s.uri)}</div>
               </div>
-              ${badge}
+              <div class="row-gap">
+                ${stateBadge}
+                ${typeBadge}
+                ${encBadge}
+                ${snapBadge}
+              </div>
             </div>
-            <div class="muted small" style="margin-top:6px">
-              ${acctMeta}Snapshot: ${escapeHtml(fmtSnapshotDateTime(s.snapshot_date) || "—")} · ${typeDesc} · ${Number(s.message_count || 0).toLocaleString()} messages${isDesktop ? "" : ` · ${Number(s.indexed_files || 0).toLocaleString()} indexed media files`}
+            <div class="muted small history-metrics">
+              +${Number(s.message_count || 0).toLocaleString()} msgs · +${escapeHtml(fmtFilesBytes(blobCnt, blobBytes))} vaulted · ${Number(s.indexed_files || 0).toLocaleString()} indexed files${pendingDetail}
+            </div>
+            <div class="muted small history-card-meta">
+              ${acctMeta}${importedMeta}
             </div>
           </div>
         `;

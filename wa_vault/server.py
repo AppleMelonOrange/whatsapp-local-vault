@@ -52,6 +52,7 @@ from wa_vault.ingest import (
 )
 from wa_vault.layered import (
     LayeredVaultReader,
+    empty_source_breakdown,
     has_any_layer,
     has_vault_db,
     resolve_overlay_dir,
@@ -1230,17 +1231,55 @@ def _make_handler(app: VaultApp):
             if not ok:
                 return
             odir = app.overlay_dir_for(vdir)
+            empty_snap_summary = {
+                "snapshot_count": 0,
+                "total_raw_bytes": 0,
+                "pack_bytes": 0,
+                "index_bytes": 0,
+                "total_disk_bytes": 0,
+                "saved_bytes": 0,
+                "dedup_pct": 0.0,
+            }
             if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json(
                     {
                         "vault_account_phone": None,
                         "sources": [],
+                        "breakdown": empty_source_breakdown(),
+                        "snapshots_summary": empty_snap_summary,
                         "needs_location": vdir is None,
                     }
                 )
             sources = []
             vault_acct_jid: str | None = None
+            snap_summary = snapshot_storage_summary(vdir)
+            snap_by_source_id: dict[str, dict[str, Any]] = {}
+            for snap in snap_summary.get("snapshots", []):
+                sid_key = snap.get("source_id")
+                if sid_key and sid_key not in snap_by_source_id:
+                    snap_by_source_id[str(sid_key)] = {
+                        "snapshot_id": snap.get("snapshot_id"),
+                        "parent_id": snap.get("parent_id"),
+                        "chain_depth": int(snap.get("chain_depth") or 0),
+                        "pack_bytes": int(snap.get("pack_bytes") or 0),
+                        "total_raw_bytes": int(snap.get("total_raw_bytes") or 0),
+                        "saved_bytes": int(snap.get("saved_bytes") or 0),
+                        "dedup_pct": float(snap.get("dedup_pct") or 0.0),
+                        "pack_algo": snap.get("pack_algo"),
+                        "created_at": snap.get("created_at"),
+                    }
+            snapshots_summary = {
+                "snapshot_count": int(snap_summary.get("snapshot_count") or 0),
+                "total_raw_bytes": int(snap_summary.get("total_raw_bytes") or 0),
+                "pack_bytes": int(snap_summary.get("pack_bytes") or 0),
+                "index_bytes": int(snap_summary.get("index_bytes") or 0),
+                "total_disk_bytes": int(snap_summary.get("total_disk_bytes") or 0),
+                "saved_bytes": int(snap_summary.get("saved_bytes") or 0),
+                "dedup_pct": float(snap_summary.get("dedup_pct") or 0.0),
+            }
+
             with LayeredVaultReader(vdir, odir) as reader:
+                breakdown = reader.source_breakdown()
                 if reader.has_main:
                     assert reader.main_conn is not None
                     conn = reader.main_conn
@@ -1250,7 +1289,7 @@ def _make_handler(app: VaultApp):
                         SELECT source_id, label, source_type, uri, is_encrypted,
                                device_name, device_udid, snapshot_date, account_jid, ingested_at
                         FROM sources
-                        ORDER BY ingested_at DESC
+                        ORDER BY COALESCE(snapshot_date, ingested_at) DESC, ingested_at DESC
                         """
                     ).fetchall()
                     msg_counts = dict(
@@ -1263,14 +1302,24 @@ def _make_handler(app: VaultApp):
                             "SELECT source_id, COUNT(*) FROM backup_file_index GROUP BY source_id"
                         ).fetchall()
                     )
+                    blob_stats = {
+                        str(r[0]): (int(r[1] or 0), int(r[2] or 0))
+                        for r in conn.execute(
+                            "SELECT source_id, COUNT(*), COALESCE(SUM(size), 0) FROM media_blobs WHERE source_id IS NOT NULL GROUP BY source_id"
+                        ).fetchall()
+                    }
 
                     for r in src_rows:
                         d = dict(r)
                         sid = d["source_id"]
+                        b_cnt, b_bytes = blob_stats.get(str(sid), (0, 0))
                         d["account_phone"] = format_phone_from_jid(d.get("account_jid"))
                         d["is_encrypted"] = bool(d["is_encrypted"])
                         d["message_count"] = int(msg_counts.get(sid, 0))
                         d["indexed_files"] = int(idx_counts.get(sid, 0))
+                        d["media_blobs_count"] = b_cnt
+                        d["media_blobs_bytes"] = b_bytes
+                        d["snapshot"] = snap_by_source_id.get(str(sid))
 
                         # Fast non-correlated JOIN matching ImportManager's exact pending file set (SSOT).
                         pend_row = conn.execute(
@@ -1306,6 +1355,11 @@ def _make_handler(app: VaultApp):
                         """
                     ).fetchall()
                     l_msg_cnt = int(lconn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+                    l_blob_row = lconn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM media_blobs"
+                    ).fetchone()
+                    l_blob_cnt = int(l_blob_row[0] or 0)
+                    l_blob_bytes = int(l_blob_row[1] or 0)
                     for r in l_rows:
                         d = dict(r)
                         if vault_acct_jid is None and d.get("account_jid"):
@@ -1314,6 +1368,9 @@ def _make_handler(app: VaultApp):
                         d["is_encrypted"] = False
                         d["message_count"] = l_msg_cnt
                         d["indexed_files"] = 0
+                        d["media_blobs_count"] = l_blob_cnt
+                        d["media_blobs_bytes"] = l_blob_bytes
+                        d["snapshot"] = None
                         d["pending_media_files"] = 0
                         d["pending_media_bytes"] = 0
                         sources.append(d)
@@ -1322,6 +1379,8 @@ def _make_handler(app: VaultApp):
                 {
                     "vault_account_phone": format_phone_from_jid(vault_acct_jid),
                     "sources": sources,
+                    "breakdown": breakdown,
+                    "snapshots_summary": snapshots_summary,
                 }
             )
 

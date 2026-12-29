@@ -45,6 +45,37 @@ def has_any_layer(vault_dir: Path | None, overlay_dir: Path | None = None) -> bo
     return has_vault_db(vault_dir) or has_overlay_db(vault_dir, overlay_dir)
 
 
+def empty_source_breakdown() -> dict[str, Any]:
+    """Canonical empty shape for LayeredVaultReader.source_breakdown()."""
+    return {
+        "has_main": False,
+        "has_live": False,
+        "backup": {
+            "messages": 0,
+            "chats": 0,
+            "media_files": 0,
+            "media_bytes": 0,
+            "backup_count": 0,
+            "latest_snapshot_date": None,
+        },
+        "desktop": {
+            "messages": 0,
+            "enriched_backup_messages": 0,
+            "chats": 0,
+            "chats_synced": 0,
+            "media_files": 0,
+            "media_bytes": 0,
+            "last_sync_at": None,
+        },
+        "total": {
+            "messages": 0,
+            "chats": 0,
+            "media_files": 0,
+            "media_bytes": 0,
+        },
+    }
+
+
 def _ro_uri(db_path: Path) -> str:
     return f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
 
@@ -338,6 +369,122 @@ class LayeredVaultReader:
             "has_live": self.has_live,
             "account_jid": account_jid,
         }
+
+    def source_breakdown(self) -> dict[str, Any]:
+        """Compute exact Layer 1 (backup) vs Layer 2 (desktop delta) breakdown directly from SQLite."""
+        result = empty_source_breakdown()
+        result["has_main"] = self.has_main
+        result["has_live"] = self.has_live
+
+        if self.has_main:
+            assert self.main_conn is not None
+            backup_msgs = int(self.main_conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+            backup_chats = int(self.main_conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0] or 0)
+            b_media = self.main_conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM media_blobs"
+            ).fetchone()
+            backup_media_files = int(b_media[0] or 0)
+            backup_media_bytes = int(b_media[1] or 0)
+            b_src = self.main_conn.execute(
+                "SELECT COUNT(*), MAX(snapshot_date) FROM sources"
+            ).fetchone()
+            result["backup"] = {
+                "messages": backup_msgs,
+                "chats": backup_chats,
+                "media_files": backup_media_files,
+                "media_bytes": backup_media_bytes,
+                "backup_count": int(b_src[0] or 0),
+                "latest_snapshot_date": str(b_src[1]) if b_src and b_src[1] else None,
+            }
+
+        if self.has_main and self.has_live:
+            assert self.main_conn is not None
+            assert self.overlay_conn is not None
+            desktop_msgs = int(
+                self.main_conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM live.messages lm
+                    LEFT JOIN messages m
+                        ON m.chat_jid = lm.chat_jid AND m.stanza_id = lm.stanza_id
+                    WHERE m.id IS NULL
+                    """
+                ).fetchone()[0]
+                or 0
+            )
+            enriched_msgs = int(
+                self.main_conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM live.messages lm
+                    JOIN messages m
+                        ON m.chat_jid = lm.chat_jid AND m.stanza_id = lm.stanza_id
+                    WHERE m.media_sha256 IS NULL AND lm.media_sha256 IS NOT NULL
+                    """
+                ).fetchone()[0]
+                or 0
+            )
+            desktop_chats = int(
+                self.main_conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM live.chats lc
+                    LEFT JOIN chats c ON c.chat_jid = lc.chat_jid
+                    WHERE c.chat_jid IS NULL
+                    """
+                ).fetchone()[0]
+                or 0
+            )
+            chats_synced = int(self.overlay_conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0] or 0)
+            d_media = self.main_conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(lb.size), 0)
+                FROM live.media_blobs lb
+                LEFT JOIN media_blobs mb ON mb.sha256 = lb.sha256
+                WHERE mb.sha256 IS NULL
+                """
+            ).fetchone()
+            last_sync = self.overlay_conn.execute(
+                "SELECT MAX(COALESCE(ingested_at, snapshot_date)) FROM sources"
+            ).fetchone()
+            result["desktop"] = {
+                "messages": desktop_msgs,
+                "enriched_backup_messages": enriched_msgs,
+                "chats": desktop_chats,
+                "chats_synced": chats_synced,
+                "media_files": int(d_media[0] or 0),
+                "media_bytes": int(d_media[1] or 0),
+                "last_sync_at": str(last_sync[0]) if last_sync and last_sync[0] else None,
+            }
+        elif self.has_live:
+            assert self.overlay_conn is not None
+            desktop_msgs = int(self.overlay_conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+            desktop_chats = int(self.overlay_conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0] or 0)
+            d_media = self.overlay_conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM media_blobs"
+            ).fetchone()
+            last_sync = self.overlay_conn.execute(
+                "SELECT MAX(COALESCE(ingested_at, snapshot_date)) FROM sources"
+            ).fetchone()
+            result["desktop"] = {
+                "messages": desktop_msgs,
+                "enriched_backup_messages": 0,
+                "chats": desktop_chats,
+                "chats_synced": desktop_chats,
+                "media_files": int(d_media[0] or 0),
+                "media_bytes": int(d_media[1] or 0),
+                "last_sync_at": str(last_sync[0]) if last_sync and last_sync[0] else None,
+            }
+
+        b = result["backup"]
+        d = result["desktop"]
+        result["total"] = {
+            "messages": int(b["messages"]) + int(d["messages"]),
+            "chats": int(b["chats"]) + int(d["chats"]),
+            "media_files": int(b["media_files"]) + int(d["media_files"]),
+            "media_bytes": int(b["media_bytes"]) + int(d["media_bytes"]),
+        }
+        return result
 
     def _latest_visible_by_chat(
         self,
