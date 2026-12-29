@@ -873,7 +873,7 @@ def main() -> None:
                 raw_out = _generate(
                     CLUSTER_SYSTEM_PROMPT,
                     _build_cluster_user_prompt(req),
-                    max(args.max_tokens, 2400),
+                    max(args.max_tokens, 6000),
                 )
                 parsed = extract_json_object(raw_out)
                 topics = _sanitize_topics_output(parsed, allowed_jids)
@@ -916,7 +916,7 @@ def main() -> None:
             if task == "minutes":
                 sys_prompt, tok_cap, sanitizer = (
                     MINUTES_SYSTEM_PROMPT,
-                    max(args.max_tokens, 1600),
+                    max(args.max_tokens, 3200),
                     _sanitize_minutes_output,
                 )
             elif task == "actions":
@@ -986,7 +986,7 @@ def main() -> None:
                 raw_out = _generate(
                     TOPIC_BRIEFING_SYSTEM_PROMPT,
                     _build_briefing_user_prompt(req),
-                    max(args.max_tokens, 2000),
+                    max(args.max_tokens, 3200),
                 )
                 parsed = extract_json_object(raw_out)
                 data_json, text = _sanitize_topic_briefing_output(parsed, ref_map_c)
