@@ -2646,60 +2646,95 @@
         : "";
     }
 
-    const el = $("#sources-list");
-    if (!iosSources.length) {
-      el.innerHTML = `<div class="card muted small">No iPhone backups imported yet.</div>`;
-    } else {
-      el.innerHTML = iosSources.map((s) => {
-        const pending = Number(s.pending_media_files || 0);
-        const stateBadge = pending === 0
-          ? `<span class="badge badge-safe_to_clear">Fully imported</span>`
-          : `<span class="badge badge-needs_import">${pending.toLocaleString()} pending (${fmtBytes(s.pending_media_bytes)})</span>`;
-        const typeBadge = s.source_type === "ssh_ios_backup"
-          ? `<span class="badge badge-text_only">SSH</span>`
-          : `<span class="badge badge-text_only">Local</span>`;
-        const encBadge = s.is_encrypted
-          ? `<span class="badge badge-text_only">Encrypted</span>`
-          : "";
-        const snap = s.snapshot;
-        const snapBadge = snap
-          ? `<span class="badge badge-snapshot">Snapshot (${snap.parent_id ? "Delta" : "Base"} · ${fmtBytes(snap.pack_bytes)}, ${snap.dedup_pct}% saved)</span>`
-          : `<span class="badge badge-snapshot-none">No snapshot</span>`;
+    const emptyEl = $("#backup-history-empty");
+    const controlsEl = $("#backup-history-controls");
+    const historySelect = $("#backup-history-select");
+    const detailEl = $("#backup-history-detail");
 
+    if (!iosSources.length) {
+      if (emptyEl) {
+        emptyEl.textContent = "No iPhone backups imported yet.";
+        emptyEl.classList.remove("hidden");
+      }
+      if (controlsEl) controlsEl.classList.add("hidden");
+      if (detailEl) {
+        detailEl.innerHTML = "";
+        detailEl.classList.add("hidden");
+      }
+    } else if (historySelect && detailEl) {
+      const prevSelected = historySelect.value;
+      historySelect.innerHTML = iosSources.map((s) => {
         const snapDate = fmtSnapshotDateTime(s.snapshot_date) || "Unknown date";
         const deviceLabel = s.device_name || s.label || "iPhone Backup";
-        const acctMeta = s.account_phone ? `Account: ${escapeHtml(s.account_phone)} · ` : "";
-        const importedMeta = s.ingested_at ? `Imported ${escapeHtml(fmtSnapshotDateTime(s.ingested_at))}` : "";
-        const blobCnt = Number(s.media_blobs_count || 0);
-        const blobBytes = Number(s.media_blobs_bytes || 0);
-        const pendingDetail = pending > 0
-          ? ` · <span class="accent-warn">${escapeHtml(fmtFilesBytes(pending, s.pending_media_bytes || 0))} pending</span>`
-          : "";
-
-        return `
-          <div class="card">
-            <div class="row-between" style="gap:10px;align-items:flex-start;flex-wrap:wrap">
-              <div>
-                <strong>${escapeHtml(snapDate)} · ${escapeHtml(deviceLabel)}</strong>
-                <div class="muted small history-card-meta">${escapeHtml(s.uri)}</div>
-              </div>
-              <div class="row-gap">
-                ${stateBadge}
-                ${typeBadge}
-                ${encBadge}
-                ${snapBadge}
-              </div>
-            </div>
-            <div class="muted small history-metrics">
-              +${Number(s.message_count || 0).toLocaleString()} msgs · +${escapeHtml(fmtFilesBytes(blobCnt, blobBytes))} vaulted · ${Number(s.indexed_files || 0).toLocaleString()} indexed files${pendingDetail}
-            </div>
-            <div class="muted small history-card-meta">
-              ${acctMeta}${importedMeta}
-            </div>
-          </div>
-        `;
+        const msgCnt = Number(s.message_count || 0).toLocaleString();
+        const snap = s.snapshot;
+        const snapTag = snap
+          ? `Snapshot ${snap.parent_id ? "Delta" : "Base"} ${fmtBytes(snap.pack_bytes)}`
+          : "No snapshot";
+        return `<option value="${escapeHtml(s.source_id)}">${escapeHtml(`${snapDate} · ${deviceLabel} (+${msgCnt} msgs · ${snapTag})`)}</option>`;
       }).join("");
+      const hasPrev = prevSelected && iosSources.some((s) => s.source_id === prevSelected);
+      historySelect.value = hasPrev ? prevSelected : iosSources[0].source_id;
+
+      const renderSelectedDetail = () => {
+        const selected = iosSources.find((s) => s.source_id === historySelect.value) || iosSources[0];
+        detailEl.innerHTML = renderBackupHistoryDetail(selected);
+      };
+      historySelect.onchange = renderSelectedDetail;
+      renderSelectedDetail();
+
+      if (emptyEl) emptyEl.classList.add("hidden");
+      if (controlsEl) controlsEl.classList.remove("hidden");
+      detailEl.classList.remove("hidden");
     }
+  }
+
+  function renderBackupHistoryDetail(s) {
+    const pending = Number(s.pending_media_files || 0);
+    const stateBadge = pending === 0
+      ? `<span class="badge badge-safe_to_clear">Fully imported</span>`
+      : `<span class="badge badge-needs_import">${pending.toLocaleString()} pending (${fmtBytes(s.pending_media_bytes)})</span>`;
+    const typeBadge = s.source_type === "ssh_ios_backup"
+      ? `<span class="badge badge-text_only">SSH</span>`
+      : `<span class="badge badge-text_only">Local</span>`;
+    const encBadge = s.is_encrypted
+      ? `<span class="badge badge-text_only">Encrypted</span>`
+      : "";
+    const snap = s.snapshot;
+    const snapBadge = snap
+      ? `<span class="badge badge-snapshot">Snapshot (${snap.parent_id ? "Delta" : "Base"} · ${fmtBytes(snap.pack_bytes)}, ${snap.dedup_pct}% saved)</span>`
+      : `<span class="badge badge-snapshot-none">No snapshot</span>`;
+
+    const snapDate = fmtSnapshotDateTime(s.snapshot_date) || "Unknown date";
+    const deviceLabel = s.device_name || s.label || "iPhone Backup";
+    const acctMeta = s.account_phone ? `Account: ${escapeHtml(s.account_phone)} · ` : "";
+    const importedMeta = s.ingested_at ? `Imported ${escapeHtml(fmtSnapshotDateTime(s.ingested_at))}` : "";
+    const blobCnt = Number(s.media_blobs_count || 0);
+    const blobBytes = Number(s.media_blobs_bytes || 0);
+    const pendingDetail = pending > 0
+      ? ` · <span class="accent-warn">${escapeHtml(fmtFilesBytes(pending, s.pending_media_bytes || 0))} pending</span>`
+      : "";
+
+    return `
+      <div class="row-between" style="gap:10px;align-items:flex-start;flex-wrap:wrap">
+        <div>
+          <strong>${escapeHtml(snapDate)} · ${escapeHtml(deviceLabel)}</strong>
+          <div class="muted small history-card-meta">${escapeHtml(s.uri)}</div>
+        </div>
+        <div class="row-gap">
+          ${stateBadge}
+          ${typeBadge}
+          ${encBadge}
+          ${snapBadge}
+        </div>
+      </div>
+      <div class="muted small history-metrics">
+        +${Number(s.message_count || 0).toLocaleString()} msgs · +${escapeHtml(fmtFilesBytes(blobCnt, blobBytes))} vaulted · ${Number(s.indexed_files || 0).toLocaleString()} indexed files${pendingDetail}
+      </div>
+      <div class="muted small history-card-meta">
+        ${acctMeta}${importedMeta}
+      </div>
+    `;
   }
 
   // Live Mac WhatsApp Desktop Sync

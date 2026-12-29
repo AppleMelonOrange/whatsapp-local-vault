@@ -2763,6 +2763,22 @@ code {
 .backup-history-header .section-heading {
   margin: 0;
 }
+.backup-history-card {
+  margin-bottom: 14px;
+}
+.backup-history-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.backup-history-selector .compact-select {
+  width: 100%;
+}
+.backup-history-detail {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
 .history-card-meta {
   margin-top: 4px;
   word-break: break-word;

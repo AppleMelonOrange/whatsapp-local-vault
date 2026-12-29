@@ -355,7 +355,14 @@
             <h2 class="section-heading">Backup History <span id="backup-history-count" class="muted small"></span></h2>
             <span id="backup-history-snapshots-summary" class="muted small"></span>
           </div>
-          <div id="sources-list" class="sources-list"></div>
+          <div id="sources-list" class="card backup-history-card">
+            <div id="backup-history-empty" class="muted small">Loading backup history…</div>
+            <div id="backup-history-controls" class="backup-history-selector hidden">
+              <label for="backup-history-select" class="field-label">Select iPhone Backup</label>
+              <select id="backup-history-select" class="compact-select"></select>
+            </div>
+            <div id="backup-history-detail" class="backup-history-detail hidden"></div>
+          </div>
 
           <div class="card">
             <h2 style="margin-top:0">Add / Locate iPhone Backup</h2>
