@@ -152,19 +152,23 @@
     infoThreadEngineByTask: {},
     receiptsCategory: "",
     receiptsTopic: "",
+    receiptsSort: "date_desc",
     receiptsItems: [],
     actionsKind: "",
     actionsTopic: "",
+    actionsSort: "date_asc",
     actionsItems: [],
     actionsCounts: { event: 0, task: 0, reminder: 0 },
     topicsMode: "topics",
     topicsKind: "",
+    topicsSort: "default",
     topicsItems: [],
     topicsCounts: null,
     activeTopicId: null,
     activeTopicDetail: null,
     activeTopicBriefingWindow: null,
     profilesRelevance: "",
+    profilesSort: "default",
     profilesItems: [],
     profilesCounts: null,
     latestSnapshotDate: null,
@@ -3719,21 +3723,25 @@
     state.receiptsItems = [];
     state.receiptsCategory = "";
     state.receiptsTopic = "";
+    state.receiptsSort = "date_desc";
     state.actionsItems = [];
     state.actionsKind = "";
     state.actionsTopic = "";
+    state.actionsSort = "date_asc";
     state.actionsCounts = { event: 0, task: 0, reminder: 0 };
     topicsLoadSeq += 1;
     topicDetailLoadSeq += 1;
     profilesLoadSeq += 1;
     state.topicsMode = "topics";
     state.topicsKind = "";
+    state.topicsSort = "default";
     state.topicsItems = [];
     state.topicsCounts = null;
     state.activeTopicId = null;
     state.activeTopicDetail = null;
     state.activeTopicBriefingWindow = null;
     state.profilesRelevance = "";
+    state.profilesSort = "default";
     state.profilesItems = [];
     state.profilesCounts = null;
     state.infoThreadData = null;
@@ -3755,19 +3763,23 @@
     $("#receipts-topic-filter").innerHTML = '<option value="">All topics</option>';
     $("#receipts-topic-filter").value = "";
     $("#receipts-currency-filter").value = "";
+    $("#receipts-sort").value = "date_desc";
     $("#receipts-list").innerHTML = "";
     $("#actions-search").value = "";
     $("#actions-chat-filter").value = "";
     $("#actions-topic-filter").innerHTML = '<option value="">All topics</option>';
     $("#actions-topic-filter").value = "";
+    $("#actions-sort").value = "date_asc";
     $("#actions-list").innerHTML = "";
     $("#topics-search").value = "";
+    $("#topics-sort").value = "default";
     $("#topics-list").innerHTML = "";
     $("#topic-detail-body").innerHTML = "";
     $("#topic-detail-pane").classList.add("hidden");
     $("#topics-mode-pills").classList.remove("hidden");
     $("#profiles-search").value = "";
     $("#profiles-category-filter").value = "";
+    $("#profiles-sort").value = "default";
     $("#profiles-list").innerHTML = "";
     $("#topics-pane").classList.remove("hidden");
     $("#profiles-pane").classList.add("hidden");
@@ -4840,6 +4852,7 @@
     if (topicId) params.set("topic_id", topicId);
     if (currency) params.set("currency", currency);
     if (category) params.set("category", category);
+    params.set("sort", state.receiptsSort);
 
     let data;
     try {
@@ -4919,7 +4932,7 @@
     const sortedKeys = Array.from(groups.keys()).sort((a, b) => {
       if (a === "Undated") return 1;
       if (b === "Undated") return -1;
-      return a.localeCompare(b);
+      return state.actionsSort === "date_desc" ? b.localeCompare(a) : a.localeCompare(b);
     });
 
     listEl.innerHTML = `<div class="agenda-list">${sortedKeys.map((dayKey) => {
@@ -4956,6 +4969,7 @@
     if (chatJid) params.set("chat_jid", chatJid);
     if (topicId) params.set("topic_id", topicId);
     if (q) params.set("q", q);
+    params.set("sort", state.actionsSort);
 
     let data;
     try {
@@ -4991,6 +5005,10 @@
     loadReceiptsView();
   });
   $("#receipts-currency-filter").addEventListener("change", loadReceiptsView);
+  $("#receipts-sort").addEventListener("change", () => {
+    state.receiptsSort = $("#receipts-sort").value || "date_desc";
+    loadReceiptsView();
+  });
   $("#receipts-refresh-btn").addEventListener("click", loadReceiptsView);
   $$("#receipts-category-pills .pill").forEach((pill) => {
     pill.addEventListener("click", () => {
@@ -5008,6 +5026,10 @@
   $("#actions-chat-filter").addEventListener("change", loadActionsView);
   $("#actions-topic-filter").addEventListener("change", () => {
     state.actionsTopic = $("#actions-topic-filter").value;
+    loadActionsView();
+  });
+  $("#actions-sort").addEventListener("change", () => {
+    state.actionsSort = $("#actions-sort").value || "date_asc";
     loadActionsView();
   });
   $("#actions-refresh-btn").addEventListener("click", loadActionsView);
@@ -5454,6 +5476,7 @@
     const params = new URLSearchParams({ limit: "200" });
     params.set("kind", kind);
     params.set("q", q);
+    params.set("sort", state.topicsSort);
 
     let data;
     try {
@@ -5612,6 +5635,7 @@
     params.set("relevance", relevance);
     params.set("category", category);
     params.set("q", q);
+    params.set("sort", state.profilesSort);
 
     let data;
     try {
@@ -5649,6 +5673,10 @@
     clearTimeout(topicsSearchDebounce);
     topicsSearchDebounce = setTimeout(loadTopicsView, 180);
   });
+  $("#topics-sort").addEventListener("change", () => {
+    state.topicsSort = $("#topics-sort").value || "default";
+    loadTopicsView();
+  });
   $$("#topics-kind-pills .pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       state.topicsKind = pill.dataset.kind || "";
@@ -5663,6 +5691,10 @@
     profilesSearchDebounce = setTimeout(loadProfilesView, 180);
   });
   $("#profiles-category-filter").addEventListener("change", loadProfilesView);
+  $("#profiles-sort").addEventListener("change", () => {
+    state.profilesSort = $("#profiles-sort").value || "default";
+    loadProfilesView();
+  });
   $$("#profiles-relevance-pills .pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       state.profilesRelevance = pill.dataset.relevance || "";

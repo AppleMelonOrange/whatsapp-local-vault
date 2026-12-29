@@ -1380,6 +1380,9 @@ class TestEnrichSlice3(unittest.TestCase):
                 self.assertEqual(rcpt_all["total"], 2)
                 self.assertEqual(rcpt_all["currencies"], ["HKD", "USD"])
                 self.assertEqual({c["chat_jid"] for c in rcpt_all["chats"]}, {fx["chat_grp"], fx["chat_dm"]})
+                self.assertEqual([it["merchant"] for it in rcpt_all["items"]], ["Roast Co", "Metro Express"])
+                self.assertEqual([it["merchant"] for it in reader.list_receipts(sort="date_asc")["items"]], ["Metro Express", "Roast Co"])
+                self.assertEqual([it["merchant"] for it in reader.list_receipts(sort="unknown")["items"]], ["Roast Co", "Metro Express"])
                 by_merchant = {it["merchant"]: it for it in rcpt_all["items"]}
                 self.assertNotIn("Alt Dup Cafe", by_merchant)
                 self.assertEqual(by_merchant["Roast Co"]["media_sha256"], fx["rcpt_sha"])
@@ -1394,6 +1397,10 @@ class TestEnrichSlice3(unittest.TestCase):
                 self.assertEqual(act_filtered["items"][0]["title"], "Morning cupping")
                 act_all = reader.list_actions()
                 self.assertEqual([it["title"] for it in act_all["items"]], ["Review beans", "Morning cupping", "Pack filter papers"])
+                act_desc = reader.list_actions(sort="date_desc")
+                self.assertEqual([it["title"] for it in act_desc["items"]], ["Morning cupping", "Review beans", "Pack filter papers"])
+                act_bad_sort = reader.list_actions(sort="invalid")
+                self.assertEqual([it["title"] for it in act_bad_sort["items"]], ["Review beans", "Morning cupping", "Pack filter papers"])
 
                 # list_minutes: newest window first, single preferred engine
                 mins = reader.list_minutes()
@@ -1450,11 +1457,19 @@ class TestEnrichSlice3(unittest.TestCase):
                 self.assertEqual(body_rcpt["items"][0]["merchant"], "Roast Co")
                 self.assertEqual(body_rcpt["items"][0]["media_sha256"], fx["rcpt_sha"])
 
+                st_rcpt_asc, body_rcpt_asc = _get_json("/api/enrichments/receipts?sort=date_asc")
+                self.assertEqual(st_rcpt_asc, 200)
+                self.assertEqual([it["merchant"] for it in body_rcpt_asc["items"]], ["Metro Express", "Roast Co"])
+
                 st_act, body_act = _get_json("/api/enrichments/actions?kind=reminder")
                 self.assertEqual(st_act, 200)
                 self.assertEqual(body_act["counts_by_kind"], {"event": 1, "task": 1, "reminder": 1})
                 self.assertEqual(body_act["total"], 1)
                 self.assertEqual(body_act["items"][0]["title"], "Pack filter papers")
+
+                st_act_desc, body_act_desc = _get_json("/api/enrichments/actions?sort=date_desc")
+                self.assertEqual(st_act_desc, 200)
+                self.assertEqual([it["title"] for it in body_act_desc["items"]], ["Morning cupping", "Review beans", "Pack filter papers"])
 
                 st_min, body_min = _get_json("/api/enrichments/minutes?q=espresso")
                 self.assertEqual(st_min, 200)
@@ -2202,6 +2217,18 @@ class TestEnrichStagedStage12(unittest.TestCase):
                 self.assertEqual(prof_all["total"], 4)
                 self.assertEqual([it["relevance"] for it in prof_all["items"]], ["high", "medium", "low", "noise"])
                 self.assertEqual([t["topic_id"] for t in prof_all["items"][0]["topics"]], ["smcc-stream"])
+                self.assertEqual(
+                    [it["chat_jid"] for it in reader.list_chat_profiles(sort="date_desc")["items"]],
+                    [chat_d, chat_c, chat_b, chat_a],
+                )
+                self.assertEqual(
+                    [it["chat_jid"] for it in reader.list_chat_profiles(sort="date_asc")["items"]],
+                    [chat_a, chat_b, chat_c, chat_d],
+                )
+                self.assertEqual(
+                    [it["relevance"] for it in reader.list_chat_profiles(sort="bogus")["items"]],
+                    ["high", "medium", "low", "noise"],
+                )
 
                 # counts_by_relevance and counts_by_category computed BEFORE relevance/category filters
                 prof_filtered = reader.list_chat_profiles(relevance="high")
@@ -2226,6 +2253,18 @@ class TestEnrichStagedStage12(unittest.TestCase):
                 self.assertEqual(topics_all["counts_by_kind"], {"finance": 1, "project": 1})
                 # Multi-chat topic sorted first even though home-bills has newer last_post_ts
                 self.assertEqual([it["topic_id"] for it in topics_all["items"]], ["smcc-stream", "home-bills"])
+                self.assertEqual(
+                    [it["topic_id"] for it in reader.list_topics(sort="date_desc")["items"]],
+                    ["home-bills", "smcc-stream"],
+                )
+                self.assertEqual(
+                    [it["topic_id"] for it in reader.list_topics(sort="date_asc")["items"]],
+                    ["smcc-stream", "home-bills"],
+                )
+                self.assertEqual(
+                    [it["topic_id"] for it in reader.list_topics(sort="bogus")["items"]],
+                    ["smcc-stream", "home-bills"],
+                )
 
                 topics_kind = reader.list_topics(kind="finance")
                 self.assertEqual(topics_kind["counts_by_kind"], {"finance": 1, "project": 1})
@@ -2266,9 +2305,132 @@ class TestEnrichStagedStage12(unittest.TestCase):
                 self.assertEqual(body_p["counts_by_relevance"], {"high": 1, "medium": 1, "low": 0, "noise": 0})
                 self.assertEqual(body_p["counts_by_category"], {"work_project": 2})
                 self.assertEqual(body_p["items"][0]["chat_jid"], chat_b)
+
+                st_td, body_td = _get_json("/api/enrichments/topics?sort=date_desc")
+                self.assertEqual(st_td, 200)
+                self.assertEqual([it["topic_id"] for it in body_td["items"]], ["home-bills", "smcc-stream"])
+
+                st_pd, body_pd = _get_json("/api/enrichments/profiles?sort=date_desc")
+                self.assertEqual(st_pd, 200)
+                self.assertEqual([it["chat_jid"] for it in body_pd["items"]], [chat_d, chat_c, chat_b, chat_a])
+
+                st_pa, body_pa = _get_json("/api/enrichments/profiles?sort=date_asc")
+                self.assertEqual(st_pa, 200)
+                self.assertEqual([it["chat_jid"] for it in body_pa["items"]], [chat_a, chat_b, chat_c, chat_d])
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_sort_nulls_and_empty_dates_last(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault_dir = tmp / "vault"
+            init_vault_db(vault_dir)
+            chat_dated = "131001@s.whatsapp.net"
+            chat_null = "131002@s.whatsapp.net"
+
+            vconn = connect_vault(vault_dir)
+            try:
+                vconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts, message_count) VALUES (?, 'Dated Chat', 'dm', 1000.0, 5)",
+                    (chat_dated,),
+                )
+                vconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts, message_count) VALUES (?, 'Null TS Chat', 'dm', NULL, 0)",
+                    (chat_null,),
+                )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            init_enrich_db(vault_dir)
+            econn = connect_enrich(vault_dir)
+            try:
+                econn.execute(
+                    """
+                    INSERT INTO thread_enrichments
+                        (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES (?, '', 'receipt', 'apple-fm-26', 'en', 'Undated receipt', ?, 10, '2025-02-01T00:00:00Z')
+                    """,
+                    (
+                        chat_dated,
+                        json.dumps({"receipts": [{"merchant": "EmptyDate", "date": "", "currency": "USD", "total": 5.0}]}),
+                    ),
+                )
+                upsert_thread_enrichment(
+                    econn,
+                    {
+                        "chat_jid": chat_dated,
+                        "window_key": "2025-02",
+                        "task": "receipt",
+                        "engine": "apple-fm-26",
+                        "lang": "en",
+                        "text": "Dated receipt",
+                        "data_json": {"receipts": [{"merchant": "DatedShop", "date": "2025-02-01", "currency": "USD", "total": 10.0}]},
+                    },
+                )
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": chat_dated,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "personal",
+                        "relevance": "low",
+                        "summary": "Dated chat",
+                    },
+                )
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": chat_null,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "personal",
+                        "relevance": "high",
+                        "summary": "Null ts chat",
+                    },
+                )
+                replace_topics_for_engine(
+                    econn,
+                    DEFAULT_LLM_ENGINE,
+                    [
+                        {
+                            "topic_id": "t-dated",
+                            "name": "Dated Topic",
+                            "kind": "other",
+                            "summary": "Has ts",
+                            "chats": [{"chat_jid": chat_dated, "role": "Main", "confidence": 0.9}],
+                        },
+                        {
+                            "topic_id": "t-null",
+                            "name": "Null Topic",
+                            "kind": "other",
+                            "summary": "No ts",
+                            "chats": [{"chat_jid": chat_null, "role": "Main", "confidence": 0.9}],
+                        },
+                    ],
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            with LayeredVaultReader(vault_dir) as reader:
+                self.assertEqual(
+                    [it["merchant"] for it in reader.list_receipts(sort="date_asc")["items"]],
+                    ["DatedShop", "EmptyDate"],
+                )
+                self.assertEqual(
+                    [it["merchant"] for it in reader.list_receipts(sort="date_desc")["items"]],
+                    ["DatedShop", "EmptyDate"],
+                )
+                for sort_mode in ("date_asc", "date_desc"):
+                    self.assertEqual(
+                        [it["chat_jid"] for it in reader.list_chat_profiles(sort=sort_mode)["items"]],
+                        [chat_dated, chat_null],
+                    )
+                    self.assertEqual(
+                        [it["topic_id"] for it in reader.list_topics(sort=sort_mode)["items"]],
+                        ["t-dated", "t-null"],
+                    )
 
 
 class TestEnrichStagedStage3(unittest.TestCase):

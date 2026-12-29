@@ -144,6 +144,20 @@ def _parse_json_obj(raw: Any) -> Any:
         return None
 
 
+def _normalize_sort(sort: str | None, allowed: tuple[str, ...], default: str) -> str:
+    """Normalize an optional sort parameter to an allowed value or default."""
+    val = (sort or "").strip().lower()
+    return val if val in allowed else default
+
+
+def _last_post_ts_key(ts: Any, *, asc: bool = False) -> tuple[int, float]:
+    """Return a (null_rank, numeric_ts) key placing missing timestamps last."""
+    if ts is None:
+        return (1, 0.0)
+    val = float(ts)
+    return (0, val if asc else -val)
+
+
 def _extract_first_stanza_id(data: Any) -> str:
     if not isinstance(data, dict):
         return ""
@@ -1791,6 +1805,7 @@ class LayeredVaultReader:
         q: str | None = None,
         currency: str | None = None,
         category: str | None = None,
+        sort: str = "date_desc",
         limit: int = 200,
         preferred: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
@@ -1870,14 +1885,25 @@ class LayeredVaultReader:
         topics_facet = self._collect_topic_facets(pre_topic_items)
         filtered = self._filter_items_by_topic(pre_topic_items, topic_id)
 
-        filtered.sort(
-            key=lambda it: (
-                str(it.get("date") or it.get("window_key") or ""),
-                str(it.get("window_key") or ""),
-                str(it.get("chat_jid") or ""),
-            ),
-            reverse=True,
-        )
+        sort_norm = _normalize_sort(sort, ("date_desc", "date_asc"), "date_desc")
+        if sort_norm == "date_asc":
+            filtered.sort(
+                key=lambda it: (
+                    0 if str(it.get("date") or it.get("window_key") or "").strip() else 1,
+                    str(it.get("date") or it.get("window_key") or ""),
+                    str(it.get("window_key") or ""),
+                    str(it.get("chat_jid") or ""),
+                )
+            )
+        else:
+            filtered.sort(
+                key=lambda it: (
+                    str(it.get("date") or it.get("window_key") or ""),
+                    str(it.get("window_key") or ""),
+                    str(it.get("chat_jid") or ""),
+                ),
+                reverse=True,
+            )
 
         total = len(filtered)
         items = filtered[:limit] if limit > 0 else filtered
@@ -1917,6 +1943,7 @@ class LayeredVaultReader:
         topic_id: str | None = None,
         window_key: str | None = None,
         q: str | None = None,
+        sort: str = "date_asc",
         limit: int = 200,
         preferred: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
@@ -2004,13 +2031,15 @@ class LayeredVaultReader:
         else:
             filtered = pre_kind_items
 
+        sort_norm = _normalize_sort(sort, ("date_asc", "date_desc"), "date_asc")
         dated = [it for it in filtered if str(it.get("due_or_start") or "").strip()]
         undated = [it for it in filtered if not str(it.get("due_or_start") or "").strip()]
         dated.sort(
             key=lambda it: (
                 str(it.get("due_or_start") or "").strip(),
                 str(it.get("chat_jid") or ""),
-            )
+            ),
+            reverse=(sort_norm == "date_desc"),
         )
         undated.sort(
             key=lambda it: (
@@ -2331,6 +2360,7 @@ class LayeredVaultReader:
         relevance: str | None = None,
         category: str | None = None,
         q: str | None = None,
+        sort: str = "default",
         limit: int = 300,
         preferred: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
@@ -2433,16 +2463,25 @@ class LayeredVaultReader:
             and (not cat_norm or it["category"].lower() == cat_norm)
         ]
 
+        sort_norm = _normalize_sort(sort, ("default", "date_desc", "date_asc"), "default")
         rel_rank = {rel: idx for idx, rel in enumerate(PROFILE_RELEVANCES)}
-        filtered.sort(
-            key=lambda it: (
-                rel_rank.get(it["relevance"], len(PROFILE_RELEVANCES)),
-                0 if it["last_post_ts"] is not None else 1,
-                -float(it["last_post_ts"]) if it["last_post_ts"] is not None else 0.0,
-                it["chat_name"].lower(),
-                it["chat_jid"],
+        if sort_norm == "default":
+            filtered.sort(
+                key=lambda it: (
+                    rel_rank.get(it["relevance"], len(PROFILE_RELEVANCES)),
+                    *_last_post_ts_key(it["last_post_ts"]),
+                    it["chat_name"].lower(),
+                    it["chat_jid"],
+                )
             )
-        )
+        else:
+            filtered.sort(
+                key=lambda it: (
+                    *_last_post_ts_key(it["last_post_ts"], asc=(sort_norm == "date_asc")),
+                    it["chat_name"].lower(),
+                    it["chat_jid"],
+                )
+            )
 
         total = len(filtered)
         items = filtered[:limit] if limit > 0 else filtered
@@ -2460,6 +2499,7 @@ class LayeredVaultReader:
         engine: str | None = None,
         kind: str | None = None,
         q: str | None = None,
+        sort: str = "default",
         limit: int = 200,
         preferred: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
@@ -2597,15 +2637,24 @@ class LayeredVaultReader:
             else pre_kind_items
         )
 
-        filtered.sort(
-            key=lambda it: (
-                0 if len(it["chats"]) >= 2 else 1,
-                0 if it["last_post_ts"] is not None else 1,
-                -float(it["last_post_ts"]) if it["last_post_ts"] is not None else 0.0,
-                it["name"].lower(),
-                it["topic_id"],
+        sort_norm = _normalize_sort(sort, ("default", "date_desc", "date_asc"), "default")
+        if sort_norm == "default":
+            filtered.sort(
+                key=lambda it: (
+                    0 if len(it["chats"]) >= 2 else 1,
+                    *_last_post_ts_key(it["last_post_ts"]),
+                    it["name"].lower(),
+                    it["topic_id"],
+                )
             )
-        )
+        else:
+            filtered.sort(
+                key=lambda it: (
+                    *_last_post_ts_key(it["last_post_ts"], asc=(sort_norm == "date_asc")),
+                    it["name"].lower(),
+                    it["topic_id"],
+                )
+            )
 
         total = len(filtered)
         items = filtered[:limit] if limit > 0 else filtered

@@ -2384,6 +2384,7 @@ def _make_handler(app: VaultApp):
             q = (qs.get("q", [""])[0] or "").strip() or None
             currency = (qs.get("currency", [""])[0] or "").strip() or None
             category = (qs.get("category", [""])[0] or "").strip() or None
+            sort = (qs.get("sort", [""])[0] or "").strip() or "date_desc"
             limit = self._parse_query_limit(qs, 200, 500)
             with LayeredVaultReader(vdir, odir) as reader:
                 payload = reader.list_receipts(
@@ -2393,6 +2394,7 @@ def _make_handler(app: VaultApp):
                     q=q,
                     currency=currency,
                     category=category,
+                    sort=sort,
                     limit=limit,
                 )
             self._send_json(payload)
@@ -2418,6 +2420,7 @@ def _make_handler(app: VaultApp):
             topic_id = (qs.get("topic_id", [""])[0] or "").strip() or None
             window_key = (qs.get("window_key", [""])[0] or "").strip() or None
             q = (qs.get("q", [""])[0] or "").strip() or None
+            sort = (qs.get("sort", [""])[0] or "").strip() or "date_asc"
             limit = self._parse_query_limit(qs, 200, 500)
             with LayeredVaultReader(vdir, odir) as reader:
                 payload = reader.list_actions(
@@ -2426,6 +2429,7 @@ def _make_handler(app: VaultApp):
                     topic_id=topic_id,
                     window_key=window_key,
                     q=q,
+                    sort=sort,
                     limit=limit,
                 )
             self._send_json(payload)
@@ -2470,12 +2474,14 @@ def _make_handler(app: VaultApp):
             kind = (qs.get("kind", [""])[0] or "").strip() or None
             q = (qs.get("q", [""])[0] or "").strip() or None
             engine = (qs.get("engine", [""])[0] or "").strip() or None
+            sort = (qs.get("sort", [""])[0] or "").strip() or "default"
             limit = self._parse_query_limit(qs, 200, 500)
             with LayeredVaultReader(vdir, odir) as reader:
                 payload = reader.list_topics(
                     engine=engine,
                     kind=kind,
                     q=q,
+                    sort=sort,
                     limit=limit,
                 )
             self._send_json(payload)
@@ -2520,6 +2526,7 @@ def _make_handler(app: VaultApp):
             category = (qs.get("category", [""])[0] or "").strip() or None
             q = (qs.get("q", [""])[0] or "").strip() or None
             engine = (qs.get("engine", [""])[0] or "").strip() or None
+            sort = (qs.get("sort", [""])[0] or "").strip() or "default"
             limit = self._parse_query_limit(qs, 300, 500)
             with LayeredVaultReader(vdir, odir) as reader:
                 payload = reader.list_chat_profiles(
@@ -2527,6 +2534,7 @@ def _make_handler(app: VaultApp):
                     relevance=relevance,
                     category=category,
                     q=q,
+                    sort=sort,
                     limit=limit,
                 )
             self._send_json(payload)

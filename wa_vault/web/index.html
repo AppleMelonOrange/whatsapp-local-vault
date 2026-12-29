@@ -566,6 +566,10 @@
             <select id="receipts-currency-filter" class="compact-select">
               <option value="">All currencies</option>
             </select>
+            <select id="receipts-sort" class="compact-select">
+              <option value="date_desc">Date: Newest first</option>
+              <option value="date_asc">Date: Oldest first</option>
+            </select>
           </div>
 
           <div id="receipts-list"></div>
@@ -622,6 +626,10 @@
             </select>
             <select id="actions-topic-filter" class="compact-select">
               <option value="">All topics</option>
+            </select>
+            <select id="actions-sort" class="compact-select">
+              <option value="date_asc">Date: Oldest / Soonest</option>
+              <option value="date_desc">Date: Newest / Latest</option>
             </select>
           </div>
 
@@ -684,6 +692,11 @@
 
             <div class="toolbar">
               <input id="topics-search" type="search" class="compact-input flex-1" placeholder="Search topics, entities, summaries, chats...">
+              <select id="topics-sort" class="compact-select">
+                <option value="default">Sort: Multi-chat first</option>
+                <option value="date_desc">Date: Newest first</option>
+                <option value="date_asc">Date: Oldest first</option>
+              </select>
             </div>
 
             <div id="topics-list"></div>
@@ -733,6 +746,11 @@
                 <option value="finance_admin">Finance &amp; Admin</option>
                 <option value="community_banter">Community Banter</option>
                 <option value="broadcast_info">Broadcast &amp; Info</option>
+              </select>
+              <select id="profiles-sort" class="compact-select">
+                <option value="default">Sort: Relevance</option>
+                <option value="date_desc">Date: Newest first</option>
+                <option value="date_asc">Date: Oldest first</option>
               </select>
             </div>
 
