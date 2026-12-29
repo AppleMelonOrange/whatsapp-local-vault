@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import plistlib
@@ -12,6 +13,7 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from wa_vault.crypto import chmod_private
 
@@ -20,6 +22,8 @@ _BIND_MODE_TO_HOST = {
     "local": "127.0.0.1",
     "network": "0.0.0.0",
 }
+AI_PROVIDERS: tuple[str, ...] = ("apple-fm-26", "mlx-local", "openai-compatible")
+DEFAULT_REMINDERS_SHORTCUT = "Add WhatsApp Reminder"
 
 
 def default_settings_path() -> Path:
@@ -98,8 +102,55 @@ def _validate_reminder_days(value: int) -> int:
     return value
 
 
+def is_loopback_url(url: str) -> bool:
+    """Return True iff url is an http/https URL whose hostname resolves to loopback."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_ai_provider(value: Any) -> str:
+    if not isinstance(value, str) or value not in AI_PROVIDERS:
+        raise ValueError(f"ai_provider must be one of {AI_PROVIDERS}; got {value!r}")
+    return value
+
+
+def _validate_ai_base_url(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"ai_base_url must be a string; got {type(value).__name__}")
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"ai_base_url must be empty or an http/https URL with host; got {value!r}")
+    return cleaned
+
+
+def _validate_bool(name: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean; got {value!r}")
+    return value
+
+
+def _validate_shortcut_name(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("reminders_shortcut_name must be a non-empty string.")
+    return value.strip()
+
+
 class AppSettings:
-    """Thread-safe persistent desktop settings (bind mode, port, launch, sync, maintenance)."""
+    """Thread-safe persistent desktop settings (bind mode, port, launch, sync, maintenance, AI)."""
 
     def __init__(self, settings_path: Path | None = None) -> None:
         self.settings_path = settings_path
@@ -109,6 +160,12 @@ class AppSettings:
         self.open_browser_on_launch: bool = True
         self.desktop_auto_sync: bool = False
         self.backup_reminder_days: int = 14
+        self.ai_provider: str = "apple-fm-26"
+        self.ai_base_url: str = ""
+        self.ai_model: str = ""
+        self.ai_allow_cloud: bool = False
+        self.ai_api_key: str = ""
+        self.reminders_shortcut_name: str = DEFAULT_REMINDERS_SHORTCUT
         self._load()
 
     def _load(self) -> None:
@@ -132,6 +189,21 @@ class AppSettings:
         raw_days = raw.get("backup_reminder_days")
         if isinstance(raw_days, int) and not isinstance(raw_days, bool) and 0 <= raw_days <= 365:
             self.backup_reminder_days = raw_days
+        if isinstance(raw.get("ai_provider"), str) and raw["ai_provider"] in AI_PROVIDERS:
+            self.ai_provider = raw["ai_provider"]
+        if isinstance(raw.get("ai_base_url"), str):
+            try:
+                self.ai_base_url = _validate_ai_base_url(raw["ai_base_url"])
+            except ValueError:
+                pass
+        if isinstance(raw.get("ai_model"), str):
+            self.ai_model = raw["ai_model"].strip()
+        if isinstance(raw.get("ai_allow_cloud"), bool):
+            self.ai_allow_cloud = raw["ai_allow_cloud"]
+        if isinstance(raw.get("ai_api_key"), str):
+            self.ai_api_key = raw["ai_api_key"].strip()
+        if isinstance(raw.get("reminders_shortcut_name"), str) and raw["reminders_shortcut_name"].strip():
+            self.reminders_shortcut_name = raw["reminders_shortcut_name"].strip()
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -164,7 +236,21 @@ class AppSettings:
                 "open_browser_on_launch": self.open_browser_on_launch,
                 "desktop_auto_sync": self.desktop_auto_sync,
                 "backup_reminder_days": self.backup_reminder_days,
+                "ai_provider": self.ai_provider,
+                "ai_base_url": self.ai_base_url,
+                "ai_model": self.ai_model,
+                "ai_allow_cloud": self.ai_allow_cloud,
+                "ai_api_key": self.ai_api_key,
+                "reminders_shortcut_name": self.reminders_shortcut_name,
             }
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Return HTTP-safe settings dict with ai_api_key masked as ai_api_key_set."""
+        with self._lock:
+            data = self.to_dict()
+            api_key = data.pop("ai_api_key", "")
+            data["ai_api_key_set"] = bool(api_key)
+            return data
 
     def update(
         self,
@@ -174,6 +260,12 @@ class AppSettings:
         open_browser_on_launch: bool | None = None,
         desktop_auto_sync: bool | None = None,
         backup_reminder_days: int | None = None,
+        ai_provider: str | None = None,
+        ai_base_url: str | None = None,
+        ai_model: str | None = None,
+        ai_allow_cloud: bool | None = None,
+        ai_api_key: str | None = None,
+        reminders_shortcut_name: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             new_bind_mode = (
@@ -181,12 +273,12 @@ class AppSettings:
             )
             new_port = _validate_port(port) if port is not None else self.port
             new_open = (
-                bool(open_browser_on_launch)
+                _validate_bool("open_browser_on_launch", open_browser_on_launch)
                 if open_browser_on_launch is not None
                 else self.open_browser_on_launch
             )
             new_auto_sync = (
-                bool(desktop_auto_sync)
+                _validate_bool("desktop_auto_sync", desktop_auto_sync)
                 if desktop_auto_sync is not None
                 else self.desktop_auto_sync
             )
@@ -195,10 +287,45 @@ class AppSettings:
                 if backup_reminder_days is not None
                 else self.backup_reminder_days
             )
+            new_provider = (
+                _validate_ai_provider(ai_provider) if ai_provider is not None else self.ai_provider
+            )
+            new_base_url = (
+                _validate_ai_base_url(ai_base_url) if ai_base_url is not None else self.ai_base_url
+            )
+            if ai_model is not None:
+                if not isinstance(ai_model, str):
+                    raise ValueError(f"ai_model must be a string; got {type(ai_model).__name__}")
+                new_model = ai_model.strip()
+            else:
+                new_model = self.ai_model
+            new_allow_cloud = (
+                _validate_bool("ai_allow_cloud", ai_allow_cloud)
+                if ai_allow_cloud is not None
+                else self.ai_allow_cloud
+            )
+            if ai_api_key is not None:
+                if not isinstance(ai_api_key, str):
+                    raise ValueError(f"ai_api_key must be a string; got {type(ai_api_key).__name__}")
+                new_api_key = ai_api_key.strip()
+            else:
+                new_api_key = self.ai_api_key
+            new_shortcut = (
+                _validate_shortcut_name(reminders_shortcut_name)
+                if reminders_shortcut_name is not None
+                else self.reminders_shortcut_name
+            )
+
             self.bind_mode = new_bind_mode
             self.port = new_port
             self.open_browser_on_launch = new_open
             self.desktop_auto_sync = new_auto_sync
             self.backup_reminder_days = new_reminder_days
+            self.ai_provider = new_provider
+            self.ai_base_url = new_base_url
+            self.ai_model = new_model
+            self.ai_allow_cloud = new_allow_cloud
+            self.ai_api_key = new_api_key
+            self.reminders_shortcut_name = new_shortcut
             self._save()
             return self.to_dict()

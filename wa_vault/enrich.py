@@ -59,6 +59,18 @@ TOPIC_KINDS: tuple[str, ...] = (
     "social",
     "other",
 )
+ANNOTATION_TARGET_TYPES: tuple[str, ...] = (
+    "message",
+    "media",
+    "chat",
+    "receipt",
+    "action",
+    "minutes",
+    "topic",
+    "briefing",
+    "profile",
+)
+ANNOTATION_KINDS: tuple[str, ...] = ("context", "correction", "comment")
 
 _TOPIC_NAME_STOP_WORDS: frozenset[str] = frozenset(
     {
@@ -391,6 +403,49 @@ CREATE TRIGGER IF NOT EXISTS topic_briefings_au AFTER UPDATE ON topic_briefings 
     INSERT INTO topic_briefings_fts(rowid, text)
     VALUES (new.rowid, COALESCE(new.text, ''));
 END;
+
+CREATE TABLE IF NOT EXISTS user_annotations (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_type TEXT NOT NULL,
+    target_key  TEXT NOT NULL,
+    chat_jid    TEXT,
+    kind        TEXT NOT NULL DEFAULT 'context',
+    note_text   TEXT NOT NULL,
+    tags_json   TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_annot_target
+    ON user_annotations (target_type, target_key);
+
+CREATE INDEX IF NOT EXISTS idx_user_annot_chat
+    ON user_annotations (chat_jid);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS user_annotations_fts USING fts5(
+    note_text,
+    tags_json,
+    content='user_annotations',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS user_annotations_ai AFTER INSERT ON user_annotations BEGIN
+    INSERT INTO user_annotations_fts(rowid, note_text, tags_json)
+    VALUES (new.rowid, COALESCE(new.note_text, ''), COALESCE(new.tags_json, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS user_annotations_ad AFTER DELETE ON user_annotations BEGIN
+    INSERT INTO user_annotations_fts(user_annotations_fts, rowid, note_text, tags_json)
+    VALUES ('delete', old.rowid, COALESCE(old.note_text, ''), COALESCE(old.tags_json, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS user_annotations_au AFTER UPDATE ON user_annotations BEGIN
+    INSERT INTO user_annotations_fts(user_annotations_fts, rowid, note_text, tags_json)
+    VALUES ('delete', old.rowid, COALESCE(old.note_text, ''), COALESCE(old.tags_json, ''));
+    INSERT INTO user_annotations_fts(rowid, note_text, tags_json)
+    VALUES (new.rowid, COALESCE(new.note_text, ''), COALESCE(new.tags_json, ''));
+END;
 """
 
 
@@ -459,6 +514,282 @@ def has_topic_briefings_table(conn: sqlite3.Connection) -> bool:
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topic_briefings'"
     ).fetchone()
     return row is not None
+
+
+def has_user_annotations_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_annotations'"
+    ).fetchone()
+    return row is not None
+
+
+def canonical_target_key(target_type: str, target_key: str) -> str:
+    """Validate annotation target_type and return normalized non-empty target_key."""
+    tt = str(target_type or "").strip()
+    if tt not in ANNOTATION_TARGET_TYPES:
+        raise ValueError(
+            f"target_type must be one of {ANNOTATION_TARGET_TYPES}; got {target_type!r}"
+        )
+    tk = str(target_key or "").strip()
+    if not tk:
+        raise ValueError("target_key must be a non-empty string.")
+    return tk
+
+
+def _validate_annotation_kind(kind: str) -> str:
+    k = str(kind or "").strip()
+    if k not in ANNOTATION_KINDS:
+        raise ValueError(f"kind must be one of {ANNOTATION_KINDS}; got {kind!r}")
+    return k
+
+
+def _normalize_annotation_tags(tags: list[str] | None) -> list[str]:
+    if tags is None:
+        return []
+    if not isinstance(tags, list):
+        raise ValueError("tags must be a list of strings.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        val = str(raw or "").strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+    return out
+
+
+def _annotation_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    tags_raw = row["tags_json"]
+    tags: list[str] = []
+    if isinstance(tags_raw, str) and tags_raw.strip():
+        try:
+            parsed = json.loads(tags_raw)
+            if isinstance(parsed, list):
+                tags = [str(t) for t in parsed if str(t).strip()]
+        except json.JSONDecodeError:
+            tags = []
+    return {
+        "id": int(row["id"]),
+        "target_type": str(row["target_type"]),
+        "target_key": str(row["target_key"]),
+        "chat_jid": row["chat_jid"],
+        "kind": str(row["kind"]),
+        "note_text": str(row["note_text"]),
+        "tags": tags,
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def list_user_annotations(
+    vault_dir: Path,
+    *,
+    target_type: str | None = None,
+    target_key: str | None = None,
+    chat_jid: str | None = None,
+    q: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Read-only query for user annotations; never creates enrich.sqlite on reads."""
+    if target_type is not None:
+        tt = str(target_type).strip()
+        if tt not in ANNOTATION_TARGET_TYPES:
+            raise ValueError(
+                f"target_type must be one of {ANNOTATION_TARGET_TYPES}; got {target_type!r}"
+            )
+    else:
+        tt = None
+    tk = str(target_key).strip() if target_key is not None and str(target_key).strip() else None
+    cj = str(chat_jid).strip() if chat_jid is not None and str(chat_jid).strip() else None
+    q_str = str(q or "").strip()
+    lim = max(1, min(int(limit or 100), 1000))
+
+    if not has_enrich_db(vault_dir):
+        return []
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        if not has_user_annotations_table(conn):
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        join_fts = False
+        if tt is not None:
+            clauses.append("a.target_type = ?")
+            params.append(tt)
+        if tk is not None:
+            clauses.append("a.target_key = ?")
+            params.append(tk)
+        if cj is not None:
+            clauses.append("a.chat_jid = ?")
+            params.append(cj)
+        if q_str:
+            tokens = [tok for tok in q_str.split() if tok]
+            if tokens and all(len(tok) >= 3 for tok in tokens):
+                join_fts = True
+                fts_query = " ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)
+                clauses.append("user_annotations_fts MATCH ?")
+                params.append(fts_query)
+            else:
+                for tok in tokens:
+                    like = f"%{tok.lower()}%"
+                    clauses.append(
+                        "(LOWER(a.note_text) LIKE ? OR LOWER(COALESCE(a.tags_json, '')) LIKE ?)"
+                    )
+                    params.extend([like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        from_sql = (
+            "FROM user_annotations_fts f JOIN user_annotations a ON a.id = f.rowid"
+            if join_fts
+            else "FROM user_annotations a"
+        )
+        rows = conn.execute(
+            f"""
+            SELECT a.id, a.target_type, a.target_key, a.chat_jid, a.kind,
+                   a.note_text, a.tags_json, a.created_at, a.updated_at
+            {from_sql}
+            {where_sql}
+            ORDER BY a.updated_at DESC, a.id DESC
+            LIMIT ?
+            """,
+            (*params, lim),
+        ).fetchall()
+        return [_annotation_row_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def create_user_annotation(
+    vault_dir: Path,
+    *,
+    target_type: str,
+    target_key: str,
+    note_text: str,
+    chat_jid: str | None = None,
+    kind: str = "context",
+    tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create a user annotation in enrich.sqlite (init DB if needed) with 0600 permissions."""
+    tt = str(target_type or "").strip()
+    tk = canonical_target_key(tt, target_key)
+    k = _validate_annotation_kind(kind)
+    body = str(note_text or "").strip()
+    if not body:
+        raise ValueError("note_text must be non-empty.")
+    clean_tags = _normalize_annotation_tags(tags)
+    tags_json = json.dumps(clean_tags, ensure_ascii=False)
+    cj = str(chat_jid).strip() if chat_jid is not None and str(chat_jid).strip() else None
+    if cj is None and tt in ("chat", "profile"):
+        cj = tk
+
+    db_path = init_enrich_db(vault_dir)
+    now = _now_iso()
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO user_annotations
+                (target_type, target_key, chat_jid, kind, note_text, tags_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tt, tk, cj, k, body, tags_json, now, now),
+        )
+        conn.commit()
+        row = conn.execute(
+            """
+            SELECT id, target_type, target_key, chat_jid, kind, note_text, tags_json, created_at, updated_at
+            FROM user_annotations
+            WHERE id = ?
+            """,
+            (int(cur.lastrowid),),
+        ).fetchone()
+        assert row is not None
+        out = _annotation_row_to_dict(row)
+    finally:
+        conn.close()
+    chmod_private(db_path)
+    return out
+
+
+def update_user_annotation(
+    vault_dir: Path,
+    annot_id: int,
+    *,
+    note_text: str | None = None,
+    kind: str | None = None,
+    tags: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Update supplied fields of an annotation; returns updated dict or None if missing."""
+    if not has_enrich_db(vault_dir):
+        return None
+    db_path = enrich_db_path(vault_dir)
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        if not has_user_annotations_table(conn):
+            return None
+        existing = conn.execute(
+            "SELECT id FROM user_annotations WHERE id = ?",
+            (int(annot_id),),
+        ).fetchone()
+        if existing is None:
+            return None
+
+        sets: list[str] = []
+        params: list[Any] = []
+        if note_text is not None:
+            body = str(note_text).strip()
+            if not body:
+                raise ValueError("note_text must be non-empty.")
+            sets.append("note_text = ?")
+            params.append(body)
+        if kind is not None:
+            sets.append("kind = ?")
+            params.append(_validate_annotation_kind(kind))
+        if tags is not None:
+            sets.append("tags_json = ?")
+            params.append(json.dumps(_normalize_annotation_tags(tags), ensure_ascii=False))
+
+        if sets:
+            sets.append("updated_at = ?")
+            params.append(_now_iso())
+            params.append(int(annot_id))
+            conn.execute(
+                f"UPDATE user_annotations SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            conn.commit()
+
+        row = conn.execute(
+            """
+            SELECT id, target_type, target_key, chat_jid, kind, note_text, tags_json, created_at, updated_at
+            FROM user_annotations
+            WHERE id = ?
+            """,
+            (int(annot_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        out = _annotation_row_to_dict(row)
+    finally:
+        conn.close()
+    chmod_private(db_path)
+    return out
+
+
+def delete_user_annotation(vault_dir: Path, annot_id: int) -> bool:
+    """Delete an annotation by id; returns True if deleted, False if missing or no DB."""
+    if not has_enrich_db(vault_dir):
+        return False
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        if not has_user_annotations_table(conn):
+            return False
+        cur = conn.execute("DELETE FROM user_annotations WHERE id = ?", (int(annot_id),))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
 
 
 def _normalize_enrichment_fields(

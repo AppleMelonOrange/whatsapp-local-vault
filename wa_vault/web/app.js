@@ -1444,7 +1444,7 @@
             ${quoteHtml}
             ${bodyHtml}
             ${enrichHtml}
-            <div class="msg-meta">${star}${fmtTime(m.sent_ts)} ${ticks}</div>
+            <div class="msg-meta">${star}${fmtTime(m.sent_ts)} ${ticks}<button type="button" class="msg-ai-btn" data-msg-ai="${escapeHtml(m.stanza_id)}" title="Ask AI &amp; Notes" aria-label="Ask AI for this message">AI</button></div>
             ${reactionsHtml}
           </div>
         </div>
@@ -2345,11 +2345,25 @@
       : `<div class="minutes-toolbar"><span class="badge-chat">Window: ${escapeHtml(activeWinKey)}</span></div>`;
 
     const sectionsHtml = [];
+    const minutesAiPayloads = [];
+    const pushMinutesPayload = (entry) => {
+      const idx = minutesAiPayloads.length;
+      minutesAiPayloads.push({
+        target_type: "minutes",
+        target_key: `${reqJid}|${activeWinKey}`,
+        label: `Minutes: ${state.activeChat?.display_name || reqJid} (${activeWinKey})`,
+        chat_jid: reqJid,
+        window_key: activeWinKey,
+        structured_item: entry || null,
+      });
+      return idx;
+    };
 
     // Minutes section
     const minPick = pickEntry("minutes");
     if (minPick.entry) {
       const d = minPick.entry;
+      const aiIdx = pushMinutesPayload(d);
       const title = d.title ? `<div class="minutes-title">${escapeHtml(d.title)}</div>` : "";
       const summary = (d.summary || (!d.title && !d.key_points && d.text))
         ? `<div class="minutes-summary">${escapeHtml(d.summary || d.text || "")}</div>`
@@ -2363,7 +2377,10 @@
         <section class="minutes-section">
           <div class="minutes-section-head">
             <span class="minutes-section-title">Minutes</span>
-            ${renderTaskEngineTabsHtml("minutes", minPick.entries, minPick.engine)}
+            <div class="minutes-section-tools">
+              ${renderTaskEngineTabsHtml("minutes", minPick.entries, minPick.engine)}
+              <button type="button" class="card-ai-btn" data-ai-minutes-idx="${aiIdx}" title="Ask AI &amp; Notes">AI</button>
+            </div>
           </div>
           ${title}${summary}${bullets}
           ${renderSourceChipsHtml(d.source_stanza_ids || d.stanza_ids || d.stanza_id)}
@@ -2375,6 +2392,7 @@
     const actPick = pickEntry("actions");
     if (actPick.entry) {
       const d = actPick.entry;
+      const aiIdx = pushMinutesPayload(d);
       const rawItems = Array.isArray(d.items) ? d.items : (Array.isArray(d.actions) ? d.actions : (d.title ? [d] : []));
       const cardsHtml = rawItems.length
         ? `<div class="drawer-list">${rawItems.map((it) => {
@@ -2402,7 +2420,10 @@
         <section class="minutes-section">
           <div class="minutes-section-head">
             <span class="minutes-section-title">Actions</span>
-            ${renderTaskEngineTabsHtml("actions", actPick.entries, actPick.engine)}
+            <div class="minutes-section-tools">
+              ${renderTaskEngineTabsHtml("actions", actPick.entries, actPick.engine)}
+              <button type="button" class="card-ai-btn" data-ai-minutes-idx="${aiIdx}" title="Ask AI &amp; Notes">AI</button>
+            </div>
           </div>
           ${cardsHtml}
         </section>
@@ -2413,6 +2434,7 @@
     const recPick = pickEntry("receipt");
     if (recPick.entry) {
       const d = recPick.entry;
+      const aiIdx = pushMinutesPayload(d);
       const rawItems = Array.isArray(d.items) ? d.items : (Array.isArray(d.receipts) ? d.receipts : (d.merchant || d.amount !== undefined || d.total !== undefined ? [d] : []));
       const cardsHtml = rawItems.length
         ? `<div class="drawer-list">${rawItems.map((it) => {
@@ -2438,7 +2460,10 @@
         <section class="minutes-section">
           <div class="minutes-section-head">
             <span class="minutes-section-title">Receipts</span>
-            ${renderTaskEngineTabsHtml("receipt", recPick.entries, recPick.engine)}
+            <div class="minutes-section-tools">
+              ${renderTaskEngineTabsHtml("receipt", recPick.entries, recPick.engine)}
+              <button type="button" class="card-ai-btn" data-ai-minutes-idx="${aiIdx}" title="Ask AI &amp; Notes">AI</button>
+            </div>
           </div>
           ${cardsHtml}
         </section>
@@ -2446,6 +2471,8 @@
     }
 
     body.innerHTML = windowSelectorHtml + sectionsHtml.join("");
+
+    wireAiButtons(body, "aiMinutesIdx", minutesAiPayloads, (p) => p);
 
     const winSel = body.querySelector("#minutes-window-select");
     if (winSel) {
@@ -4679,6 +4706,96 @@
     selectEl.value = prev && byId.has(prev) ? prev : "";
   }
 
+  function buildMessageAiTarget(m) {
+    if (!m || !state.activeChatJid || !m.stanza_id) return null;
+    return {
+      target_type: "message",
+      target_key: `${state.activeChatJid}:${m.stanza_id}`,
+      label: `Message in ${state.activeChat?.display_name || state.activeChatJid}`,
+      chat_jid: state.activeChatJid,
+      stanza_id: m.stanza_id,
+      sha256: m.media_sha256 || null,
+      structured_item: m,
+    };
+  }
+
+  function buildChatAiTarget(jid, nameHint) {
+    if (!jid) return null;
+    const chatObj = state.allChats.find((c) => c.chat_jid === jid)
+      || state.chats.find((c) => c.chat_jid === jid)
+      || (state.activeChatJid === jid ? state.activeChat : null);
+    const label = (chatObj && chatObj.display_name) || nameHint || jid;
+    return {
+      target_type: "chat",
+      target_key: `${jid}`,
+      label: `Chat: ${label}`,
+      chat_jid: jid,
+      structured_item: chatObj || null,
+    };
+  }
+
+  function buildReceiptAiTarget(it) {
+    if (!it) return null;
+    return {
+      target_type: "receipt",
+      target_key: `${it.chat_jid || ""}|${it.window_key || ""}|${it.stanza_id || ""}|${it.merchant || ""}`,
+      label: `Receipt: ${it.merchant || it.title || "Receipt"}`,
+      chat_jid: it.chat_jid || null,
+      stanza_id: it.stanza_id || null,
+      window_key: it.window_key || null,
+      sha256: it.media_sha256 || null,
+      structured_item: it,
+    };
+  }
+
+  function buildActionAiTarget(it) {
+    if (!it) return null;
+    return {
+      target_type: "action",
+      target_key: `${it.chat_jid || ""}|${it.window_key || ""}|${it.stanza_id || ""}|${it.title || ""}`,
+      label: `Action: ${it.title || it.summary || "Action"}`,
+      chat_jid: it.chat_jid || null,
+      stanza_id: it.stanza_id || null,
+      window_key: it.window_key || null,
+      structured_item: it,
+    };
+  }
+
+  function buildTopicAiTarget(t) {
+    if (!t || !t.topic_id) return null;
+    return {
+      target_type: "topic",
+      target_key: `${t.topic_id}`,
+      label: `Topic: ${t.name || t.topic_id}`,
+      structured_item: t,
+    };
+  }
+
+  function buildProfileAiTarget(item) {
+    if (!item || !item.chat_jid) return null;
+    return {
+      target_type: "profile",
+      target_key: `${item.chat_jid}`,
+      label: `Profile: ${item.chat_name || item.display_name || item.chat_jid}`,
+      chat_jid: item.chat_jid,
+      structured_item: item,
+    };
+  }
+
+  function wireAiButtons(rootEl, datasetKey, items, buildTarget) {
+    if (!rootEl || !window.ContextualAI) return;
+    const kebab = datasetKey.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+    rootEl.querySelectorAll(`[data-${kebab}]`).forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const idx = Number(btn.dataset[datasetKey]);
+        const item = Array.isArray(items) ? items[idx] : null;
+        const target = buildTarget(item);
+        if (target) window.ContextualAI.open(target);
+      });
+    });
+  }
+
   function renderReceiptCardHtml(it, opts = {}) {
     const showTopicChips = opts.showTopicChips !== false;
     const chatNameByJid = opts.chatNameByJid instanceof Map ? opts.chatNameByJid : null;
@@ -4693,6 +4810,9 @@
     const summary = it.summary || it.notes || it.text || "";
     const payer = String(it.payer || "").trim();
     const topicChipsHtml = showTopicChips ? renderItemTopicChipsHtml(it) : "";
+    const aiBtnHtml = typeof opts.aiIdx === "number"
+      ? `<button type="button" class="card-ai-btn" data-ai-receipt-idx="${opts.aiIdx}" title="Ask AI &amp; Notes">AI</button>`
+      : "";
     return `
       <article class="receipt-card">
         <div class="receipt-card-body">
@@ -4713,7 +4833,10 @@
         </div>
         <div class="receipt-card-foot">
           <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
-          ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+          <div class="card-foot-actions">
+            ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+            ${aiBtnHtml}
+          </div>
         </div>
       </article>
     `;
@@ -4726,6 +4849,23 @@
     const chatLabel = it.chat_name || (chatNameByJid && it.chat_jid ? chatNameByJid.get(it.chat_jid) : "") || it.chat_jid || "Chat";
     const notes = it.notes || it.summary || "";
     const topicChipsHtml = showTopicChips ? renderItemTopicChipsHtml(it) : "";
+    const icsUrl = km.key === "event" && window.ContextualAI
+      ? window.ContextualAI.buildIcsUrl({
+          title: it.title || it.summary,
+          start: it.due_or_start,
+          end: it.end,
+          all_day: it.all_day,
+          location: it.location,
+          notes,
+          uid_seed: `action:${it.chat_jid || ""}|${it.window_key || ""}|${it.stanza_id || ""}|${it.title || ""}`,
+        })
+      : "";
+    const calLinkHtml = icsUrl
+      ? `<a class="link-btn" href="${escapeHtml(icsUrl)}">Add to Calendar</a>`
+      : "";
+    const aiBtnHtml = typeof opts.aiIdx === "number"
+      ? `<button type="button" class="card-ai-btn" data-ai-action-idx="${opts.aiIdx}" title="Ask AI &amp; Notes">AI</button>`
+      : "";
     return `
       <article class="action-card">
         <div class="action-card-top">
@@ -4745,7 +4885,11 @@
         ${topicChipsHtml}
         <div class="action-card-foot">
           <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
-          ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+          <div class="card-foot-actions">
+            ${calLinkHtml}
+            ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+            ${aiBtnHtml}
+          </div>
         </div>
       </article>
     `;
@@ -4827,11 +4971,12 @@
       return;
     }
 
-    listEl.innerHTML = `<div class="domain-card-grid">${items.map((it) => renderReceiptCardHtml(it)).join("")}</div>`;
+    listEl.innerHTML = `<div class="domain-card-grid">${items.map((it, idx) => renderReceiptCardHtml(it, { aiIdx: idx })).join("")}</div>`;
 
     wireOpenChatButtons(listEl);
     wireOpenTopicButtons(listEl);
     wireReceiptLightbox(listEl);
+    wireAiButtons(listEl, "aiReceiptIdx", items, buildReceiptAiTarget);
   }
 
   async function loadReceiptsView() {
@@ -4935,9 +5080,14 @@
       return state.actionsSort === "date_desc" ? b.localeCompare(a) : a.localeCompare(b);
     });
 
+    const cardItems = [];
     listEl.innerHTML = `<div class="agenda-list">${sortedKeys.map((dayKey) => {
       const groupItems = groups.get(dayKey);
-      const cardsHtml = groupItems.map((it) => renderActionCardHtml(it)).join("");
+      const cardsHtml = groupItems.map((it) => {
+        const idx = cardItems.length;
+        cardItems.push(it);
+        return renderActionCardHtml(it, { aiIdx: idx });
+      }).join("");
       return `
         <section class="agenda-group">
           <div class="agenda-date-header">
@@ -4951,6 +5101,7 @@
 
     wireOpenChatButtons(listEl);
     wireOpenTopicButtons(listEl);
+    wireAiButtons(listEl, "aiActionIdx", cardItems, buildActionAiTarget);
   }
 
   async function loadActionsView() {
@@ -5141,7 +5292,7 @@
       return;
     }
 
-    listEl.innerHTML = `<div class="topics-card-grid">${items.map((t) => {
+    listEl.innerHTML = `<div class="topics-card-grid">${items.map((t, idx) => {
       const tid = String(t.topic_id || "").trim();
       const kindKey = String(t.kind || "other").trim().toLowerCase();
       const kindLabel = formatTopicKindLabel(kindKey);
@@ -5183,6 +5334,7 @@
           ${tid ? `
             <div class="topic-card-foot">
               <button type="button" class="btn btn-sm btn-ghost" data-open-topic="${escapeHtml(tid)}">Open Workspace</button>
+              <button type="button" class="card-ai-btn" data-ai-topic-idx="${idx}" title="Ask AI &amp; Notes">AI</button>
             </div>
           ` : ""}
         </article>
@@ -5191,6 +5343,7 @@
 
     wireOpenChatButtons(listEl);
     wireOpenTopicButtons(listEl);
+    wireAiButtons(listEl, "aiTopicIdx", items, buildTopicAiTarget);
   }
 
   function extractBriefingSourceRefs(entry, chatNameByJid) {
@@ -5327,7 +5480,10 @@
       <section class="topic-detail-section card">
         <div class="topic-section-head">
           <h2>Cross-Chat Briefing</h2>
-          ${selectorHtml}
+          <div class="topic-section-tools">
+            ${selectorHtml}
+            <button type="button" class="card-ai-btn" data-ai-briefing-window="${escapeHtml(active._windowKey)}" title="Ask AI &amp; Notes">AI</button>
+          </div>
         </div>
         ${active.title ? `<div class="minutes-title">${escapeHtml(active.title)}</div>` : ""}
         ${summaryText ? `<div class="topic-briefing-summary">${escapeHtml(summaryText)}</div>` : ""}
@@ -5398,7 +5554,7 @@
           <span class="badge-chat">${actions.length.toLocaleString()}</span>
         </div>
         ${actions.length
-          ? `<div class="topic-detail-actions-grid">${actions.map((it) => renderActionCardHtml(it, { showTopicChips: false, chatNameByJid })).join("")}</div>`
+          ? `<div class="topic-detail-actions-grid">${actions.map((it, idx) => renderActionCardHtml(it, { showTopicChips: false, chatNameByJid, aiIdx: idx })).join("")}</div>`
           : `<div class="topic-section-empty muted small">No extracted actions or events linked to this topic yet.</div>`}
       </section>
     `;
@@ -5413,7 +5569,7 @@
           <span class="badge-chat">${receipts.length.toLocaleString()}</span>
         </div>
         ${receipts.length
-          ? `<div class="domain-card-grid">${receipts.map((it) => renderReceiptCardHtml(it, { showTopicChips: false, chatNameByJid })).join("")}</div>`
+          ? `<div class="domain-card-grid">${receipts.map((it, idx) => renderReceiptCardHtml(it, { showTopicChips: false, chatNameByJid, aiIdx: idx })).join("")}</div>`
           : `<div class="topic-section-empty muted small">No extracted receipts or payments linked to this topic yet.</div>`}
       </section>
     `;
@@ -5427,9 +5583,25 @@
         renderTopicDetailBody(state.activeTopicDetail, topicId);
       });
     }
+    const briefingAiBtn = bodyEl.querySelector("[data-ai-briefing-window]");
+    if (briefingAiBtn && window.ContextualAI) {
+      briefingAiBtn.addEventListener("click", () => {
+        const wk = briefingAiBtn.dataset.aiBriefingWindow || state.activeTopicBriefingWindow || "";
+        const matched = briefings.find((b, idx) => String(b.window_key || b.window || b.key || `window-${idx + 1}`) === wk) || briefings[0] || null;
+        window.ContextualAI.open({
+          target_type: "briefing",
+          target_key: `${topicId}|${wk}`,
+          label: `Briefing: ${title}${wk ? ` (${wk})` : ""}`,
+          window_key: wk || null,
+          structured_item: matched,
+        });
+      });
+    }
     wireCopyCommandButtons(bodyEl);
     wireOpenChatButtons(bodyEl);
     wireReceiptLightbox(bodyEl);
+    wireAiButtons(bodyEl, "aiActionIdx", actions, buildActionAiTarget);
+    wireAiButtons(bodyEl, "aiReceiptIdx", receipts, buildReceiptAiTarget);
   }
 
   async function openTopicDetail(topicId) {
@@ -5558,7 +5730,7 @@
       return;
     }
 
-    listEl.innerHTML = `<div class="topics-card-grid">${items.map((item) => {
+    listEl.innerHTML = `<div class="topics-card-grid">${items.map((item, idx) => {
       const chatName = item.chat_name || item.display_name || item.chat_jid || "Chat";
       const relMeta = relevanceBadgeMeta(item.relevance);
       const catLabel = formatProfileCategoryLabel(item.category);
@@ -5599,13 +5771,17 @@
           ${item.rationale ? `<div class="profile-rationale muted small">${escapeHtml(item.rationale)}</div>` : ""}
           <div class="profile-card-foot">
             <span class="muted small">${escapeHtml(item.chat_jid || "")}</span>
-            ${item.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(item.chat_jid)}">Open chat ↗</button>` : ""}
+            <div class="card-foot-actions">
+              ${item.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(item.chat_jid)}">Open chat ↗</button>` : ""}
+              ${item.chat_jid ? `<button type="button" class="card-ai-btn" data-ai-profile-idx="${idx}" title="Ask AI &amp; Notes">AI</button>` : ""}
+            </div>
           </div>
         </article>
       `;
     }).join("")}</div>`;
 
     wireOpenChatButtons(listEl);
+    wireAiButtons(listEl, "aiProfileIdx", items, buildProfileAiTarget);
     listEl.querySelectorAll("[data-jump-topic]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const topicId = (btn.dataset.topicId || "").trim();
@@ -5702,6 +5878,71 @@
       loadProfilesView();
     });
   });
+
+  // Contextual AI wiring (unified sheet + AI settings)
+  if (window.ContextualAI) {
+    window.ContextualAI.configure({
+      getVaultParam: () => vaultQueryParam("&"),
+      onJumpToMessage: (chatJid, stanzaId) => {
+        if (!chatJid) return;
+        if (state.view !== "chats") switchView("chats");
+        if (chatJid === state.activeChatJid && stanzaId) {
+          jumpToStanza(stanzaId);
+        } else {
+          openChat(chatJid, stanzaId ? { aroundStanzaId: stanzaId } : {});
+        }
+      },
+      showToast,
+    });
+
+    $("#conv-ai-btn").addEventListener("click", () => {
+      const target = buildChatAiTarget(state.activeChatJid);
+      if (target) window.ContextualAI.open(target);
+    });
+
+    $("#ai-settings-btn").addEventListener("click", () => {
+      window.ContextualAI.openSettings();
+    });
+
+    const msgListEl = $("#messages-list");
+    msgListEl.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-msg-ai]");
+      if (!btn) return;
+      ev.stopPropagation();
+      const sid = btn.dataset.msgAi;
+      const m = state.messages.find((x) => x.stanza_id === sid);
+      const target = buildMessageAiTarget(m);
+      if (target) window.ContextualAI.open(target);
+    });
+    msgListEl.addEventListener("contextmenu", (ev) => {
+      if (window.getSelection && String(window.getSelection()).trim()) return;
+      if (ev.target.closest("a, input, textarea, audio, video, button")) return;
+      const row = ev.target.closest(".msg-row[data-stanza]");
+      if (!row) return;
+      const m = state.messages.find((x) => x.stanza_id === row.dataset.stanza);
+      const target = buildMessageAiTarget(m);
+      if (!target) return;
+      ev.preventDefault();
+      window.ContextualAI.open(target);
+    });
+    window.ContextualAI.attachLongPress(msgListEl, ".msg-row[data-stanza]", (row) => {
+      const m = state.messages.find((x) => x.stanza_id === row.dataset.stanza);
+      return buildMessageAiTarget(m);
+    });
+
+    const chatListEl = $("#chat-list");
+    chatListEl.addEventListener("contextmenu", (ev) => {
+      const row = ev.target.closest(".chat-item[data-jid]");
+      if (!row) return;
+      const target = buildChatAiTarget(row.dataset.jid, row.querySelector(".chat-name")?.textContent || "");
+      if (!target) return;
+      ev.preventDefault();
+      window.ContextualAI.open(target);
+    });
+    window.ContextualAI.attachLongPress(chatListEl, ".chat-item[data-jid]", (row) => {
+      return buildChatAiTarget(row.dataset.jid, row.querySelector(".chat-name")?.textContent || "");
+    });
+  }
 
   // Initial boot
   (async () => {

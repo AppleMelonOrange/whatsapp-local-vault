@@ -57,6 +57,12 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
                     "open_browser_on_launch": False,
                     "desktop_auto_sync": False,
                     "backup_reminder_days": 14,
+                    "ai_provider": "apple-fm-26",
+                    "ai_base_url": "",
+                    "ai_model": "",
+                    "ai_allow_cloud": False,
+                    "ai_api_key": "",
+                    "reminders_shortcut_name": "Add WhatsApp Reminder",
                 },
             )
             self.assertEqual(s1.host(), "0.0.0.0")

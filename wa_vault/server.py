@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from wa_vault.calendar_export import build_ics_event
+from wa_vault.contextual_ai import resolve_target_context, run_contextual_action
 from wa_vault.crypto import (
     WrongPasswordError,
     chmod_private,
@@ -32,6 +34,12 @@ from wa_vault.desktop_sync import (
     DEFAULT_SYNC_INTERVAL_S,
     DesktopSyncManager,
     discover_whatsapp_desktop,
+)
+from wa_vault.enrich import (
+    create_user_annotation,
+    delete_user_annotation,
+    list_user_annotations,
+    update_user_annotation,
 )
 from wa_vault.identity import (
     IdentityResolver,
@@ -57,7 +65,7 @@ from wa_vault.layered import (
     has_vault_db,
     resolve_overlay_dir,
 )
-from wa_vault.settings import AppSettings
+from wa_vault.settings import AppSettings, is_loopback_url
 from wa_vault.locations import (
     LocationRegistry,
     MoveConflictError,
@@ -378,7 +386,7 @@ class VaultApp:
         overlay_dir: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self.settings = settings
+        self.settings = settings if settings is not None else AppSettings(None)
         self.overlay_dir = overlay_dir.expanduser().resolve() if overlay_dir is not None else None
         self.registry = LocationRegistry(
             registry_path=registry_path,
@@ -721,6 +729,14 @@ def _make_handler(app: VaultApp):
                 return self._handle_locations()
             if path == "/api/network":
                 return self._handle_network()
+            if path == "/api/settings":
+                return self._handle_settings_get()
+            if path == "/api/annotations":
+                return self._handle_annotations_list(qs)
+            if path == "/api/contextual-ai/context":
+                return self._handle_contextual_ai_context(qs)
+            if path == "/api/calendar/event.ics":
+                return self._handle_calendar_event_ics(qs)
             if path == "/api/locations/move/status":
                 return self._send_json(app.mover.status())
             if path == "/api/status":
@@ -833,6 +849,32 @@ def _make_handler(app: VaultApp):
                 return self._handle_desktop_sync_run(qs)
             if path == "/api/desktop-sync/config":
                 return self._handle_desktop_sync_config(qs)
+            if path == "/api/settings":
+                return self._handle_settings_post()
+            if path == "/api/annotations":
+                return self._handle_annotations_create(qs)
+            if path == "/api/contextual-ai/run":
+                return self._handle_contextual_ai_run(qs)
+            return self._send_json({"error": "Not found"}, 404)
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+
+            if path.startswith("/api/annotations/"):
+                raw_id = path[len("/api/annotations/") :].strip("/")
+                return self._handle_annotations_update(raw_id, qs)
+            return self._send_json({"error": "Not found"}, 404)
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+
+            if path.startswith("/api/annotations/"):
+                raw_id = path[len("/api/annotations/") :].strip("/")
+                return self._handle_annotations_delete(raw_id, qs)
             return self._send_json({"error": "Not found"}, 404)
 
         def _resolve_registered_target(self, body: dict[str, Any]) -> tuple[Path | None, bool]:
@@ -2646,6 +2688,253 @@ def _make_handler(app: VaultApp):
                     file_path = m4a
                     mime = "audio/mp4"
             return self._serve_file_with_range(file_path, mime)
+
+        def _handle_settings_get(self) -> None:
+            assert app.settings is not None
+            self._send_json(app.settings.to_public_dict())
+
+        def _handle_settings_post(self) -> None:
+            assert app.settings is not None
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            allowed_fields = (
+                "bind_mode",
+                "port",
+                "open_browser_on_launch",
+                "desktop_auto_sync",
+                "backup_reminder_days",
+                "ai_provider",
+                "ai_base_url",
+                "ai_model",
+                "ai_allow_cloud",
+                "reminders_shortcut_name",
+            )
+            updates: dict[str, Any] = {}
+            for key in allowed_fields:
+                if key in body and body[key] is not None:
+                    updates[key] = body[key]
+            if "ai_api_key" in body and body["ai_api_key"] is not None:
+                updates["ai_api_key"] = body["ai_api_key"]
+
+            try:
+                app.settings.update(**updates)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            self._send_json(app.settings.to_public_dict())
+
+        def _handle_annotations_list(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"annotations": []})
+            target_type = (qs.get("target_type", [""])[0] or "").strip() or None
+            target_key = (qs.get("target_key", [""])[0] or "").strip() or None
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            q = (qs.get("q", [""])[0] or "").strip() or None
+            limit = self._parse_query_limit(qs, 100, 500)
+            try:
+                rows = list_user_annotations(
+                    vdir,
+                    target_type=target_type,
+                    target_key=target_key,
+                    chat_jid=chat_jid,
+                    q=q,
+                    limit=limit,
+                )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            self._send_json({"annotations": rows})
+
+        def _handle_annotations_create(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+            try:
+                created = create_user_annotation(
+                    vdir,
+                    target_type=body.get("target_type") or "",
+                    target_key=body.get("target_key") or "",
+                    note_text=body.get("note_text") or "",
+                    chat_jid=body.get("chat_jid"),
+                    kind=body.get("kind") or "context",
+                    tags=body.get("tags"),
+                )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            self._send_json(created, status=201)
+
+        def _handle_annotations_update(self, raw_id: str, qs: dict[str, list[str]]) -> None:
+            try:
+                annot_id = int(raw_id)
+            except ValueError:
+                return self._send_json({"error": "Invalid annotation id."}, 400)
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+            try:
+                updated = update_user_annotation(
+                    vdir,
+                    annot_id,
+                    note_text=body.get("note_text") if "note_text" in body else None,
+                    kind=body.get("kind") if "kind" in body else None,
+                    tags=body.get("tags") if "tags" in body else None,
+                )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            if updated is None:
+                return self._send_json({"error": "Annotation not found."}, 404)
+            self._send_json(updated, status=200)
+
+        def _handle_annotations_delete(self, raw_id: str, qs: dict[str, list[str]]) -> None:
+            try:
+                annot_id = int(raw_id)
+            except ValueError:
+                return self._send_json({"error": "Invalid annotation id."}, 400)
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            deleted = delete_user_annotation(vdir, annot_id)
+            if not deleted:
+                return self._send_json({"error": "Annotation not found."}, 404)
+            self._send_json({"ok": True, "deleted": True, "id": annot_id}, status=200)
+
+        def _handle_contextual_ai_context(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            target_type = (qs.get("target_type", [""])[0] or "").strip()
+            target_key = (qs.get("target_key", [""])[0] or "").strip()
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            stanza_id = (qs.get("stanza_id", [""])[0] or "").strip() or None
+            window_key = (qs.get("window_key", [""])[0] or "").strip() or None
+            sha256 = (qs.get("sha256", [""])[0] or "").strip() or None
+            try:
+                with LayeredVaultReader(vdir, odir) as reader:
+                    ctx = resolve_target_context(
+                        reader,
+                        vdir,
+                        target_type=target_type,
+                        target_key=target_key,
+                        chat_jid=chat_jid,
+                        stanza_id=stanza_id,
+                        window_key=window_key,
+                        sha256=sha256,
+                    )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
+            assert app.settings is not None
+            s = app.settings
+            is_cloud = (
+                s.ai_provider == "openai-compatible"
+                and bool(str(s.ai_base_url or "").strip())
+                and not is_loopback_url(s.ai_base_url)
+            )
+            payload = dict(ctx)
+            payload["provider"] = {
+                "ai_provider": s.ai_provider,
+                "ai_model": s.ai_model,
+                "is_cloud": is_cloud,
+                "reminders_shortcut_name": s.reminders_shortcut_name,
+            }
+            self._send_json(payload)
+
+        def _handle_contextual_ai_run(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            assert app.settings is not None
+            try:
+                res = run_contextual_action(
+                    vdir,
+                    odir,
+                    app.settings,
+                    action=body.get("action") or "",
+                    target_type=body.get("target_type") or "",
+                    target_key=body.get("target_key") or "",
+                    prompt=body.get("prompt") or "",
+                    chat_jid=body.get("chat_jid"),
+                    stanza_id=body.get("stanza_id"),
+                    window_key=body.get("window_key"),
+                    sha256=body.get("sha256"),
+                )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            except PermissionError as exc:
+                return self._send_json({"error": str(exc)}, 403)
+            except Exception as exc:
+                msg = str(exc)
+                key = str(app.settings.ai_api_key or "").strip()
+                if key and key in msg:
+                    msg = msg.replace(key, "[REDACTED]")
+                return self._send_json({"error": msg}, 502)
+            self._send_json(res)
+
+        def _handle_calendar_event_ics(self, qs: dict[str, list[str]]) -> None:
+            title = (qs.get("title", [""])[0] or "").strip()
+            start = (qs.get("start", [""])[0] or "").strip() or None
+            end = (qs.get("end", [""])[0] or "").strip() or None
+            all_day_raw = (qs.get("all_day", [""])[0] or "").strip().lower()
+            all_day = all_day_raw in ("1", "true", "yes")
+            location = qs.get("location", [""])[0] or ""
+            description = qs.get("description", [""])[0] or ""
+            uid_seed = qs.get("uid_seed", [""])[0] or ""
+            try:
+                raw = build_ics_event(
+                    title=title,
+                    start=start,
+                    end=end,
+                    all_day=all_day,
+                    location=location,
+                    description=description,
+                    uid_seed=uid_seed,
+                )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/calendar; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="event.ics"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
 
     return Handler
 

@@ -1013,6 +1013,48 @@ def main() -> None:
                         "error": str(exc),
                     }
                 )
+        elif task == "contextual_qa":
+            action = str(req.get("action") or "ask").strip()
+            system_prompt = str(req.get("system_prompt") or "")
+            user_prompt = str(req.get("user_prompt") or "")
+            if not user_prompt.strip():
+                emit(
+                    {
+                        "task": "contextual_qa",
+                        "action": action,
+                        "engine": args.engine_id,
+                        "error": "Missing user_prompt",
+                    }
+                )
+                continue
+            try:
+                raw_tok = req.get("max_tokens")
+                tok_cap = (
+                    max(256, min(int(raw_tok), 2400))
+                    if isinstance(raw_tok, (int, float))
+                    else min(max(args.max_tokens, 1200), 2000)
+                )
+                raw_out = _generate(system_prompt, user_prompt, tok_cap)
+                parsed = extract_json_object(raw_out)
+                emit(
+                    {
+                        "task": "contextual_qa",
+                        "action": action,
+                        "engine": args.engine_id,
+                        "text": raw_out.strip(),
+                        "data_json": parsed,
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    }
+                )
+            except Exception as exc:
+                emit(
+                    {
+                        "task": "contextual_qa",
+                        "action": action,
+                        "engine": args.engine_id,
+                        "error": str(exc),
+                    }
+                )
         else:
             emit(
                 {

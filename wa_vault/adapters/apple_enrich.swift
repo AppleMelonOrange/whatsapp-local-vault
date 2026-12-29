@@ -464,6 +464,119 @@ func sanitizeThreadOutput(
 }
 
 @available(macOS 26.0, *)
+func fmGenerationErrorReason(_ genErr: LanguageModelSession.GenerationError) -> String {
+    switch genErr {
+    case .exceededContextWindowSize(let ctx):
+        return "exceededContextWindowSize: \(ctx.debugDescription)"
+    case .assetsUnavailable(let ctx):
+        return "assetsUnavailable: \(ctx.debugDescription)"
+    case .guardrailViolation(let ctx):
+        return "guardrailViolation: \(ctx.debugDescription)"
+    case .unsupportedGuide(let ctx):
+        return "unsupportedGuide: \(ctx.debugDescription)"
+    case .unsupportedLanguageOrLocale(let ctx):
+        return "unsupportedLanguageOrLocale: \(ctx.debugDescription)"
+    case .decodingFailure(let ctx):
+        return "decodingFailure: \(ctx.debugDescription)"
+    case .rateLimited(let ctx):
+        return "rateLimited: \(ctx.debugDescription)"
+    case .concurrentRequests(let ctx):
+        return "concurrentRequests: \(ctx.debugDescription)"
+    case .refusal(_, let ctx):
+        return "refusal: \(ctx.debugDescription)"
+    @unknown default:
+        return "generationError: \(genErr)"
+    }
+}
+
+@available(macOS 26.0, *)
+func extractBestEffortJSONObject(from rawText: String) -> [String: Any] {
+    var cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.hasPrefix("```") {
+        let lines = cleaned.components(separatedBy: .newlines)
+        if lines.count >= 2 {
+            let inner = lines.dropFirst().reversed().drop(while: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }).reversed()
+            cleaned = inner.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    if let data = cleaned.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        return obj
+    }
+    if let start = cleaned.firstIndex(of: "{"),
+       let end = cleaned.lastIndex(of: "}"),
+       start < end {
+        let slice = String(cleaned[start...end])
+        if let data = slice.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+    }
+    return [:]
+}
+
+@available(macOS 26.0, *)
+func handleContextualQA(req: [String: Any], engineId: String) async {
+    let action = (req["action"] as? String ?? "ask").trimmingCharacters(in: .whitespacesAndNewlines)
+    let systemPrompt = (req["system_prompt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let userPrompt = (req["user_prompt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+    guard !userPrompt.isEmpty else {
+        emitLine([
+            "task": "contextual_qa",
+            "action": action,
+            "engine": engineId,
+            "error": "Missing user_prompt",
+        ])
+        return
+    }
+
+    let model = SystemLanguageModel.default
+    guard case .available = model.availability else {
+        emitLine([
+            "task": "contextual_qa",
+            "action": action,
+            "engine": engineId,
+            "error": "SystemLanguageModel unavailable: \(model.availability)",
+        ])
+        return
+    }
+
+    let t0 = nowMs()
+    do {
+        let session = systemPrompt.isEmpty
+            ? LanguageModelSession()
+            : LanguageModelSession(instructions: systemPrompt)
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 1200)
+        let response = try await session.respond(to: userPrompt, options: options)
+        let rawText = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dataJson = extractBestEffortJSONObject(from: rawText)
+        emitLine([
+            "task": "contextual_qa",
+            "action": action,
+            "engine": engineId,
+            "text": rawText,
+            "data_json": dataJson,
+            "elapsed_ms": Int((nowMs() - t0).rounded()),
+        ])
+    } catch let genErr as LanguageModelSession.GenerationError {
+        emitLine([
+            "task": "contextual_qa",
+            "action": action,
+            "engine": engineId,
+            "error": fmGenerationErrorReason(genErr),
+        ])
+    } catch {
+        emitLine([
+            "task": "contextual_qa",
+            "action": action,
+            "engine": engineId,
+            "error": "\(error)",
+        ])
+    }
+}
+
+@available(macOS 26.0, *)
 func handleFoundationModels(req: [String: Any], engineId: String) async {
     let chatJid = (req["chat_jid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let windowKey = (req["window_key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -570,35 +683,12 @@ func handleFoundationModels(req: [String: Any], engineId: String) async {
             "elapsed_ms": Int((nowMs() - t0).rounded()),
         ])
     } catch let genErr as LanguageModelSession.GenerationError {
-        let reason: String
-        switch genErr {
-        case .exceededContextWindowSize(let ctx):
-            reason = "exceededContextWindowSize: \(ctx.debugDescription)"
-        case .assetsUnavailable(let ctx):
-            reason = "assetsUnavailable: \(ctx.debugDescription)"
-        case .guardrailViolation(let ctx):
-            reason = "guardrailViolation: \(ctx.debugDescription)"
-        case .unsupportedGuide(let ctx):
-            reason = "unsupportedGuide: \(ctx.debugDescription)"
-        case .unsupportedLanguageOrLocale(let ctx):
-            reason = "unsupportedLanguageOrLocale: \(ctx.debugDescription)"
-        case .decodingFailure(let ctx):
-            reason = "decodingFailure: \(ctx.debugDescription)"
-        case .rateLimited(let ctx):
-            reason = "rateLimited: \(ctx.debugDescription)"
-        case .concurrentRequests(let ctx):
-            reason = "concurrentRequests: \(ctx.debugDescription)"
-        case .refusal(_, let ctx):
-            reason = "refusal: \(ctx.debugDescription)"
-        @unknown default:
-            reason = "generationError: \(genErr)"
-        }
         emitLine([
             "chat_jid": chatJid,
             "window_key": windowKey,
             "task": task,
             "engine": engineId,
-            "error": reason,
+            "error": fmGenerationErrorReason(genErr),
         ])
     } catch {
         emitLine([
@@ -640,7 +730,12 @@ struct AppleEnrichCLI {
                 continue
             }
             if engineId == "apple-fm-26" {
-                await handleFoundationModels(req: req, engineId: engineId)
+                let reqTask = (req["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if reqTask == "contextual_qa" {
+                    await handleContextualQA(req: req, engineId: engineId)
+                } else {
+                    await handleFoundationModels(req: req, engineId: engineId)
+                }
                 continue
             }
             guard let sha = req["sha256"] as? String,
