@@ -2252,6 +2252,14 @@ def _make_handler(app: VaultApp):
                     if m_map:
                         d["mentions"] = m_map
 
+                media_shas = [str(d["media_sha256"]) for d in msgs if d.get("media_sha256")]
+                if media_shas:
+                    enr_map = reader.get_enrichments_for_shas(media_shas)
+                    for d in msgs:
+                        sha = d.get("media_sha256")
+                        if sha and sha in enr_map:
+                            d["enrichments"] = enr_map[sha]
+
             self._send_json(
                 {
                     "chat": chat,
@@ -2308,6 +2316,7 @@ def _make_handler(app: VaultApp):
                     )
                     if m_map:
                         d["mentions"] = m_map
+                    d.pop("media_sha256", None)
             self._send_json({"results": results})
 
         def _handle_export_checklist(self, qs: dict[str, list[str]]) -> None:

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from wa_vault.crypto import discover_local_backups
 from wa_vault.desktop_sync import ingest_from_desktop
+from wa_vault.enrich import enrich_status, run_enrich
 from wa_vault.ingest import (
     check_watched_backups,
     ingest_from_decrypted_files,
@@ -124,6 +125,25 @@ def cmd_reparse(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2))
 
 
+def cmd_enrich(args: argparse.Namespace) -> None:
+    vault_dir = Path(args.vault).expanduser().resolve()
+    overlay_dir = Path(args.overlay_dir).expanduser().resolve() if args.overlay_dir else None
+    if args.status:
+        print(json.dumps(enrich_status(vault_dir, overlay_dir=overlay_dir), indent=2, ensure_ascii=False))
+        return
+    res = run_enrich(
+        vault_dir,
+        engines=args.engine or None,
+        tasks=args.task or None,
+        limit=args.limit,
+        chat_jid=args.chat,
+        overlay_dir=overlay_dir,
+        newest_first=not args.oldest_first,
+        progress_cb=lambda msg: print(msg, flush=True),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def _add_init_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vault", required=True, help="Target vault directory.")
     parser.add_argument("--source-id", default="primary-ios", help="Unique source identifier.")
@@ -206,6 +226,20 @@ def build_parser() -> argparse.ArgumentParser:
     rep_grp.add_argument("--snapshot", dest="snapshot_id", help="Snapshot ID to reparse.")
     rep_grp.add_argument("--all", action="store_true", dest="reparse_all", help="Reparse all snapshots chronologically.")
     p_rep.set_defaults(func=cmd_reparse)
+
+    p_enr = sub.add_parser(
+        "enrich",
+        help="Run local-only media enrichment (Vision OCR/labels, Apple/Whisper STT) into enrich.sqlite.",
+    )
+    p_enr.add_argument("--vault", required=True, help="Target vault directory.")
+    p_enr.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
+    p_enr.add_argument("--engine", action="append", help="Engine ID to run (repeatable). Defaults to built-in Slice 1 engines.")
+    p_enr.add_argument("--task", action="append", help="Task to run: ocr, labels, transcript, or all.")
+    p_enr.add_argument("--limit", type=int, default=None, help="Max pending blobs per engine.")
+    p_enr.add_argument("--chat", default=None, help="Limit to media blobs referenced by this chat_jid.")
+    p_enr.add_argument("--oldest-first", action="store_true", help="Process oldest blobs first instead of newest-first.")
+    p_enr.add_argument("--status", action="store_true", help="Show enrichment coverage counts without running adapters.")
+    p_enr.set_defaults(func=cmd_enrich)
 
     return parser
 

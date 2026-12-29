@@ -747,6 +747,12 @@
     }
     el.innerHTML = data.results.map((r) => {
       const snippet = r.text || r.caption || r.media_filename || "";
+      const srcTag = r.match_source
+        ? `<span class="search-src-badge">${escapeHtml(r.match_source === "ocr" ? "OCR" : r.match_source === "transcript" ? "Transcript" : r.match_source === "labels" ? "Label" : r.match_source)}</span> `
+        : "";
+      const bodyPreview = r.match_source && r.match_snippet
+        ? escapeHtml(r.match_snippet)
+        : (r.text || r.caption ? renderRichText(r.text || r.caption, r.mentions) : escapeHtml(snippet));
       return `
         <div class="chat-item" data-jid="${escapeHtml(r.chat_jid)}" data-stanza="${escapeHtml(r.stanza_id)}">
           <div class="avatar" style="background:${colorFor(r.chat_jid)}">${escapeHtml(initials(r.chat_name))}</div>
@@ -755,7 +761,7 @@
               <span class="chat-name">${escapeHtml(r.chat_name)}</span>
               <span class="chat-date">${fmtDate(r.sent_ts)}</span>
             </div>
-            <div class="search-snippet">${escapeHtml(r.is_from_me ? "You: " : (r.sender_name ? r.sender_name + ": " : ""))}${r.text || r.caption ? renderRichText(r.text || r.caption, r.mentions) : escapeHtml(snippet)}</div>
+            <div class="search-snippet">${escapeHtml(r.is_from_me ? "You: " : (r.sender_name ? r.sender_name + ": " : ""))}${srcTag}${bodyPreview}</div>
           </div>
         </div>
       `;
@@ -1357,12 +1363,33 @@
 
       const ticks = m.is_from_me ? `<span class="ticks">✓✓</span>` : "";
       const star = m.is_starred ? "★ " : "";
+      let enrichHtml = "";
+      if (m.enrichments && typeof m.enrichments === "object") {
+        const taskDefs = [
+          ["transcript", "Transcript"],
+          ["ocr", "OCR text"],
+          ["labels", "Labels"],
+        ];
+        const sections = [];
+        for (const [taskKey, taskLabel] of taskDefs) {
+          const entries = Array.isArray(m.enrichments[taskKey]) ? m.enrichments[taskKey].filter((e) => e && e.text) : [];
+          if (!entries.length) continue;
+          const uid = `${m.stanza_id}-${taskKey}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+          const tabs = entries.length > 1
+            ? `<div class="enrich-tabs">${entries.map((e, idx) => `<button type="button" class="enrich-tab${idx === 0 ? " active" : ""}" data-enrich-target="${escapeHtml(uid)}" data-enrich-idx="${idx}">${escapeHtml(e.engine)}</button>`).join("")}</div>`
+            : `<span class="enrich-engine-tag">${escapeHtml(entries[0].engine)}</span>`;
+          const panes = entries.map((e, idx) => `<div class="enrich-pane${idx === 0 ? "" : " hidden"}" data-enrich-pane="${escapeHtml(uid)}" data-enrich-idx="${idx}">${escapeHtml(e.text)}</div>`).join("");
+          sections.push(`<details class="enrich-box"><summary>${escapeHtml(taskLabel)} ${tabs}</summary>${panes}</details>`);
+        }
+        if (sections.length) enrichHtml = `<div class="enrich-wrap">${sections.join("")}</div>`;
+      }
       parts.push(`
         <div class="msg-row ${side}${hasReactions ? " has-reactions" : ""}"${tailAttr} data-stanza="${escapeHtml(m.stanza_id)}">
           <div class="bubble ${bubbleExtraClass}">
             ${senderHtml}
             ${quoteHtml}
             ${bodyHtml}
+            ${enrichHtml}
             <div class="msg-meta">${star}${fmtTime(m.sent_ts)} ${ticks}</div>
             ${reactionsHtml}
           </div>
@@ -1377,6 +1404,19 @@
     });
     list.querySelectorAll("[data-reaction-toast]").forEach((el) => {
       el.addEventListener("click", () => showToast(el.dataset.reactionToast));
+    });
+    list.querySelectorAll(".enrich-tab").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const target = btn.dataset.enrichTarget;
+        const idx = btn.dataset.enrichIdx;
+        const box = btn.closest(".enrich-box");
+        if (!box) return;
+        box.open = true;
+        box.querySelectorAll(".enrich-tab").forEach((b) => b.classList.toggle("active", b === btn));
+        box.querySelectorAll(`[data-enrich-pane="${CSS.escape(target)}"]`).forEach((p) => p.classList.toggle("hidden", p.dataset.enrichIdx !== idx));
+      });
     });
     const msgByStanza = new Map(state.messages.map((m) => [m.stanza_id, m]));
     const lbEls = Array.from(list.querySelectorAll("[data-lightbox]"));

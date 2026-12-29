@@ -2795,3 +2795,82 @@ code {
   background: var(--bg-quote);
   color: var(--text-muted);
 }
+.search-src-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--info-bg);
+  color: var(--info);
+  vertical-align: middle;
+}
+.enrich-wrap {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.enrich-box {
+  border-radius: 6px;
+  background: var(--bg-quote);
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.enrich-box > summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+}
+.enrich-box > summary::-webkit-details-marker {
+  display: none;
+}
+.enrich-box > summary::before {
+  content: "▸";
+  font-size: 10px;
+}
+.enrich-box[open] > summary::before {
+  content: "▾";
+}
+.enrich-engine-tag {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-panel);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.enrich-tabs {
+  display: inline-flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.enrich-tab {
+  font-size: 10px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.enrich-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.enrich-pane {
+  margin-top: 5px;
+  color: var(--text-main);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+  line-height: 1.4;
+}

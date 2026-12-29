@@ -217,6 +217,7 @@ class LayeredVaultReader:
 
         self.main_conn: sqlite3.Connection | None = None
         self.overlay_conn: sqlite3.Connection | None = None
+        self.enrich_conn: sqlite3.Connection | None = None
         if self.has_main:
             self.main_conn = connect_vault(self.vault_dir, readonly=True)
             if self.has_live:
@@ -226,7 +227,18 @@ class LayeredVaultReader:
         else:
             self.overlay_conn = connect_vault(self.overlay_dir, readonly=True)
 
+        from wa_vault.enrich import connect_enrich, has_enrich_db
+
+        self.has_enrich = has_enrich_db(self.vault_dir)
+        if self.has_enrich:
+            self.enrich_conn = connect_enrich(self.vault_dir, readonly=True)
+
     def close(self) -> None:
+        if self.enrich_conn is not None:
+            try:
+                self.enrich_conn.close()
+            finally:
+                self.enrich_conn = None
         if self.overlay_conn is not None:
             try:
                 self.overlay_conn.close()
@@ -1228,8 +1240,106 @@ class LayeredVaultReader:
                     seen.add(key)
                     results.append(d)
 
+        if self.has_enrich and self.enrich_conn is not None:
+            assert self.enrich_conn is not None
+            hit_by_sha: dict[str, dict[str, Any]] = {}
+            try:
+                for er in self.enrich_conn.execute(
+                    """
+                    SELECT e.sha256, e.task, e.engine, e.text
+                    FROM media_enrichments_fts f
+                    JOIN media_enrichments e ON e.rowid = f.rowid
+                    WHERE media_enrichments_fts MATCH ?
+                    LIMIT ?
+                    """,
+                    (fts_q, max(limit * 4, 80)),
+                ).fetchall():
+                    sha = str(er["sha256"])
+                    if sha not in hit_by_sha:
+                        hit_by_sha[sha] = {
+                            "task": str(er["task"]),
+                            "engine": str(er["engine"]),
+                            "text": str(er["text"] or ""),
+                        }
+            except sqlite3.OperationalError:
+                hit_by_sha = {}
+
+            if hit_by_sha:
+                shas = list(hit_by_sha.keys())
+                placeholders = ",".join("?" for _ in shas)
+
+                def _append_enrich_hits(conn: sqlite3.Connection, *, negate: bool) -> None:
+                    id_expr = "-m.id AS id" if negate else "m.id AS id"
+                    for r in conn.execute(
+                        f"""
+                        SELECT
+                            {id_expr},
+                            m.chat_jid,
+                            c.display_name AS chat_name,
+                            c.chat_type AS chat_type,
+                            m.stanza_id,
+                            m.sent_ts,
+                            m.sender_jid,
+                            m.sender_name,
+                            m.is_from_me,
+                            m.text,
+                            m.caption,
+                            m.media_filename,
+                            m.media_sha256
+                        FROM messages m
+                        JOIN chats c ON c.chat_jid = m.chat_jid
+                        WHERE m.media_sha256 IN ({placeholders})
+                          AND {vis_m}
+                        ORDER BY m.sent_ts DESC
+                        LIMIT ?
+                        """,
+                        (*shas, limit),
+                    ).fetchall():
+                        d = dict(r)
+                        key = (str(d["chat_jid"]), str(d["stanza_id"]))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        meta = hit_by_sha.get(str(d.get("media_sha256") or ""), {})
+                        d["match_source"] = meta.get("task")
+                        d["match_engine"] = meta.get("engine")
+                        snip = meta.get("text") or ""
+                        d["match_snippet"] = snip[:220] + ("…" if len(snip) > 220 else "")
+                        results.append(d)
+
+                if self.has_main:
+                    assert self.main_conn is not None
+                    _append_enrich_hits(self.main_conn, negate=False)
+                if self.has_live:
+                    assert self.overlay_conn is not None
+                    _append_enrich_hits(self.overlay_conn, negate=True)
+
         results.sort(key=_sort_key_desc, reverse=True)
         return results[:limit]
+
+    def get_enrichments_for_shas(
+        self,
+        shas: list[str],
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        """Batch-load enrichment rows ordered by preferred engines per task."""
+        if not self.has_enrich or self.enrich_conn is None:
+            return {}
+        uniq = sorted({s for s in shas if s})
+        if not uniq:
+            return {}
+        from wa_vault.enrich import group_enrichments_by_sha
+
+        placeholders = ",".join("?" for _ in uniq)
+        rows = self.enrich_conn.execute(
+            f"""
+            SELECT sha256, task, engine, lang, text, data_json, elapsed_ms, created_at
+            FROM media_enrichments
+            WHERE sha256 IN ({placeholders})
+            """,
+            uniq,
+        ).fetchall()
+        return group_enrichments_by_sha(rows, preferred=preferred)
 
     def find_media_blob(self, sha256: str) -> tuple[dict[str, Any], Path, Path] | None:
         """Return (blob_row, file_path, cache_base_dir) checking archive first then live overlay."""
