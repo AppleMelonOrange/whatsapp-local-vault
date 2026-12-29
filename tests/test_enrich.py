@@ -191,6 +191,11 @@ class TestEnrichSlice1(unittest.TestCase):
                 self.assertEqual(len(hits_wh), 2)
                 self.assertTrue(all(h["match_source"] == "transcript" for h in hits_wh))
 
+                # Trigram FTS5 finds unspaced CJK substrings in transcripts.
+                hits_cjk = reader.search(_fts_escape_query("項目進度"), 10, visible_message_sql)
+                self.assertEqual(len(hits_cjk), 2)
+                self.assertTrue(all(h["match_source"] == "transcript" for h in hits_cjk))
+
             st = enrich_status(vault_dir)
             self.assertTrue(st["enrich_db_exists"])
             self.assertEqual(st["total_image_blobs"], 1)

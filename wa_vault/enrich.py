@@ -70,7 +70,8 @@ CREATE INDEX IF NOT EXISTS idx_enrich_sha256
 CREATE VIRTUAL TABLE IF NOT EXISTS media_enrichments_fts USING fts5(
     text,
     content='media_enrichments',
-    content_rowid='rowid'
+    content_rowid='rowid',
+    tokenize='trigram'
 );
 
 CREATE TRIGGER IF NOT EXISTS media_enrichments_ai AFTER INSERT ON media_enrichments BEGIN
