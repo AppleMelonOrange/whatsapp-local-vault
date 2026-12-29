@@ -1,4 +1,4 @@
-"""Tests for content-addressed reparse snapshot archive, CLI, HTTP route, and move safety."""
+"""Tests for SQLite row-level diff reparse snapshot archive (v2), CLI, HTTP route, and move safety."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from contextlib import closing
 import hashlib
 import io
 import json
-import os
 import plistlib
 import sqlite3
 import tempfile
@@ -23,7 +22,6 @@ from wa_vault.ingest import (
     CORE_DATA_EPOCH,
     HOME_DOMAIN,
     WA_SHARED_DOMAIN,
-    WA_SHARED_PLIST_REL,
     ingest_from_backup_uri,
     reparse_from_snapshot,
 )
@@ -35,7 +33,7 @@ from wa_vault.locations import (
 from wa_vault.schema import connect_vault, init_vault_db
 from wa_vault.server import create_server
 from wa_vault.snapshots import (
-    _sqlite_page_size,
+    _sqlite_logical_digest,
     _write_filtered_manifest_db,
     default_pack_algo,
     list_reparse_snapshots,
@@ -93,7 +91,7 @@ def _make_chat_db(path: Path, message_count: int = 500, *, acct_jid: str = "1555
                 1 if idx % 2 else 0,
                 acct_jid if idx % 2 else "15550102222@s.whatsapp.net",
                 "15550102222@s.whatsapp.net" if idx % 2 else acct_jid,
-                f"Synthetic message payload #{idx:05d} with padding for page alignment checks",
+                f"Synthetic message payload #{idx:05d} with padding for row-diff verification",
             )
             for idx in range(1, message_count + 1)
         ]
@@ -165,15 +163,48 @@ def _make_manifest_db(path: Path, extra_entries: list[tuple[str, str, str, int]]
 
 
 class SnapshotArchiveTests(unittest.TestCase):
-    def test_page_aligned_dedup_and_exact_restore_across_two_snapshots(self) -> None:
+    def test_sqlite_vacuum_and_deletions_yield_tiny_delta_and_exact_logical_restore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             vault_dir = root / "vault"
             init_vault_db(vault_dir)
 
             chat_db = root / "ChatStorage.sqlite"
-            _make_chat_db(chat_db, message_count=600)
-            self.assertEqual(_sqlite_page_size(chat_db), 4096)
+            with closing(sqlite3.connect(str(chat_db))) as conn:
+                conn.create_collation("CUSTOM_SORT", lambda a, b: (a > b) - (a < b))
+                conn.executescript(
+                    """
+                    CREATE TABLE items (
+                        id INTEGER PRIMARY KEY,
+                        label TEXT COLLATE CUSTOM_SORT,
+                        num REAL,
+                        raw BLOB,
+                        mixed BLOB,
+                        note TEXT
+                    );
+                    CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER, event TEXT);
+                    CREATE TRIGGER trg_items_insert AFTER INSERT ON items
+                    BEGIN
+                        INSERT INTO audit_log (item_id, event) VALUES (NEW.id, 'ins');
+                    END;
+                    """
+                )
+                rows = [
+                    (
+                        idx,
+                        f"item-{idx:05d}-padding-for-realistic-row-size",
+                        float(idx) / 3.0 if idx % 5 else None,
+                        bytes([idx % 256]) * 16 if idx % 3 else None,
+                        idx if idx % 4 == 0 else (float(idx) if idx % 4 == 1 else (str(idx) if idx % 4 == 2 else b"bin")),
+                        None if idx % 2 else f"note-{idx:05d}-" + ("x" * 64),
+                    )
+                    for idx in range(1, 1501)
+                ]
+                conn.executemany(
+                    "INSERT INTO items (id, label, num, raw, mixed, note) VALUES (?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
 
             manifest_db = root / "Manifest.db"
             _make_manifest_db(manifest_db)
@@ -181,67 +212,151 @@ class SnapshotArchiveTests(unittest.TestCase):
             manifest_plist.write_bytes(plistlib.dumps({"IsEncrypted": False}, fmt=plistlib.FMT_BINARY))
             shared_plist = root / "WhatsApp.shared.plist"
             shared_plist.write_bytes(plistlib.dumps({"OwnPhoneNumber": "15550101111"}, fmt=plistlib.FMT_BINARY))
-            contacts_db = root / "ContactsV2.sqlite"
-            _make_chat_db(contacts_db, message_count=20)
+
+            chat_logical_1 = _sqlite_logical_digest(chat_db)
+            chat_file_sha_1 = _sha256_file(chat_db)
+            mplist_sha_1 = _sha256_file(manifest_plist)
+            splist_sha_1 = _sha256_file(shared_plist)
 
             s1 = save_reparse_snapshot(
                 vault_dir,
                 source_id="dev-2026-01-01",
                 label="Snap 1",
                 source_uri="/tmp/backup1",
+                device_udid="UDID-A",
                 snapshot_date="2026-01-01",
                 manifest_db_path=manifest_db,
                 manifest_plist_path=manifest_plist,
                 chat_db_path=chat_db,
-                contacts_db_path=contacts_db,
                 shared_plist_path=shared_plist,
             )
             self.assertFalse(s1["deduplicated"])
-            chat_sha_1 = _sha256_file(chat_db)
-            contacts_sha_1 = _sha256_file(contacts_db)
-            mplist_sha_1 = _sha256_file(manifest_plist)
-            splist_sha_1 = _sha256_file(shared_plist)
+            self.assertIsNone(s1["parent_id"])
+            self.assertEqual(s1["chain_depth"], 0)
+            self.assertEqual(s1["files"]["chat"]["mode"], "raw")
 
-            # Mutate only ChatStorage.sqlite by appending a few rows.
-            _append_chat_rows(chat_db, 601, 5)
-            chat_sha_2 = _sha256_file(chat_db)
-            self.assertNotEqual(chat_sha_1, chat_sha_2)
+            # Delete 300 rows, insert 10, modify 5, then VACUUM (shifts every SQLite page).
+            with closing(sqlite3.connect(str(chat_db))) as conn:
+                conn.create_collation("CUSTOM_SORT", lambda a, b: (a > b) - (a < b))
+                conn.execute("DELETE FROM items WHERE id BETWEEN 101 AND 400")
+                for idx in range(1501, 1511):
+                    conn.execute(
+                        "INSERT INTO items (id, label, num, raw, mixed, note) VALUES (?, ?, ?, ?, ?, ?)",
+                        (idx, f"new-{idx}", 1.5, b"\x01\x02", "txt", "added"),
+                    )
+                for idx in (1, 2, 3, 4, 5):
+                    # Toggle mixed type (e.g. int -> float/str) to verify typeof() diff detection.
+                    conn.execute("UPDATE items SET mixed = ?, note = ? WHERE id = ?", (1.0 if idx == 4 else f"mod-{idx}", "updated", idx))
+                conn.commit()
+                conn.execute("VACUUM")
+
+            chat_logical_2 = _sqlite_logical_digest(chat_db)
+            self.assertNotEqual(chat_logical_1, chat_logical_2)
 
             s2 = save_reparse_snapshot(
                 vault_dir,
                 source_id="dev-2026-01-02",
                 label="Snap 2",
                 source_uri="/tmp/backup2",
+                device_udid="UDID-A",
                 snapshot_date="2026-01-02",
                 manifest_db_path=manifest_db,
                 manifest_plist_path=manifest_plist,
                 chat_db_path=chat_db,
-                contacts_db_path=contacts_db,
                 shared_plist_path=shared_plist,
             )
             self.assertFalse(s2["deduplicated"])
-            self.assertLess(s2["pack_bytes"], s2["total_raw_bytes"] // 5)
-            self.assertGreater(s2["dedup_pct"], 80.0)
+            self.assertEqual(s2["parent_id"], s1["snapshot_id"])
+            self.assertEqual(s2["chain_depth"], 1)
+            self.assertEqual(s2["files"]["chat"]["mode"], "sqlite_delta")
+            self.assertEqual(s2["files"]["manifest_db"]["mode"], "unchanged")
+            self.assertEqual(s2["files"]["manifest_plist"]["mode"], "unchanged")
+            self.assertLess(s2["pack_bytes"], max(1, int(s1["pack_bytes"] * 0.15)))
+            self.assertLess(s2["pack_bytes"], max(1, int(s2["total_raw_bytes"] * 0.05)))
+            idx_size = (vault_dir / "snapshots" / "index.sqlite").stat().st_size
+            self.assertLess(idx_size, 128 * 1024)
 
+            # Restore Snapshot 1 (byte-exact base).
             out1 = root / "restore1"
             restored1 = restore_reparse_snapshot(vault_dir, s1["snapshot_id"], out1)
-            self.assertEqual(_sha256_file(restored1["chat"]), chat_sha_1)
-            self.assertEqual(_sha256_file(restored1["contacts"]), contacts_sha_1)
+            self.assertEqual(_sha256_file(restored1["chat"]), chat_file_sha_1)
             self.assertEqual(_sha256_file(restored1["manifest_plist"]), mplist_sha_1)
             self.assertEqual(_sha256_file(restored1["shared_plist"]), splist_sha_1)
             self.assertEqual(restored1["shared_plist"].name, "group.net.whatsapp.WhatsApp.shared.plist")
 
+            # Restore Snapshot 2 (delta replay, logically identical, trigger did not double-fire).
             out2 = root / "restore2"
             restored2 = restore_reparse_snapshot(vault_dir, s2["snapshot_id"], out2)
-            self.assertEqual(_sha256_file(restored2["chat"]), chat_sha_2)
-            self.assertEqual(_sha256_file(restored2["contacts"]), contacts_sha_1)
+            self.assertEqual(_sqlite_logical_digest(restored2["chat"]), chat_logical_2)
+            with closing(sqlite3.connect(str(restored2["chat"]))) as rconn:
+                rconn.create_collation("CUSTOM_SORT", lambda a, b: (a > b) - (a < b))
+                item_count = rconn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+                audit_count = rconn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+                row4 = rconn.execute("SELECT typeof(mixed), mixed FROM items WHERE id = 4").fetchone()
+            self.assertEqual(item_count, 1210)
+            self.assertEqual(audit_count, 1510)  # Trigger did NOT re-fire during delta replay.
+            self.assertEqual(row4, ("real", 1.0))
 
-    def test_filtered_manifest_retains_whatsapp_and_addressbook_only(self) -> None:
+    def test_schema_evolution_no_pk_and_dropped_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = root / "vault"
+            init_vault_db(vault_dir)
+
+            chat_db = root / "ChatStorage.sqlite"
+            with closing(sqlite3.connect(str(chat_db))) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE keep_pk (id INTEGER PRIMARY KEY, name TEXT);
+                    CREATE TABLE drop_me (id INTEGER PRIMARY KEY, val TEXT);
+                    CREATE TABLE no_pk (k TEXT, v TEXT);
+                    INSERT INTO keep_pk VALUES (1, 'one'), (2, 'two');
+                    INSERT INTO drop_me VALUES (1, 'bye');
+                    INSERT INTO no_pk VALUES ('a', '1'), ('b', '2');
+                    """
+                )
+                conn.commit()
+            manifest_db = root / "Manifest.db"
+            _make_manifest_db(manifest_db)
+
+            s1 = save_reparse_snapshot(vault_dir, source_id="sch-1", manifest_db_path=manifest_db, chat_db_path=chat_db)
+            self.assertEqual(s1["chain_depth"], 0)
+
+            with closing(sqlite3.connect(str(chat_db))) as conn:
+                conn.execute("ALTER TABLE keep_pk ADD COLUMN extra TEXT DEFAULT 'ok'")
+                conn.execute("DROP TABLE drop_me")
+                conn.execute("CREATE TABLE added_tbl (code TEXT PRIMARY KEY, count INTEGER)")
+                conn.execute("INSERT INTO added_tbl VALUES ('x', 42)")
+                conn.execute("DELETE FROM no_pk WHERE k = 'a'")
+                conn.execute("INSERT INTO no_pk VALUES ('c', '3')")
+                conn.execute("CREATE INDEX idx_keep_extra ON keep_pk (extra)")
+                conn.commit()
+
+            expected_logical = _sqlite_logical_digest(chat_db)
+            s2 = save_reparse_snapshot(vault_dir, source_id="sch-2", manifest_db_path=manifest_db, chat_db_path=chat_db)
+            self.assertEqual(s2["parent_id"], s1["snapshot_id"])
+
+            restored = restore_reparse_snapshot(vault_dir, s2["snapshot_id"], root / "out_sch")
+            self.assertEqual(_sqlite_logical_digest(restored["chat"]), expected_logical)
+            with closing(sqlite3.connect(str(restored["chat"]))) as rconn:
+                tables = {
+                    r[0]
+                    for r in rconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                self.assertEqual(tables, {"keep_pk", "no_pk", "added_tbl"})
+                self.assertEqual(rconn.execute("SELECT code, count FROM added_tbl").fetchall(), [("x", 42)])
+                self.assertEqual(sorted(rconn.execute("SELECT k, v FROM no_pk").fetchall()), [("b", "2"), ("c", "3")])
+
+    def test_filtered_manifest_and_manifest_delta(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "Manifest.db"
             dst = root / "FilteredManifest.db"
-            _make_manifest_db(src)
+            extra = [
+                (f"fid-wa-{i:04d}", WA_SHARED_DOMAIN, f"Media/{i:04d}.jpg", 1)
+                for i in range(1, 501)
+            ]
+            _make_manifest_db(src, extra_entries=extra)
 
             _write_filtered_manifest_db(
                 src,
@@ -250,21 +365,32 @@ class SnapshotArchiveTests(unittest.TestCase):
                 home_domain=HOME_DOMAIN,
                 addressbook_rel_path=ADDRESSBOOK_REL_PATH,
             )
-
             with closing(sqlite3.connect(str(dst))) as conn:
-                rows = conn.execute(
-                    "SELECT fileID, domain, relativePath FROM Files ORDER BY fileID"
-                ).fetchall()
+                doms = {r[0] for r in conn.execute("SELECT DISTINCT domain FROM Files").fetchall()}
                 props = conn.execute("SELECT key, value FROM Properties").fetchall()
-
-            self.assertEqual(
-                rows,
-                [
-                    ("fid-ab", HOME_DOMAIN, ADDRESSBOOK_REL_PATH),
-                    ("fid-wa-chat", WA_SHARED_DOMAIN, "ChatStorage.sqlite"),
-                ],
-            )
+            self.assertEqual(doms, {WA_SHARED_DOMAIN, HOME_DOMAIN})
             self.assertEqual(props, [("BuildVersion", b"23A1")])
+
+            vault_dir = root / "vault"
+            init_vault_db(vault_dir)
+            chat_db = root / "ChatStorage.sqlite"
+            _make_chat_db(chat_db, message_count=20)
+            s1 = save_reparse_snapshot(vault_dir, source_id="man-1", manifest_db_path=src, chat_db_path=chat_db)
+
+            # Delete 50% of WA media rows from Manifest.db and VACUUM.
+            with closing(sqlite3.connect(str(src))) as conn:
+                conn.execute("DELETE FROM Files WHERE relativePath LIKE 'Media/02%' OR relativePath LIKE 'Media/03%' OR relativePath LIKE 'Media/04%'")
+                conn.commit()
+                conn.execute("VACUUM")
+            s2 = save_reparse_snapshot(vault_dir, source_id="man-2", manifest_db_path=src, chat_db_path=chat_db)
+            self.assertEqual(s2["files"]["manifest_db"]["mode"], "sqlite_delta")
+            self.assertEqual(s2["files"]["chat"]["mode"], "unchanged")
+            self.assertLess(s2["pack_bytes"], max(1, int(s1["pack_bytes"] * 0.2)))
+
+            restored = restore_reparse_snapshot(vault_dir, s2["snapshot_id"], root / "out_man")
+            with closing(sqlite3.connect(str(restored["manifest_db"]))) as rconn:
+                cnt = rconn.execute("SELECT COUNT(*) FROM Files WHERE relativePath LIKE 'Media/%'").fetchone()[0]
+            self.assertEqual(cnt, 200)
 
     def test_idempotency_and_immutability_for_same_source_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,11 +424,11 @@ class SnapshotArchiveTests(unittest.TestCase):
             self.assertTrue(dup["deduplicated"])
             self.assertEqual(dup["snapshot_id"], first["snapshot_id"])
             self.assertEqual(len(list_reparse_snapshots(vault_dir)), 1)
-            packs = list((vault_dir / "snapshots" / "packs").glob("*.pack"))
-            self.assertEqual(len(packs), 1)
+            self.assertEqual(len(list((vault_dir / "snapshots" / "packs").glob("*.pack"))), 1)
 
             # Mutated content with same source_id -> immutable new snapshot_id.
             _append_chat_rows(chat_db, 51, 3)
+            changed_logical = _sqlite_logical_digest(chat_db)
             changed = save_reparse_snapshot(
                 vault_dir,
                 source_id="same-src",
@@ -313,16 +439,12 @@ class SnapshotArchiveTests(unittest.TestCase):
             self.assertFalse(changed["deduplicated"])
             self.assertTrue(changed["snapshot_id"].startswith("same-src-"))
             self.assertNotEqual(changed["snapshot_id"], first["snapshot_id"])
-            snaps = list_reparse_snapshots(vault_dir)
-            self.assertEqual(len(snaps), 2)
+            self.assertEqual(len(list_reparse_snapshots(vault_dir)), 2)
 
-            # Prior snapshot still restores original bytes.
-            out_orig = root / "out_orig"
-            out_new = root / "out_new"
-            r_orig = restore_reparse_snapshot(vault_dir, first["snapshot_id"], out_orig)
-            r_new = restore_reparse_snapshot(vault_dir, changed["snapshot_id"], out_new)
+            r_orig = restore_reparse_snapshot(vault_dir, first["snapshot_id"], root / "out_orig")
+            r_new = restore_reparse_snapshot(vault_dir, changed["snapshot_id"], root / "out_new")
             self.assertEqual(_sha256_file(r_orig["chat"]), first["files"]["chat"]["sha256"])
-            self.assertEqual(_sha256_file(r_new["chat"]), _sha256_file(chat_db))
+            self.assertEqual(_sqlite_logical_digest(r_new["chat"]), changed_logical)
 
     def test_zlib_and_default_zstd_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,6 +467,7 @@ class SnapshotArchiveTests(unittest.TestCase):
             self.assertEqual(s_zlib["pack_algo"], "zlib")
 
             _append_chat_rows(chat_db, 41, 2)
+            expected_logical = _sqlite_logical_digest(chat_db)
             s_def = save_reparse_snapshot(
                 vault_dir,
                 source_id="src-default",
@@ -356,7 +479,7 @@ class SnapshotArchiveTests(unittest.TestCase):
             r1 = restore_reparse_snapshot(vault_dir, s_zlib["snapshot_id"], root / "r_zlib")
             r2 = restore_reparse_snapshot(vault_dir, s_def["snapshot_id"], root / "r_def")
             self.assertEqual(_sha256_file(r1["chat"]), s_zlib["files"]["chat"]["sha256"])
-            self.assertEqual(_sha256_file(r2["chat"]), _sha256_file(chat_db))
+            self.assertEqual(_sqlite_logical_digest(r2["chat"]), expected_logical)
 
             with self.assertRaises(ValueError):
                 save_reparse_snapshot(
@@ -397,19 +520,19 @@ class SnapshotArchiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restore_reparse_snapshot(vault_dir, snap["snapshot_id"], root / "out_corrupt_stream")
 
-            # Corrupt chunk offset out of bounds -> ValueError.
-            pack_path.write_bytes(orig_bytes)
-            idx_path = vault_dir / "snapshots" / "index.sqlite"
-            with closing(sqlite3.connect(str(idx_path))) as conn:
-                conn.execute("UPDATE chunks SET offset = 999999999")
-                conn.commit()
-            with self.assertRaises(ValueError):
-                restore_reparse_snapshot(vault_dir, snap["snapshot_id"], root / "out_oob")
-
             # Missing packfile -> FileNotFoundError.
             pack_path.unlink()
             with self.assertRaises(FileNotFoundError):
                 restore_reparse_snapshot(vault_dir, snap["snapshot_id"], root / "out_missing_pack")
+
+            # Restore base pack and test escaped pack_rel -> ValueError.
+            pack_path.write_bytes(orig_bytes)
+            idx_path = vault_dir / "snapshots" / "index.sqlite"
+            with closing(sqlite3.connect(str(idx_path))) as conn:
+                conn.execute("UPDATE snapshots SET pack_rel = '../evil.pack'")
+                conn.commit()
+            with self.assertRaises(ValueError):
+                restore_reparse_snapshot(vault_dir, snap["snapshot_id"], root / "out_escape")
 
     def test_ingest_backup_reparse_cli_and_http_api(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -463,8 +586,7 @@ class SnapshotArchiveTests(unittest.TestCase):
 
             # Wipe messages and reparse from snapshot -> messages are restored.
             with closing(connect_vault(vault_dir)) as vconn:
-                before_cnt = vconn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                self.assertEqual(before_cnt, 15)
+                self.assertEqual(vconn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 15)
                 vconn.execute("DELETE FROM messages")
                 vconn.commit()
                 self.assertEqual(vconn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
@@ -473,10 +595,8 @@ class SnapshotArchiveTests(unittest.TestCase):
             self.assertEqual(rep_res["count"], 1)
             self.assertEqual(rep_res["results"][0]["snapshot_id"], snap_id)
             with closing(connect_vault(vault_dir)) as vconn:
-                after_cnt = vconn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                self.assertEqual(after_cnt, 15)
+                self.assertEqual(vconn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 15)
 
-            # Verify HTTP GET /api/snapshots.
             srv = create_server(vault_dir, host="127.0.0.1", port=0)
             thread = threading.Thread(target=srv.serve_forever, daemon=True)
             thread.start()
@@ -491,21 +611,18 @@ class SnapshotArchiveTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-            # Verify CLI subcommands `snapshots` and `reparse`.
             parser = build_parser()
             stdout_buf = io.StringIO()
             with mock.patch("sys.stdout", stdout_buf):
                 args = parser.parse_args(["snapshots", "--vault", str(vault_dir)])
                 args.func(args)
-            cli_snap = json.loads(stdout_buf.getvalue())
-            self.assertEqual(cli_snap["snapshot_count"], 1)
+            self.assertEqual(json.loads(stdout_buf.getvalue())["snapshot_count"], 1)
 
             stdout_rep = io.StringIO()
             with mock.patch("sys.stdout", stdout_rep):
                 args = parser.parse_args(["reparse", "--vault", str(vault_dir), "--snapshot", snap_id])
                 args.func(args)
-            cli_rep = json.loads(stdout_rep.getvalue())
-            self.assertEqual(cli_rep["count"], 1)
+            self.assertEqual(json.loads(stdout_rep.getvalue())["count"], 1)
 
     def test_locations_move_copy_and_remove_handle_snapshots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -527,12 +644,9 @@ class SnapshotArchiveTests(unittest.TestCase):
                 chat_db_path=chat_db,
             )
             self.assertTrue((src_vault / "snapshots" / "index.sqlite").is_file())
-
-            # Required bytes estimate includes snapshots/.
             est = VaultMoveManager._estimate_required_bytes(src_vault)
             self.assertGreater(est, (src_vault / "snapshots" / "index.sqlite").stat().st_size)
 
-            # Same-device move preserves snapshots/ and cleans source.
             reg = LocationRegistry(root / "locations.json")
             reg.add(src_vault, set_active=True)
             mgr = VaultMoveManager()
@@ -548,7 +662,6 @@ class SnapshotArchiveTests(unittest.TestCase):
             restored = restore_reparse_snapshot(dst_same, snap["snapshot_id"], root / "out_moved")
             self.assertEqual(_sha256_file(restored["chat"]), snap["files"]["chat"]["sha256"])
 
-            # Cross-device copy preserves snapshots/ and leaves dst_cross intact.
             mgr.start(dst_same, dst_cross, registry=reg, remove_source=False, force_copy=True)
             for _ in range(100):
                 if not mgr.status()["running"]:
@@ -559,7 +672,6 @@ class SnapshotArchiveTests(unittest.TestCase):
             restored_x = restore_reparse_snapshot(dst_cross, snap["snapshot_id"], root / "out_cross")
             self.assertEqual(_sha256_file(restored_x["chat"]), snap["files"]["chat"]["sha256"])
 
-            # _remove_vault_artifacts removes snapshots/ alongside vault.sqlite and media/.
             unrelated = dst_cross / "keep_me.txt"
             unrelated.write_text("keep")
             _remove_vault_artifacts(dst_cross)
@@ -567,7 +679,6 @@ class SnapshotArchiveTests(unittest.TestCase):
             self.assertFalse((dst_cross / "vault.sqlite").exists())
             self.assertTrue(unrelated.is_file())
 
-            # Moving a vault without snapshots/ or live_desktop/ remains safe.
             plain_src = root / "plain_src"
             plain_dst = root / "plain_dst"
             init_vault_db(plain_src)
