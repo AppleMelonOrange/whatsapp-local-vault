@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from wa_vault.identity import IdentityResolver
 from wa_vault.ingest import WA_SHARED_DOMAIN
+from wa_vault.proto import extract_associated_parent_stanza
 from wa_vault.schema import connect_vault
 
 LIVE_OVERLAY_SUBDIR = "live_desktop"
@@ -536,55 +537,79 @@ class LayeredVaultReader:
                     if q_hit:
                         r["quoted_media_sha256"] = q_hit["media_sha256"]
 
-        # Resolve cross-layer quoted_stanza_id (e.g., live reply quoting an archived message).
-        unresolved_quotes = sorted(
-            {
-                str(r["quoted_stanza_id"])
-                for r in rows
-                if r.get("quoted_stanza_id") and r.get("quoted_row_id") is None
-            }
-        )
-        if unresolved_quotes:
-            ph = ",".join("?" for _ in unresolved_quotes)
-            quote_hits: dict[str, tuple[int, dict[str, Any]]] = {}
-            for qr in self.overlay_conn.execute(
-                f"""
-                SELECT -id AS id, stanza_id, sender_name, is_from_me, text, caption,
-                       msg_type, media_sha256, media_filename
-                FROM messages
-                WHERE chat_jid = ? AND stanza_id IN ({ph})
-                """,
-                (chat_jid, *unresolved_quotes),
-            ).fetchall():
-                quote_hits[str(qr["stanza_id"])] = (int(qr["id"]), dict(qr))
-            for qr in self.main_conn.execute(
-                f"""
-                SELECT id, stanza_id, sender_name, is_from_me, text, caption,
-                       msg_type, media_sha256, media_filename
-                FROM messages
-                WHERE chat_jid = ? AND stanza_id IN ({ph})
-                """,
-                (chat_jid, *unresolved_quotes),
-            ).fetchall():
-                stz = str(qr["stanza_id"])
-                merged = dict(qr)
-                # Preserve live overlay media_sha256 when archive copy lacks media.
-                prev = quote_hits.get(stz)
-                if prev and not merged.get("media_sha256") and prev[1].get("media_sha256"):
-                    merged["media_sha256"] = prev[1]["media_sha256"]
-                quote_hits[stz] = (int(qr["id"]), merged)
-            for r in rows:
-                q_stz = r.get("quoted_stanza_id")
-                if q_stz and r.get("quoted_row_id") is None and str(q_stz) in quote_hits:
-                    qid, qr = quote_hits[str(q_stz)]
-                    r["quoted_row_id"] = qid
-                    r["quoted_resolved_sender"] = qr["sender_name"]
-                    r["quoted_is_from_me"] = qr["is_from_me"]
-                    r["quoted_text"] = qr["text"]
-                    r["quoted_caption"] = qr["caption"]
-                    r["quoted_msg_type"] = qr["msg_type"]
-                    r["quoted_media_sha256"] = qr["media_sha256"]
-                    r["quoted_media_filename"] = qr["media_filename"]
+    def _resolve_unresolved_quotes(self, chat_jid: str, rows: list[dict[str, Any]]) -> None:
+        if not rows or not (self.has_main or self.has_live):
+            return
+        pending: list[tuple[dict[str, Any], str, bool]] = []
+        for r in rows:
+            if r.get("quoted_row_id") is not None:
+                continue
+            if not (r.get("quoted_stanza_id") or r.get("quoted_preview")):
+                continue
+            assoc_stz = extract_associated_parent_stanza(r.get("quoted_preview"))
+            target_stz = assoc_stz or (str(r["quoted_stanza_id"]) if r.get("quoted_stanza_id") else None)
+            if target_stz:
+                pending.append((r, target_stz, assoc_stz is not None))
+        if not pending:
+            return
+
+        def _query_hits(stzs: list[str], *, same_chat: bool) -> dict[str, tuple[int, dict[str, Any]]]:
+            ph = ",".join("?" for _ in stzs)
+            where = f"chat_jid = ? AND stanza_id IN ({ph})" if same_chat else f"stanza_id IN ({ph})"
+            params: tuple[Any, ...] = (chat_jid, *stzs) if same_chat else tuple(stzs)
+            found_hits: dict[str, tuple[int, dict[str, Any]]] = {}
+            if self.has_live and self.overlay_conn is not None:
+                for qr in self.overlay_conn.execute(
+                    f"""
+                    SELECT -id AS id, stanza_id, sender_name, is_from_me, text, caption,
+                           msg_type, media_sha256, media_filename
+                    FROM messages
+                    WHERE {where}
+                    """,
+                    params,
+                ).fetchall():
+                    found_hits[str(qr["stanza_id"])] = (int(qr["id"]), dict(qr))
+            if self.has_main and self.main_conn is not None:
+                for qr in self.main_conn.execute(
+                    f"""
+                    SELECT id, stanza_id, sender_name, is_from_me, text, caption,
+                           msg_type, media_sha256, media_filename
+                    FROM messages
+                    WHERE {where}
+                    """,
+                    params,
+                ).fetchall():
+                    stz = str(qr["stanza_id"])
+                    merged = dict(qr)
+                    # Preserve live overlay media_sha256 when archive copy lacks media.
+                    prev = found_hits.get(stz)
+                    if prev and not merged.get("media_sha256") and prev[1].get("media_sha256"):
+                        merged["media_sha256"] = prev[1]["media_sha256"]
+                    found_hits[stz] = (int(qr["id"]), merged)
+            return found_hits
+
+        unique_targets = sorted({target for _, target, _ in pending})
+        hits = _query_hits(unique_targets, same_chat=True)
+        still_missing = [s for s in unique_targets if s not in hits]
+        if still_missing:
+            # Resolve cross-chat "Reply Privately" quotes when absent from this chat.
+            hits.update(_query_hits(still_missing, same_chat=False))
+
+        for r, target_stz, used_assoc in pending:
+            hit = hits.get(target_stz)
+            if not hit:
+                continue
+            qid, qr = hit
+            r["quoted_row_id"] = qid
+            r["quoted_resolved_sender"] = qr["sender_name"]
+            r["quoted_is_from_me"] = qr["is_from_me"]
+            r["quoted_text"] = qr["text"]
+            r["quoted_caption"] = qr["caption"]
+            r["quoted_msg_type"] = qr["msg_type"]
+            r["quoted_media_sha256"] = qr["media_sha256"]
+            r["quoted_media_filename"] = qr["media_filename"]
+            if used_assoc:
+                r["quoted_stanza_id"] = target_stz
 
     def _query_merged_window(
         self,
@@ -747,6 +772,7 @@ class LayeredVaultReader:
             rows = list(reversed(desc_rows))
 
         self._enrich_cross_layer_rows(chat_jid, rows)
+        self._resolve_unresolved_quotes(chat_jid, rows)
         return rows, has_more_before, has_more_after
 
     def get_chat_info_data(

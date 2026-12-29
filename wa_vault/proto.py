@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import urlparse
+
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def decode_wire_fields(data: bytes) -> list[tuple[int, int, bytes | int]]:
@@ -91,7 +94,9 @@ def _safe_utf8(raw: bytes) -> str | None:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    # Reject control-heavy binary payloads accidentally matching UTF-8.
+    # Reject binary control characters so raw protobuf payloads never become text.
+    if _CTRL_CHAR_RE.search(text):
+        return None
     printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\r\t\u200d\ufe0e\ufe0f")
     if printable / max(len(text), 1) < 0.85:
         return None
@@ -119,13 +124,52 @@ def _is_media_noise_string(s: str) -> bool:
 
 
 def clean_quoted_preview(text: str | None) -> str | None:
-    """Strip legacy media CDN URL or bare MIME noise from a stored quote preview."""
+    """Strip legacy media CDN URL, bare MIME, or raw protobuf control-char noise."""
     if not text:
         return None
     stripped = text.strip()
-    if not stripped or _is_media_noise_string(stripped):
+    if not stripped or _CTRL_CHAR_RE.search(stripped) or _is_media_noise_string(stripped):
         return None
     return stripped
+
+
+def extract_associated_parent_stanza(blob_or_text: bytes | str | None) -> str | None:
+    """Extract canonical parentMessageKey.id from WAProto messageContextInfo.messageAssociation.
+
+    Handles both raw QuotedMessage blobs (field 35 -> 10 -> 2 -> 3) and legacy stored
+    quoted_preview strings containing the raw field 35 payload (10 -> 2 -> 3).
+    """
+    if not blob_or_text:
+        return None
+    raw = (
+        blob_or_text.encode("utf-8", errors="ignore")
+        if isinstance(blob_or_text, str)
+        else blob_or_text
+    )
+    if len(raw) < 6:
+        return None
+    top_fields = decode_wire_fields(raw)
+    if not top_fields:
+        return None
+    ctx_blobs = [val for fnum, wtype, val in top_fields if fnum == 35 and wtype == 2 and isinstance(val, bytes)]
+    candidates = ctx_blobs if ctx_blobs else [raw]
+    for ctx in candidates:
+        for fnum, wtype, val in decode_wire_fields(ctx):
+            if fnum != 10 or wtype != 2 or not isinstance(val, bytes):
+                continue
+            for sf, sw, sv in decode_wire_fields(val):
+                if sf != 2 or sw != 2 or not isinstance(sv, bytes):
+                    continue
+                for kf, kw, kv in decode_wire_fields(sv):
+                    if kf != 3 or kw != 2 or not isinstance(kv, bytes):
+                        continue
+                    try:
+                        cand = kv.decode("utf-8").strip()
+                    except UnicodeDecodeError:
+                        continue
+                    if cand and len(cand) <= 128 and " " not in cand and not _CTRL_CHAR_RE.search(cand):
+                        return cand
+    return None
 
 
 def _first_nested_text(blob: bytes, field_nums: tuple[int, ...]) -> str | None:
@@ -204,6 +248,16 @@ def _extract_quoted_preview(blob: bytes, _depth: int = 0) -> str | None:
             res = _first_nested_text(val, (2,))
             if res:
                 return res
+        elif fnum == 35:  # messageContextInfo (association metadata, never preview text)
+            known_seen = True
+        elif fnum == 91:  # associatedChildMessage -> message (1)
+            known_seen = True
+            if _depth < 1:
+                for nf, nw, nv in decode_wire_fields(val):
+                    if nf == 1 and nw == 2 and isinstance(nv, bytes):
+                        res = _extract_quoted_preview(nv, _depth=_depth + 1)
+                        if res:
+                            return res
         elif fnum in (8, 26):  # audioMessage / stickerMessage (no caption field)
             known_seen = True
 
@@ -252,8 +306,12 @@ def extract_quote_metadata(
             candidate = _safe_utf8(val)
             if candidate and ("@" in candidate or candidate.replace("+", "").isdigit()):
                 quoted_sender_jid = candidate
-        elif fnum == 19 and quoted_preview is None:
-            quoted_preview = _extract_quoted_preview(val)
+        elif fnum == 19:
+            assoc_parent = extract_associated_parent_stanza(val)
+            if assoc_parent:
+                quoted_stanza_id = assoc_parent
+            if quoted_preview is None:
+                quoted_preview = _extract_quoted_preview(val)
 
     # Require at least a stanza id or sender jid to consider this a reply/quote.
     if not quoted_stanza_id and not quoted_sender_jid:

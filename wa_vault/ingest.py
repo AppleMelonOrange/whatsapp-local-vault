@@ -2067,6 +2067,8 @@ def ingest_from_decrypted_files(
                     )
 
                     q_stanza, q_sender, q_preview = extract_quote_metadata(row["media_metadata"])
+                    if q_stanza and q_stanza in hd_child_to_parent:
+                        q_stanza = hd_child_to_parent[q_stanza]
                     q_sender = _canonicalize_jid(q_sender, lid_to_pn)
                     if q_stanza or q_sender or q_preview:
                         quote_count += 1

@@ -18,7 +18,11 @@ from pathlib import Path
 from unittest import mock
 
 from wa_vault.layered import LayeredVaultReader, resolve_overlay_dir
-from wa_vault.proto import clean_quoted_preview, extract_quote_metadata
+from wa_vault.proto import (
+    clean_quoted_preview,
+    extract_associated_parent_stanza,
+    extract_quote_metadata,
+)
 from wa_vault.schema import connect_vault, init_vault_db
 from wa_vault.server import WEB_DIR, create_server, find_ffmpeg
 
@@ -36,8 +40,18 @@ def _encode_varint(n: int) -> bytes:
     return bytes(out)
 
 
+def _proto_varint(field_num: int, val: int) -> bytes:
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(val)
+
+
 def _proto_bytes(field_num: int, payload: bytes) -> bytes:
     return _encode_varint((field_num << 3) | 2) + _encode_varint(len(payload)) + payload
+
+
+def _build_ctx_info_assoc(group_jid: str, parent_stanza: str) -> bytes:
+    parent_key = _proto_bytes(1, group_jid.encode("utf-8")) + _proto_varint(2, 0) + _proto_bytes(3, parent_stanza.encode("utf-8"))
+    assoc = _proto_varint(1, 10) + _proto_bytes(2, parent_key)
+    return _proto_bytes(10, assoc)
 
 
 def _build_quote_meta(stanza_id: str, sender_jid: str, quoted_msg: bytes) -> bytes:
@@ -135,8 +149,35 @@ class TestProtoQuoteExtraction(unittest.TestCase):
         self.assertIsNone(clean_quoted_preview("https://mmg.whatsapp.net/o1/v/t24/xyz.enc"))
         self.assertIsNone(clean_quoted_preview("https://mmg-fna.whatsapp.net/v/t62/xyz.enc"))
         self.assertIsNone(clean_quoted_preview("image/jpeg"))
+        self.assertIsNone(clean_quoted_preview("RN\x08\n\x12J\n\x1b1000@g.us\x10\x00\x1a\x10PARENT"))
+        self.assertIsNone(clean_quoted_preview("bad\x00text"))
         self.assertEqual(clean_quoted_preview("https://example.com/page"), "https://example.com/page")
         self.assertEqual(clean_quoted_preview("  nice photo  "), "nice photo")
+
+    def test_hd_companion_associated_parent_quote(self) -> None:
+        cdn = b"https://mmg.whatsapp.net/o1/v/t24/hd.enc"
+        ctx = _build_ctx_info_assoc("100000-200000@g.us", "PARENT-IMG-1")
+        # Legacy stored quoted_preview string containing raw f19.35 bytes
+        legacy_preview = ctx.decode("utf-8")
+        self.assertEqual(extract_associated_parent_stanza(legacy_preview), "PARENT-IMG-1")
+
+        # Full quoted message with f19.35 (association) + f19.91.1.3 (image with caption)
+        q_with_cap = _proto_bytes(35, ctx) + _proto_bytes(
+            91, _proto_bytes(1, _proto_bytes(3, _proto_bytes(1, cdn) + _proto_bytes(3, b"HD caption")))
+        )
+        self.assertEqual(
+            extract_quote_metadata(_build_quote_meta("CHILD-HD-1", "1000@s.whatsapp.net", q_with_cap)),
+            ("PARENT-IMG-1", "1000@s.whatsapp.net", "HD caption"),
+        )
+
+        # Without caption -> canonical parent stanza + None preview (no raw protobuf bytes)
+        q_no_cap = _proto_bytes(35, ctx) + _proto_bytes(
+            91, _proto_bytes(1, _proto_bytes(3, _proto_bytes(1, cdn)))
+        )
+        self.assertEqual(
+            extract_quote_metadata(_build_quote_meta("CHILD-HD-2", "1000@s.whatsapp.net", q_no_cap)),
+            ("PARENT-IMG-1", "1000@s.whatsapp.net", None),
+        )
 
 
 class TestCrossLayerQuoteMedia(unittest.TestCase):
@@ -235,7 +276,7 @@ class TestCrossLayerQuoteMedia(unittest.TestCase):
                         "quoted_media_sha256": None,
                     }
                 ]
-                reader._enrich_cross_layer_rows(chat_jid, synthetic)
+                reader._resolve_unresolved_quotes(chat_jid, synthetic)
             self.assertEqual(synthetic[0]["quoted_row_id"], 1)
             self.assertEqual(synthetic[0]["quoted_media_sha256"], overlay_sha)
 
@@ -294,6 +335,20 @@ class TestServerQuotesAndVideoThumbs(unittest.TestCase):
             ("Q-DOC", 15.0, 1, 0, "got it", None, None, None, "P-DOC", self.chat_jid, "https://mmg.whatsapp.net/doc.enc"),
             # Reply quoting missing message with legacy mmg URL
             ("Q-MISSING-URL", 16.0, 1, 0, "reply", None, None, None, "GONE-1", self.chat_jid, "https://mmg.whatsapp.net/gone.enc"),
+            # Legacy HD companion quote whose raw f19.35 quoted_preview points to P-NO-CAP
+            (
+                "Q-HD-LEGACY",
+                17.0,
+                1,
+                0,
+                "legacy hd reply",
+                None,
+                None,
+                None,
+                "MISSING-HD-CHILD",
+                self.chat_jid,
+                _build_ctx_info_assoc("300000-400000@g.us", "P-NO-CAP").decode("utf-8"),
+            ),
         ]
         conn.executemany(
             """
@@ -303,6 +358,21 @@ class TestServerQuotesAndVideoThumbs(unittest.TestCase):
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [(self.chat_jid, *m) for m in msgs],
+        )
+        # Cross-chat reply-privately quoting a photo in another chat
+        other_chat = "300001@s.whatsapp.net"
+        conn.execute(
+            "INSERT INTO chats (chat_jid, display_name, chat_type, message_count, post_count) VALUES (?, ?, 'direct', 1, 1)",
+            (other_chat, "Other Peer"),
+        )
+        conn.execute(
+            """
+            INSERT INTO messages (
+                chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text, caption,
+                media_sha256, media_filename, quoted_stanza_id, quoted_sender_jid, quoted_preview
+            ) VALUES (?, 'Q-XCHAT', 18.0, 1, 0, 'private reply', NULL, NULL, NULL, 'P-NO-CAP', ?, 'https://mmg.whatsapp.net/x.enc')
+            """,
+            (other_chat, self.chat_jid),
         )
         conn.commit()
         conn.close()
@@ -348,6 +418,22 @@ class TestServerQuotesAndVideoThumbs(unittest.TestCase):
         q4 = items["Q-MISSING-URL"]["quote"]
         self.assertFalse(q4["exists"])
         self.assertIsNone(q4["preview"])
+
+        q5 = items["Q-HD-LEGACY"]["quote"]
+        self.assertTrue(q5["exists"])
+        self.assertEqual(q5["stanza_id"], "P-NO-CAP")
+        self.assertEqual(q5["msg_type"], 1)
+        self.assertEqual(q5["media_sha256"], self.img_sha)
+        self.assertIsNone(q5["preview"])
+
+        other_enc = urllib.parse.quote("300001@s.whatsapp.net", safe="")
+        st_x, _, body_x = self._get(f"/api/chats/{other_enc}/messages?limit=10")
+        self.assertEqual(st_x, 200)
+        qx = json.loads(body_x)["messages"][0]["quote"]
+        self.assertTrue(qx["exists"])
+        self.assertEqual(qx["msg_type"], 1)
+        self.assertEqual(qx["media_sha256"], self.img_sha)
+        self.assertIsNone(qx["preview"])
 
     def test_video_thumb_ffmpeg_and_cache(self) -> None:
         if not self.has_mp4:

@@ -251,7 +251,7 @@ class IdentitySSOTTests(unittest.TestCase):
                     (grp, "G-1", 110.0, 0, alice_lid, alice_lid, 6, f"{alice_lid};{bob_lid},{unmapped_lid}", None, None, None, None, None, 0, None),
                     (grp, "G-2", 120.0, 0, bob_lid, proto_blob, 10, "10000000011:12@lid", None, None, None, None, None, 0, None),
                     (grp, "G-3", 130.0, 0, alice_lid, alice_lid, 6, json.dumps({"author": alice_lid}), None, None, None, None, None, 0, None),
-                    (grp, "G-4", 140.0, 0, alice_lid, alice_lid, 0, "Check https://example.com @10000000012", "Link cap", alice_lid, f"\x13{bob_lid}\x10\x01", None, None, 1, extra_poll_rx),
+                    (grp, "G-4", 140.0, 0, alice_lid, alice_lid, 0, "Check https://example.com @10000000012", "Link cap", alice_lid, f"Quoted mention {bob_lid}", None, None, 1, extra_poll_rx),
                     (grp, "G-5", 150.0, 0, alice_lid, alice_lid, 1, None, "Photo for 10000000012@lid", None, None, "def" * 21 + "d", "Media/g.jpg", 0, None),
                     (grp, "G-6", 160.0, 0, bob_lid, bob_lid, 0, f"Last note {alice_lid} and @10000000012", None, None, None, None, None, 0, None),
                 ]
