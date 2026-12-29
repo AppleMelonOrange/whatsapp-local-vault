@@ -718,6 +718,70 @@ class SnapshotArchiveTests(unittest.TestCase):
             for rel in pack_rels:
                 self.assertTrue((vault_dir / "snapshots" / rel).resolve().is_relative_to(packs_dir))
 
+    def test_nocase_case_only_edit_and_nopk_table_with_index_preserve_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir = root / "vault"
+            init_vault_db(vault_dir)
+
+            chat_db = root / "ChatStorage.sqlite"
+            with closing(sqlite3.connect(str(chat_db))) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE contacts_nc (
+                        id INTEGER PRIMARY KEY,
+                        name TEXT COLLATE NOCASE
+                    );
+                    CREATE TABLE pk_nc (
+                        code TEXT PRIMARY KEY COLLATE NOCASE,
+                        val INTEGER
+                    );
+                    CREATE TABLE nopk_idx (k TEXT, v TEXT);
+                    CREATE INDEX idx_nopk_k ON nopk_idx (k);
+                    INSERT INTO contacts_nc VALUES (1, 'alice'), (2, 'bob');
+                    INSERT INTO pk_nc VALUES ('keyA', 10), ('keyB', 20);
+                    INSERT INTO nopk_idx VALUES ('x', '1'), ('y', '2');
+                    """
+                )
+                conn.commit()
+            manifest_db = root / "Manifest.db"
+            _make_manifest_db(manifest_db)
+
+            s1 = save_reparse_snapshot(
+                vault_dir,
+                source_id="nc-1",
+                manifest_db_path=manifest_db,
+                chat_db_path=chat_db,
+            )
+
+            with closing(sqlite3.connect(str(chat_db))) as conn:
+                conn.execute("UPDATE contacts_nc SET name = 'Alice' WHERE id = 1")
+                conn.execute("UPDATE pk_nc SET code = 'KEYA' WHERE code = 'keyA'")
+                conn.execute("UPDATE nopk_idx SET v = '99' WHERE k = 'x'")
+                conn.commit()
+
+            expected_logical = _sqlite_logical_digest(chat_db)
+            s2 = save_reparse_snapshot(
+                vault_dir,
+                source_id="nc-2",
+                manifest_db_path=manifest_db,
+                chat_db_path=chat_db,
+            )
+            self.assertEqual(s2["parent_id"], s1["snapshot_id"])
+            self.assertEqual(s2["files"]["chat"]["mode"], "sqlite_delta")
+
+            restored = restore_reparse_snapshot(vault_dir, s2["snapshot_id"], root / "out_nc")
+            self.assertEqual(_sqlite_logical_digest(restored["chat"]), expected_logical)
+            with closing(sqlite3.connect(str(restored["chat"]))) as rconn:
+                name1 = rconn.execute("SELECT name FROM contacts_nc WHERE id = 1").fetchone()[0]
+                codes = sorted(r[0] for r in rconn.execute("SELECT code FROM pk_nc").fetchall())
+                idx_row = rconn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_nopk_k'"
+                ).fetchone()
+            self.assertEqual(name1, "Alice")
+            self.assertEqual(codes, ["KEYA", "keyB"])
+            self.assertIsNotNone(idx_row)
+
 
 if __name__ == "__main__":
     unittest.main()

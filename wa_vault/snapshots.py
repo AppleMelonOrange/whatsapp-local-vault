@@ -324,7 +324,7 @@ def _sqlite_logical_digest(db_path: Path) -> str:
             select_cols = ", ".join(_quote_ident(c) for c in cols)
             quoted_tbl = _quote_ident(tbl_name)
             if pk_cols:
-                order_by = ", ".join(_quote_ident(c) for c in pk_cols)
+                order_by = ", ".join(f"{_quote_ident(c)} COLLATE BINARY" for c in pk_cols)
                 cur = conn.execute(f"SELECT {select_cols} FROM {quoted_tbl} ORDER BY {order_by}")
                 row_count = 0
                 for row in cur:
@@ -493,8 +493,6 @@ def _compute_sqlite_delta(parent_db: Path, curr_db: Path) -> bytes:
                 continue
 
             # PK-based SQL diff using C-speed LEFT JOIN against primary key index.
-            pk_set = set(curr_pk)
-            non_pk_cols = [c for c in curr_cols if c not in pk_set]
             join_cond = " AND ".join(
                 f"p.{_quote_ident(c)} = c.{_quote_ident(c)}" for c in curr_pk
             )
@@ -509,15 +507,12 @@ def _compute_sqlite_delta(parent_db: Path, curr_db: Path) -> bytes:
             )
 
             col_sel = ", ".join(f"c.{_quote_ident(c)}" for c in curr_cols)
-            if non_pk_cols:
-                diff_expr = " OR ".join(
-                    f"(typeof(c.{_quote_ident(c)}) != typeof(p.{_quote_ident(c)}) "
-                    f"OR c.{_quote_ident(c)} IS NOT p.{_quote_ident(c)})"
-                    for c in non_pk_cols
-                )
-                where_clause = f"p.{pk0} IS NULL OR ({diff_expr})"
-            else:
-                where_clause = f"p.{pk0} IS NULL"
+            diff_expr = " OR ".join(
+                f"(typeof(c.{_quote_ident(c)}) != typeof(p.{_quote_ident(c)}) "
+                f"OR c.{_quote_ident(c)} COLLATE BINARY IS NOT p.{_quote_ident(c)} COLLATE BINARY)"
+                for c in curr_cols
+            )
+            where_clause = f"p.{pk0} IS NULL OR ({diff_expr})"
             upserted_rows = list(
                 conn.execute(
                     f"SELECT {col_sel} FROM main.{quoted_tbl} c "
@@ -581,13 +576,10 @@ def _apply_sqlite_delta(db_path: Path, delta_bytes: bytes) -> None:
         conn.execute("PRAGMA foreign_keys = OFF;")
         _register_missing_collations(conn)
 
-        saved_triggers = conn.execute(
-            "SELECT name, sql FROM sqlite_master "
-            "WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL "
-            "ORDER BY name"
-        ).fetchall()
-        for trig_name, _trig_sql in saved_triggers:
-            conn.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(str(trig_name))}")
+        saved_post_ddl = _collect_post_ddl(conn)
+        for obj_type, obj_name, _obj_sql in saved_post_ddl:
+            if obj_type == "trigger":
+                conn.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(obj_name)}")
 
         conn.execute("BEGIN IMMEDIATE")
         for _ in range(op_count):
@@ -712,7 +704,8 @@ def _apply_sqlite_delta(db_path: Path, delta_bytes: bytes) -> None:
             existing_objs = conn.execute(
                 "SELECT type, name FROM sqlite_master "
                 "WHERE type IN ('index', 'view', 'trigger') "
-                "AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
+                "AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL "
+                "ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name"
             ).fetchall()
             for obj_type, obj_name in existing_objs:
                 conn.execute(f"DROP {str(obj_type).upper()} IF EXISTS {_quote_ident(str(obj_name))}")
@@ -726,9 +719,18 @@ def _apply_sqlite_delta(db_path: Path, delta_bytes: bytes) -> None:
                         continue
                     raise
         elif has_post_ddl == 0:
-            _register_collations_from_sql(conn, [str(s) for _n, s in saved_triggers])
-            for _trig_name, trig_sql in saved_triggers:
-                conn.execute(str(trig_sql))
+            existing_post = {(t, n) for t, n, _s in _collect_post_ddl(conn)}
+            _register_collations_from_sql(conn, [sql for _t, _n, sql in saved_post_ddl])
+            for obj_type, obj_name, obj_sql in saved_post_ddl:
+                if (obj_type, obj_name) in existing_post:
+                    continue
+                try:
+                    conn.execute(obj_sql)
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "no such module:" in msg:
+                        continue
+                    raise
         else:
             raise ValueError(f"Invalid post_ddl flag: {has_post_ddl}")
 
