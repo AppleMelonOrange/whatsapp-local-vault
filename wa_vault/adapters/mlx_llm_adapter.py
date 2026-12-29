@@ -91,7 +91,7 @@ PROFILE_SYSTEM_PROMPT = (
     '  "category": "work_project" | "family_household" | "personal" | "vendor_service" | "finance_admin" | "community_banter" | "broadcast_info",\n'
     '  "relevance": "high" | "medium" | "low" | "noise",\n'
     '  "summary": "1-2 concise factual sentences describing what this chat is and Me\'s role.",\n'
-    '  "entities": ["0-8 concise canonical project/org/building/topic names, e.g. SMCC"],\n'
+    '  "entities": ["0-12 concise canonical project/org/building/topic names, e.g. SMCC"],\n'
     '  "extract_hints": {"has_actions": true|false, "has_receipts": true|false, "has_events": true|false},\n'
     '  "rationale": "1 short sentence citing timing, participation, and content clues."\n'
     "}\n\n"
@@ -106,7 +106,10 @@ PROFILE_SYSTEM_PROMPT = (
     "- Shops, repairs, clinics, deliveries, bookings, tutors -> `vendor_service` (`medium` or `low`).\n"
     "- Direct 1:1 personal friendships/planning -> `personal` (`high`, `medium`, or `low`).\n"
     "- Keep `entities` specific (proper nouns, project acronyms, organizations, buildings, trips); "
-    "omit generic words like group, chat, hk, family, meeting, info, price, receipt."
+    "omit generic words like group, chat, hk, family, meeting, info, price, receipt.\n"
+    "- Multi-topic chats: a single chat (especially a family or general group) often hosts several "
+    "unrelated ongoing topics, each relating to different people or external groups. Capture ALL "
+    "distinct recurring topics/projects/places/orgs in `entities` and note the distinct threads in `summary`."
 )
 
 CLUSTER_SYSTEM_PROMPT = (
@@ -134,7 +137,11 @@ CLUSTER_SYSTEM_PROMPT = (
     "- You may also emit a standalone single-chat topic ONLY for high-relevance `work_project` or `finance_admin` "
     "chats that represent a clearly distinct ongoing project/stream.\n"
     "- Cite ONLY exact `chat_jid` strings present in the input `chats` array. Never invent `chat_jid`s.\n"
-    "- Prefer concise, non-overlapping topics; a chat may belong to multiple topics only when genuinely dual-purpose."
+    "- Multi-topic hub chats: a single broad chat (such as a family or multi-purpose group) often "
+    "covers several unrelated topics, each connecting to different people or external groups. "
+    "Link that chat into EVERY distinct topic it genuinely participates in (with a specific `role` "
+    "describing its sub-topic contribution) instead of forcing one chat into only one topic or "
+    "merging unrelated topics into one catch-all bucket."
 )
 
 MINUTES_SYSTEM_PROMPT = (
@@ -152,6 +159,11 @@ MINUTES_SYSTEM_PROMPT = (
     "}\n\n"
     "Rules:\n"
     "- Cite ONLY exact `M#` message tags present in the transcript. Never invent tags or facts.\n"
+    "- Multi-topic awareness: one chat (especially a family or broad group) often interleaves several "
+    "distinct topics involving different people or sub-groups across time. Do NOT blend unrelated topics "
+    "together; separate them clearly (e.g. prefix `key_points`, `decisions`, and `open_questions` with "
+    "`[Topic]` when multiple topics appear, and note which people or sub-group each thread involves, "
+    "using episode time gaps and reply chains to keep parallel threads distinct).\n"
     "- Keep bullets concrete and non-redundant; use empty arrays `[]` when a section has no items."
 )
 
@@ -181,6 +193,9 @@ ACTIONS_SYSTEM_PROMPT = (
     "restaurant menus, and third-party broadcasts/promos.\n"
     "- Resolve relative dates ('tomorrow', 'this Friday', 'next Monday') into ISO `YYYY-MM-DD` "
     "(or `YYYY-MM-DDTHH:MM` when a time is given) using the exact source bubble's local date and weekday.\n"
+    "- Multi-topic chats: keep each action/event scoped to its specific sub-topic and participants "
+    "(never merge people, groups, or deadlines from unrelated threads in the same chat; include the "
+    "sub-topic in `title` or `notes` when helpful).\n"
     "- Cite ONLY an exact `M#` tag present in the transcript. If nothing qualifies, return `{\"items\": []}`."
 )
 
@@ -225,6 +240,10 @@ TOPIC_BRIEFING_SYSTEM_PROMPT = (
     "}\n\n"
     "Rules:\n"
     "- Cite ONLY exact `C#M#` tags present in the input digests. Never invent tags or facts.\n"
+    "- Multi-topic chat filtering: a linked chat (such as a family or general group) often contains "
+    "multiple unrelated topics alongside this Topic. Include ONLY updates, decisions, actions, and "
+    "receipts relevant to THIS Topic; explicitly ignore unrelated sub-topics from shared chats, and "
+    "preserve which people or sub-group each update involves.\n"
     "- Connect related threads across chats instead of merely copying separate per-chat summaries.\n"
     "- Use empty arrays `[]` when a section has no items."
 )
@@ -306,7 +325,7 @@ def _sanitize_profile_output(parsed: dict[str, Any]) -> dict[str, Any]:
     raw_rel = str(parsed.get("relevance") or "").strip().lower()
     relevance = raw_rel if raw_rel in PROFILE_RELEVANCES else "low"
     summary = str(parsed.get("summary") or "").strip()
-    entities = _sanitize_entities(parsed.get("entities"), limit=8)
+    entities = _sanitize_entities(parsed.get("entities"), limit=12)
     raw_hints = parsed.get("extract_hints")
     if isinstance(raw_hints, dict):
         extract_hints = {

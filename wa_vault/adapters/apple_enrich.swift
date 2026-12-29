@@ -345,9 +345,9 @@ func buildThreadInstructions(task: String, langHint: String) -> String {
     let refRule = "Each message starts with a tag like [M1]. Cite ONLY exact tags present in the transcript (e.g. \"M1\"). Never invent tags or facts."
     switch task {
     case "minutes":
-        return "You summarize a WhatsApp chat window into structured meeting-style minutes. \(langRule) \(refRule) Keep points concise and grounded strictly in the messages."
+        return "You summarize a WhatsApp chat window into structured meeting-style minutes. \(langRule) \(refRule) A single chat (such as a family or general group) often contains multiple unrelated topics involving different people or sub-groups; do not blend them—separate distinct topics clearly (e.g. prefix points with [Topic] and note the people involved). Keep points concise and grounded strictly in the messages."
     case "actions":
-        return "You extract concrete tasks, reminders, and scheduled events from a WhatsApp chat window. \(langRule) \(refRule) If no concrete task, reminder, or event exists, return items: []. Do not invent dates, owners, or locations."
+        return "You extract concrete tasks, reminders, and scheduled events from a WhatsApp chat window. \(langRule) \(refRule) When a chat covers multiple topics, keep each item scoped to its own sub-topic and participants without merging unrelated threads. If no concrete task, reminder, or event exists, return items: []. Do not invent dates, owners, or locations."
     case "receipt":
         return "You extract real purchase receipts, invoices, and payment confirmations from a WhatsApp chat window (including attached Media OCR text). \(langRule) \(refRule) Strictly return receipts: [] if no real receipt, invoice, or payment confirmation exists. Never fabricate receipts from casual chatter."
     default:

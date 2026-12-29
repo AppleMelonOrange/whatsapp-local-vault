@@ -3019,6 +3019,35 @@ class TestEnrichStagedStage3(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_multi_topic_chat_prompt_guidance_and_entity_cap(self) -> None:
+        from wa_vault.adapters import mlx_llm_adapter as llm
+
+        for prompt_name, prompt in (
+            ("PROFILE", llm.PROFILE_SYSTEM_PROMPT),
+            ("CLUSTER", llm.CLUSTER_SYSTEM_PROMPT),
+            ("MINUTES", llm.MINUTES_SYSTEM_PROMPT),
+            ("ACTIONS", llm.ACTIONS_SYSTEM_PROMPT),
+            ("BRIEFING", llm.TOPIC_BRIEFING_SYSTEM_PROMPT),
+        ):
+            self.assertIn("topic", prompt.lower(), msg=f"{prompt_name} should address multi-topic chats")
+            self.assertTrue(
+                "people" in prompt.lower() or "participants" in prompt.lower(),
+                msg=f"{prompt_name} should address distinct people/participants",
+            )
+        self.assertIn("unrelated", llm.MINUTES_SYSTEM_PROMPT.lower())
+        self.assertIn("unrelated", llm.TOPIC_BRIEFING_SYSTEM_PROMPT.lower())
+        self.assertIn("every distinct topic", llm.CLUSTER_SYSTEM_PROMPT.lower())
+
+        # Multi-topic hub chats allow up to 12 distinct entities in Stage 1 profiles
+        raw_profile = {
+            "category": "family_household",
+            "relevance": "high",
+            "summary": "Multi-topic household chat covering several separate threads.",
+            "entities": [f"Topic-{i}" for i in range(1, 15)],
+        }
+        clean = llm._sanitize_profile_output(raw_profile)
+        self.assertEqual(len(clean["entities"]), 12)
+
 
 if __name__ == "__main__":
     unittest.main()
