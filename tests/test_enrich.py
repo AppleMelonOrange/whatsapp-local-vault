@@ -3210,6 +3210,31 @@ class TestEnrichStagedStage3(unittest.TestCase):
         clean = llm._sanitize_profile_output(raw_profile)
         self.assertEqual(len(clean["entities"]), 12)
 
+    def test_run_jsonl_adapter_large_streams_no_deadlock(self) -> None:
+        import sys
+        from wa_vault.enrich import run_jsonl_adapter
+
+        # Emit large stderr (>256 KB) and large stdout (>256 KB) while reading >512 KB stdin.
+        child_code = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    sys.stderr.write('x' * 4096 + '\\n')\n"
+            "    sys.stderr.flush()\n"
+            "    sys.stdout.write(json.dumps({'id': req['id'], 'echo': req['payload']}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        requests = [{"id": i, "payload": "p" * 8000} for i in range(80)]
+        seen: list[int] = []
+        results, errors = run_jsonl_adapter(
+            [sys.executable, "-c", child_code],
+            requests,
+            on_result=lambda obj: seen.append(int(obj["id"])),
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 80)
+        self.assertEqual(len(seen), 80)
+
 
 if __name__ == "__main__":
     unittest.main()

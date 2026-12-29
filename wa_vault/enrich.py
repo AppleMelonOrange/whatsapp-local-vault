@@ -12,7 +12,9 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2334,12 +2336,38 @@ def run_jsonl_adapter(
 
     results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    try:
-        for req in requests:
-            proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
-        proc.stdin.flush()
-        proc.stdin.close()
+    stderr_tail: deque[str] = deque(maxlen=40)
+    stdin_errors: list[dict[str, Any]] = []
 
+    def _feed_stdin() -> None:
+        try:
+            for req in requests:
+                proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            # Adapter exited early; exit status / stderr will be captured below.
+            pass
+        except OSError as exc:
+            stdin_errors.append({"error": f"Failed writing stdin to adapter: {exc}"})
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _drain_stderr() -> None:
+        try:
+            for err_line in proc.stderr:
+                stderr_tail.append(err_line)
+        except OSError:
+            pass
+
+    writer_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    writer_thread.start()
+    stderr_thread.start()
+
+    try:
         for line in proc.stdout:
             s = line.strip()
             if not s or not s.startswith("{"):
@@ -2356,13 +2384,18 @@ def run_jsonl_adapter(
                 if on_result is not None:
                     on_result(obj)
         rc = proc.wait()
+        writer_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+        errors.extend(stdin_errors)
         if rc != 0:
-            err_tail = proc.stderr.read().strip()[:500]
-            errors.append({"error": f"Adapter exited with code {rc}", "stderr": err_tail})
+            err_text = "".join(stderr_tail).strip()[-500:]
+            errors.append({"error": f"Adapter exited with code {rc}", "stderr": err_text})
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        writer_thread.join(timeout=2)
+        stderr_thread.join(timeout=2)
     return results, errors
 
 
