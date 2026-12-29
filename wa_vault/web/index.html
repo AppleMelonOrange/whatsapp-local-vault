@@ -31,6 +31,21 @@
         </svg>
         <span class="rail-label">Chats</span>
       </button>
+      <button class="rail-btn" data-view="receipts" title="Receipts">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 3h14v18l-2.5-1.5L14 21l-2-1.5L10 21l-2.5-1.5L5 21V3z"/>
+          <path d="M8.5 8h7M8.5 12h7M8.5 16h4"/>
+        </svg>
+        <span class="rail-label">Receipts</span>
+      </button>
+      <button class="rail-btn" data-view="actions" title="Calendar &amp; Actions">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="5" width="18" height="16" rx="2"/>
+          <path d="M16 3v4M8 3v4M3 10h18"/>
+          <path d="M8.5 14.5l2 2 4.5-4.5"/>
+        </svg>
+        <span class="rail-label">Actions</span>
+      </button>
       <button class="rail-btn" data-view="storage" title="Storage Manager">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
           <rect x="2" y="4" width="20" height="5" rx="1"/>
@@ -141,6 +156,13 @@
               </div>
               <div class="conv-actions">
                 <input id="inchat-search" type="search" class="compact-input" placeholder="Search in chat...">
+                <button id="conv-minutes-btn" class="btn btn-ghost btn-sm" type="button" title="Chat minutes &amp; actions">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                    <path d="M14 2v6h6M8 13h8M8 17h5"/>
+                  </svg>
+                  <span>Minutes</span>
+                </button>
                 <button id="conv-info-btn" class="btn btn-ghost btn-sm" title="User / Group Info">ⓘ Info</button>
               </div>
             </header>
@@ -484,6 +506,111 @@
             </div>
             <div id="network-urls-list" class="network-urls-list"></div>
           </section>
+        </div>
+      </section>
+
+      <!-- RECEIPTS VIEW -->
+      <section id="view-receipts" class="view">
+        <div class="panel-page">
+          <header class="panel-header">
+            <div>
+              <h1>Receipts</h1>
+              <p class="muted">Locally extracted receipts, bills, and payment records across your vaulted chats.</p>
+            </div>
+            <div class="header-actions">
+              <button id="receipts-refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
+            </div>
+          </header>
+
+          <div class="kpi-grid" id="receipts-kpis">
+            <div class="kpi-card">
+              <div class="kpi-label">Receipts</div>
+              <div class="kpi-value" id="kpi-receipts-count">0</div>
+              <div class="kpi-sub" id="kpi-receipts-count-sub">0 currencies</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Totals by Currency</div>
+              <div class="kpi-value kpi-value-multi" id="kpi-receipts-totals">—</div>
+              <div class="kpi-sub" id="kpi-receipts-totals-sub">Computed from displayed receipts</div>
+            </div>
+          </div>
+
+          <div class="filter-pills domain-filter-pills" id="receipts-category-pills">
+            <button type="button" class="pill active" data-category="">All</button>
+            <button type="button" class="pill" data-category="food">Food</button>
+            <button type="button" class="pill" data-category="transport">Transport</button>
+            <button type="button" class="pill" data-category="shopping">Shopping</button>
+            <button type="button" class="pill" data-category="bills">Bills</button>
+            <button type="button" class="pill" data-category="tech">Tech</button>
+            <button type="button" class="pill" data-category="travel">Travel</button>
+            <button type="button" class="pill" data-category="other">Other</button>
+          </div>
+
+          <div class="toolbar">
+            <input id="receipts-search" type="search" class="compact-input flex-1" placeholder="Search merchant, summary, item...">
+            <select id="receipts-chat-filter" class="compact-select">
+              <option value="">All chats</option>
+            </select>
+            <select id="receipts-currency-filter" class="compact-select">
+              <option value="">All currencies</option>
+            </select>
+          </div>
+
+          <div id="receipts-list"></div>
+        </div>
+      </section>
+
+      <!-- CALENDAR & ACTIONS VIEW -->
+      <section id="view-actions" class="view">
+        <div class="panel-page">
+          <header class="panel-header">
+            <div>
+              <h1>Calendar &amp; Actions</h1>
+              <p class="muted">Locally extracted events, tasks, and reminders organized chronologically with source message deep links.</p>
+            </div>
+            <div class="header-actions">
+              <button id="actions-refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
+            </div>
+          </header>
+
+          <div class="kpi-grid" id="actions-kpis">
+            <div class="kpi-card">
+              <div class="kpi-label">Total</div>
+              <div class="kpi-value" id="kpi-actions-total">0</div>
+              <div class="kpi-sub">All extracted items</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Events</div>
+              <div class="kpi-value" id="kpi-actions-events">0</div>
+              <div class="kpi-sub">Scheduled meetings &amp; dates</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Tasks</div>
+              <div class="kpi-value accent-ok" id="kpi-actions-tasks">0</div>
+              <div class="kpi-sub">Action items &amp; follow-ups</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Reminders</div>
+              <div class="kpi-value accent-warn" id="kpi-actions-reminders">0</div>
+              <div class="kpi-sub">Deadlines &amp; pings</div>
+            </div>
+          </div>
+
+          <div class="filter-pills domain-filter-pills" id="actions-kind-pills">
+            <button type="button" class="pill active" data-kind="">All</button>
+            <button type="button" class="pill" data-kind="event">Events</button>
+            <button type="button" class="pill" data-kind="task">Tasks</button>
+            <button type="button" class="pill" data-kind="reminder">Reminders</button>
+          </div>
+
+          <div class="toolbar">
+            <input id="actions-search" type="search" class="compact-input flex-1" placeholder="Search title, owner, location, notes...">
+            <select id="actions-chat-filter" class="compact-select">
+              <option value="">All chats</option>
+            </select>
+          </div>
+
+          <div id="actions-list"></div>
         </div>
       </section>
     </main>

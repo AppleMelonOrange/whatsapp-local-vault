@@ -8,6 +8,9 @@
     { key: "action", badge: "Action", label: "Action" },
     { key: "labels", badge: "Label", label: "Labels" },
     { key: "summary", badge: "Summary", label: "Summary" },
+    { key: "minutes", badge: "Minutes", label: "Minutes" },
+    { key: "actions", badge: "Actions", label: "Actions" },
+    { key: "receipt", badge: "Receipt", label: "Receipt" },
   ];
   const ENRICH_BADGE_BY_TASK = Object.fromEntries(ENRICH_TASK_META.map((t) => [t.key, t.badge]));
 
@@ -144,6 +147,14 @@
     infoMediaHasMore: false,
     infoStarredItems: [],
     infoStarredHasMore: false,
+    infoThreadData: null,
+    infoThreadWindow: null,
+    infoThreadEngineByTask: {},
+    receiptsCategory: "",
+    receiptsItems: [],
+    actionsKind: "",
+    actionsItems: [],
+    actionsCounts: { event: 0, task: 0, reminder: 0 },
     latestSnapshotDate: null,
     snapshotCount: 0,
     sourcesCache: [],
@@ -397,6 +408,12 @@
     });
     $$(".view").forEach((v) => v.classList.remove("active"));
     $(`#view-${viewName}`).classList.add("active");
+    if (viewName === "receipts") {
+      loadReceiptsView();
+    }
+    if (viewName === "actions") {
+      loadActionsView();
+    }
     if (viewName === "storage") {
       loadStorageTable();
       loadStorageMaintenance();
@@ -413,6 +430,13 @@
     if (viewName === "locations") {
       refreshLocations();
     }
+  }
+
+  function reloadActivePanelView() {
+    if (state.view === "receipts") loadReceiptsView();
+    if (state.view === "actions") loadActionsView();
+    if (state.view === "storage") loadStorageTable();
+    if (state.view === "sources") loadSources();
   }
 
   $$(".rail-btn[data-view]").forEach((btn) => {
@@ -764,7 +788,7 @@
         ? escapeHtml(r.match_snippet)
         : (r.text || r.caption ? renderRichText(r.text || r.caption, r.mentions) : escapeHtml(snippet));
       return `
-        <div class="chat-item" data-jid="${escapeHtml(r.chat_jid)}" data-stanza="${escapeHtml(r.stanza_id)}">
+        <div class="chat-item" data-jid="${escapeHtml(r.chat_jid)}" data-stanza="${escapeHtml(r.stanza_id || "")}">
           <div class="avatar" style="background:${colorFor(r.chat_jid)}">${escapeHtml(initials(r.chat_name))}</div>
           <div class="chat-item-body">
             <div class="chat-item-top">
@@ -778,7 +802,10 @@
     }).join("");
 
     el.querySelectorAll(".chat-item").forEach((node) => {
-      node.addEventListener("click", () => openChat(node.dataset.jid, { aroundStanzaId: node.dataset.stanza }));
+      node.addEventListener("click", () => {
+        const sid = node.dataset.stanza;
+        openChat(node.dataset.jid, sid ? { aroundStanzaId: sid } : {});
+      });
     });
   }
 
@@ -1804,6 +1831,12 @@
           <span class="info-action-meta">${starredTotal.toLocaleString()} <span class="info-chevron">›</span></span>
         </button>
       </div>
+      <div class="info-section">
+        <button id="info-open-minutes" class="info-action-row" type="button">
+          <span>Minutes &amp; Actions</span>
+          <span class="info-action-meta"><span class="info-chevron">›</span></span>
+        </button>
+      </div>
       ${mediaBreakdownSection}
       ${bottomSection}
     `;
@@ -1828,6 +1861,7 @@
     }
     body.querySelector("#info-open-media").addEventListener("click", () => openInfoMedia("media"));
     body.querySelector("#info-open-starred").addEventListener("click", () => openInfoStarred());
+    body.querySelector("#info-open-minutes").addEventListener("click", () => openInfoMinutes());
     body.querySelectorAll("[data-open-media]").forEach((el) => {
       el.addEventListener("click", () => openInfoMedia(el.dataset.openMedia || "media"));
     });
@@ -1869,6 +1903,7 @@
     if (!state.activeChatJid) return;
     if (state.infoView === "media") return openInfoMedia(state.infoMediaTab);
     if (state.infoView === "starred") return openInfoStarred();
+    if (state.infoView === "minutes") return openInfoMinutes();
 
     const reqJid = state.activeChatJid;
     const seq = ++infoLoadSeq;
@@ -2124,6 +2159,317 @@
     }
   }
 
+  function parseEnrichEntryData(entry) {
+    if (!entry || typeof entry !== "object") return {};
+    let parsed = entry.data && typeof entry.data === "object" ? entry.data : null;
+    if (!parsed && entry.data_json && typeof entry.data_json === "object") {
+      parsed = entry.data_json;
+    } else if (!parsed && typeof entry.data_json === "string" && entry.data_json.trim()) {
+      try {
+        const obj = JSON.parse(entry.data_json);
+        if (obj && typeof obj === "object") parsed = obj;
+      } catch (_) {}
+    }
+    return { ...entry, ...(parsed || {}) };
+  }
+
+  function normalizeThreadEnrichments(data) {
+    const windowMap = new Map();
+    const ensureWindow = (key) => {
+      const k = String(key || "all");
+      if (!windowMap.has(k)) {
+        windowMap.set(k, { window_key: k, tasks: { minutes: [], actions: [], receipt: [] } });
+      }
+      return windowMap.get(k);
+    };
+    const pushEntry = (w, taskKey, entry) => {
+      const t = String(taskKey || entry?.task || "").toLowerCase();
+      if (!t || !w.tasks[t]) return;
+      w.tasks[t].push(parseEnrichEntryData(entry));
+    };
+
+    if (Array.isArray(data?.windows)) {
+      for (const wItem of data.windows) {
+        if (typeof wItem === "string") {
+          const w = ensureWindow(wItem);
+          const bucket = data.by_window?.[wItem] || data.enrichments?.[wItem];
+          if (bucket && typeof bucket === "object") {
+            for (const [taskKey, arr] of Object.entries(bucket)) {
+              if (Array.isArray(arr)) arr.forEach((e) => pushEntry(w, taskKey, e));
+            }
+          }
+        } else if (wItem && typeof wItem === "object") {
+          const w = ensureWindow(wItem.window_key || wItem.key || wItem.window || "all");
+          const taskSource = wItem.tasks || wItem.enrichments || wItem;
+          for (const taskKey of ["minutes", "actions", "receipt"]) {
+            const arr = taskSource[taskKey];
+            if (Array.isArray(arr)) arr.forEach((e) => pushEntry(w, taskKey, e));
+          }
+        }
+      }
+    }
+
+    const flatRows = data?.items || data?.rows || [];
+    if (Array.isArray(flatRows)) {
+      for (const row of flatRows) {
+        if (!row || typeof row !== "object") continue;
+        const w = ensureWindow(row.window_key || row.window || "all");
+        pushEntry(w, row.task, row);
+      }
+    }
+
+    const windows = Array.from(windowMap.values()).filter(
+      (w) => w.tasks.minutes.length || w.tasks.actions.length || w.tasks.receipt.length
+    );
+    windows.sort((a, b) => String(b.window_key).localeCompare(String(a.window_key)));
+    return windows;
+  }
+
+  function renderSourceChipsHtml(stanzaIds) {
+    const ids = Array.isArray(stanzaIds)
+      ? stanzaIds.filter(Boolean)
+      : (stanzaIds ? [stanzaIds] : []);
+    if (!ids.length) return "";
+    return `<span class="minutes-source-chips">${ids.map((sid, idx) =>
+      `<button type="button" class="source-chip-btn" data-jump-stanza="${escapeHtml(sid)}" title="Jump to source message">↗ ${ids.length > 1 ? `#${idx + 1}` : "Msg"}</button>`
+    ).join("")}</span>`;
+  }
+
+  function renderMinutesBulletListHtml(title, items) {
+    if (!Array.isArray(items) || !items.length) return "";
+    const liHtml = items.map((it) => {
+      if (typeof it === "string") {
+        return `<li class="minutes-bullet-item">${escapeHtml(it)}</li>`;
+      }
+      if (!it || typeof it !== "object") return "";
+      const txt = it.text || it.summary || it.title || it.question || it.decision || "";
+      const sids = it.source_stanza_ids || it.stanza_ids || it.stanza_id;
+      return `<li class="minutes-bullet-item">${escapeHtml(txt)}${renderSourceChipsHtml(sids)}</li>`;
+    }).filter(Boolean).join("");
+    if (!liHtml) return "";
+    return `<div class="minutes-subhead">${escapeHtml(title)}</div><ul class="minutes-bullets">${liHtml}</ul>`;
+  }
+
+  function formatActionKindMeta(kind) {
+    const k = String(kind || "task").toLowerCase();
+    if (k === "event") return { key: "event", label: "Event", cls: "badge-kind-event" };
+    if (k === "reminder") return { key: "reminder", label: "Reminder", cls: "badge-kind-reminder" };
+    return { key: "task", label: "Task", cls: "badge-kind-task" };
+  }
+
+  function formatReceiptAmount(amount, currency) {
+    if (amount === null || amount === undefined || amount === "") {
+      return currency ? escapeHtml(String(currency).toUpperCase()) : "—";
+    }
+    const num = Number(amount);
+    const cur = currency ? `${String(currency).trim().toUpperCase()} ` : "";
+    if (!Number.isFinite(num)) return escapeHtml(`${cur}${amount}`);
+    return escapeHtml(`${cur}${num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+  }
+
+  function renderTaskEngineTabsHtml(taskKey, entries, activeEngine) {
+    if (!Array.isArray(entries) || entries.length <= 1) return "";
+    return `<div class="enrich-tabs">${entries.map((e) => {
+      const eng = String(e.engine || "");
+      const active = eng === activeEngine ? " active" : "";
+      return `<button type="button" class="enrich-tab${active}" data-minutes-task="${escapeHtml(taskKey)}" data-minutes-engine="${escapeHtml(eng)}">${escapeHtml(eng || "engine")}</button>`;
+    }).join("")}</div>`;
+  }
+
+  function renderMinutesDrawerBody(reqJid) {
+    const body = $("#info-drawer-body");
+    const windows = state.infoThreadData || [];
+    if (!windows.length) {
+      const cmd = `wa-vault enrich --scope thread --chat ${reqJid}`;
+      body.innerHTML = `
+        <div class="domain-empty-state">
+          <h3>No Thread Minutes Yet</h3>
+          <p>Run local thread extraction for this chat to generate minutes, action items, and receipts.</p>
+          <div class="cmd-snippet">
+            <code>${escapeHtml(cmd)}</code>
+            <button type="button" class="btn btn-sm btn-ghost" data-copy-cmd="${escapeHtml(cmd)}">Copy</button>
+          </div>
+        </div>
+      `;
+      const copyBtn = body.querySelector("[data-copy-cmd]");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", async () => {
+          const ok = await copyTextToClipboard(copyBtn.dataset.copyCmd || "");
+          showToast(ok ? "Copied CLI command" : "Copy failed");
+        });
+      }
+      return;
+    }
+
+    const activeWinKey = windows.some((w) => w.window_key === state.infoThreadWindow)
+      ? state.infoThreadWindow
+      : windows[0].window_key;
+    state.infoThreadWindow = activeWinKey;
+    const win = windows.find((w) => w.window_key === activeWinKey) || windows[0];
+
+    const pickEntry = (taskKey) => {
+      const entries = win.tasks[taskKey] || [];
+      if (!entries.length) return { entries: [], entry: null, engine: "" };
+      const chosen = state.infoThreadEngineByTask[taskKey];
+      const match = entries.find((e) => String(e.engine || "") === chosen) || entries[0];
+      return { entries, entry: match, engine: String(match.engine || "") };
+    };
+
+    const windowSelectorHtml = windows.length > 1
+      ? `<div class="minutes-toolbar">
+           <label class="field-label" for="minutes-window-select">Window</label>
+           <select id="minutes-window-select" class="compact-select minutes-window-select">
+             ${windows.map((w) => `<option value="${escapeHtml(w.window_key)}"${w.window_key === activeWinKey ? " selected" : ""}>${escapeHtml(w.window_key)}</option>`).join("")}
+           </select>
+         </div>`
+      : `<div class="minutes-toolbar"><span class="badge-chat">Window: ${escapeHtml(activeWinKey)}</span></div>`;
+
+    const sectionsHtml = [];
+
+    // Minutes section
+    const minPick = pickEntry("minutes");
+    if (minPick.entry) {
+      const d = minPick.entry;
+      const title = d.title ? `<div class="minutes-title">${escapeHtml(d.title)}</div>` : "";
+      const summary = (d.summary || (!d.title && !d.key_points && d.text))
+        ? `<div class="minutes-summary">${escapeHtml(d.summary || d.text || "")}</div>`
+        : "";
+      const bullets = [
+        renderMinutesBulletListHtml("Key Points", d.key_points),
+        renderMinutesBulletListHtml("Decisions", d.decisions),
+        renderMinutesBulletListHtml("Open Questions", d.open_questions),
+      ].join("");
+      sectionsHtml.push(`
+        <section class="minutes-section">
+          <div class="minutes-section-head">
+            <span class="minutes-section-title">Minutes</span>
+            ${renderTaskEngineTabsHtml("minutes", minPick.entries, minPick.engine)}
+          </div>
+          ${title}${summary}${bullets}
+          ${renderSourceChipsHtml(d.source_stanza_ids || d.stanza_ids || d.stanza_id)}
+        </section>
+      `);
+    }
+
+    // Actions section
+    const actPick = pickEntry("actions");
+    if (actPick.entry) {
+      const d = actPick.entry;
+      const rawItems = Array.isArray(d.items) ? d.items : (Array.isArray(d.actions) ? d.actions : (d.title ? [d] : []));
+      const cardsHtml = rawItems.length
+        ? `<div class="drawer-list">${rawItems.map((it) => {
+            const km = formatActionKindMeta(it.kind);
+            const sids = it.source_stanza_ids || it.stanza_ids || it.stanza_id || d.stanza_id;
+            const firstSid = Array.isArray(sids) ? sids[0] : sids;
+            return `
+              <div class="drawer-card">
+                <div class="drawer-card-top">
+                  <span class="badge ${km.cls}">${escapeHtml(km.label)}</span>
+                  ${it.due_or_start ? `<span class="muted small">${escapeHtml(it.due_or_start)}</span>` : ""}
+                </div>
+                <div class="drawer-card-title" style="white-space:normal">${escapeHtml(it.title || it.summary || "Action item")}</div>
+                <div class="minutes-meta-row" style="margin-top:4px">
+                  ${it.owner ? `<span class="meta-chip">${escapeHtml(it.owner)}</span>` : ""}
+                  ${it.location ? `<span class="meta-chip">${escapeHtml(it.location)}</span>` : ""}
+                </div>
+                ${it.notes ? `<div class="muted small" style="margin-top:4px">${escapeHtml(it.notes)}</div>` : ""}
+                ${firstSid ? `<div style="margin-top:6px"><button type="button" class="link-btn" data-jump-stanza="${escapeHtml(firstSid)}">Jump to message ↗</button></div>` : ""}
+              </div>
+            `;
+          }).join("")}</div>`
+        : (d.text ? `<div class="minutes-summary">${escapeHtml(d.text)}</div>` : "");
+      sectionsHtml.push(`
+        <section class="minutes-section">
+          <div class="minutes-section-head">
+            <span class="minutes-section-title">Actions</span>
+            ${renderTaskEngineTabsHtml("actions", actPick.entries, actPick.engine)}
+          </div>
+          ${cardsHtml}
+        </section>
+      `);
+    }
+
+    // Receipts section
+    const recPick = pickEntry("receipt");
+    if (recPick.entry) {
+      const d = recPick.entry;
+      const rawItems = Array.isArray(d.items) ? d.items : (Array.isArray(d.receipts) ? d.receipts : (d.merchant || d.amount !== undefined || d.total !== undefined ? [d] : []));
+      const cardsHtml = rawItems.length
+        ? `<div class="drawer-list">${rawItems.map((it) => {
+            const sids = it.source_stanza_ids || it.stanza_ids || it.stanza_id || d.stanza_id;
+            const firstSid = Array.isArray(sids) ? sids[0] : sids;
+            return `
+              <div class="drawer-card">
+                <div class="drawer-card-top">
+                  <span class="drawer-card-title">${escapeHtml(it.merchant || it.title || "Receipt")}</span>
+                  <span class="receipt-amount" style="font-size:13px">${formatReceiptAmount(it.amount ?? it.total, it.currency)}</span>
+                </div>
+                <div class="minutes-meta-row" style="margin-top:4px">
+                  ${it.date ? `<span class="muted small">${escapeHtml(it.date)}</span>` : ""}
+                  ${it.category ? `<span class="badge-category">${escapeHtml(it.category)}</span>` : ""}
+                </div>
+                ${it.summary ? `<div class="muted small" style="margin-top:4px">${escapeHtml(it.summary)}</div>` : ""}
+                ${firstSid ? `<div style="margin-top:6px"><button type="button" class="link-btn" data-jump-stanza="${escapeHtml(firstSid)}">Jump to message ↗</button></div>` : ""}
+              </div>
+            `;
+          }).join("")}</div>`
+        : (d.text ? `<div class="minutes-summary">${escapeHtml(d.text)}</div>` : "");
+      sectionsHtml.push(`
+        <section class="minutes-section">
+          <div class="minutes-section-head">
+            <span class="minutes-section-title">Receipts</span>
+            ${renderTaskEngineTabsHtml("receipt", recPick.entries, recPick.engine)}
+          </div>
+          ${cardsHtml}
+        </section>
+      `);
+    }
+
+    body.innerHTML = windowSelectorHtml + sectionsHtml.join("");
+
+    const winSel = body.querySelector("#minutes-window-select");
+    if (winSel) {
+      winSel.addEventListener("change", () => {
+        state.infoThreadWindow = winSel.value;
+        renderMinutesDrawerBody(reqJid);
+      });
+    }
+    body.querySelectorAll("[data-minutes-task]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.infoThreadEngineByTask[btn.dataset.minutesTask] = btn.dataset.minutesEngine;
+        renderMinutesDrawerBody(reqJid);
+      });
+    });
+    body.querySelectorAll("[data-jump-stanza]").forEach((el) => {
+      el.addEventListener("click", () => jumpToStanza(el.dataset.jumpStanza));
+    });
+  }
+
+  async function openInfoMinutes() {
+    if (!state.activeChatJid) return;
+    const reqJid = state.activeChatJid;
+    const seq = ++infoLoadSeq;
+
+    state.infoView = "minutes";
+    $("#info-drawer-back").classList.remove("hidden");
+    $("#info-drawer-title").textContent = "Minutes & Actions";
+    const body = $("#info-drawer-body");
+    body.innerHTML = loadingMarkup("Loading…");
+
+    let data;
+    try {
+      data = await api(`/api/chats/${encodeURIComponent(reqJid)}/thread-enrichments`);
+    } catch (err) {
+      if (seq !== infoLoadSeq || state.activeChatJid !== reqJid) return;
+      body.innerHTML = `<div class="muted small" style="padding:12px 0">${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== infoLoadSeq || state.activeChatJid !== reqJid) return;
+
+    state.infoThreadData = data && data.has_enrich === false ? [] : normalizeThreadEnrichments(data);
+    renderMinutesDrawerBody(reqJid);
+  }
+
   function toggleInfoDrawer(force) {
     if (!state.activeChatJid) return;
     state.infoOpen = typeof force === "boolean" ? force : !state.infoOpen;
@@ -2136,6 +2482,16 @@
   $("#mobile-chat-back-btn").addEventListener("click", () => {
     setMobileChatOpen(false);
     if (state.infoOpen) toggleInfoDrawer(false);
+  });
+  $("#conv-minutes-btn").addEventListener("click", () => {
+    if (!state.activeChatJid) return;
+    if (state.infoOpen && state.infoView === "minutes") {
+      toggleInfoDrawer(false);
+      return;
+    }
+    state.infoOpen = true;
+    $("#info-drawer").classList.remove("hidden");
+    openInfoMinutes();
   });
   $("#conv-info-btn").addEventListener("click", () => toggleInfoDrawer());
   $("#conv-avatar").addEventListener("click", () => toggleInfoDrawer());
@@ -3344,6 +3700,14 @@
     state.storageChats = [];
     state.storageByJid = new Map();
     state.selectedStorageJids.clear();
+    state.receiptsItems = [];
+    state.receiptsCategory = "";
+    state.actionsItems = [];
+    state.actionsKind = "";
+    state.actionsCounts = { event: 0, task: 0, reminder: 0 };
+    state.infoThreadData = null;
+    state.infoThreadWindow = null;
+    state.infoThreadEngineByTask = {};
     state.sourcesCache = [];
     state.lastBackupCheck = null;
     state.latestSnapshotDate = null;
@@ -3355,6 +3719,15 @@
     $("#global-search-banner").classList.add("hidden");
     $("#global-search-clear").classList.add("hidden");
     $("#sidebar-search-input").value = "";
+    $("#receipts-search").value = "";
+    $("#receipts-chat-filter").value = "";
+    $("#receipts-currency-filter").value = "";
+    $("#receipts-list").innerHTML = "";
+    $("#actions-search").value = "";
+    $("#actions-chat-filter").value = "";
+    $("#actions-list").innerHTML = "";
+    $$("#receipts-category-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.category || "") === ""));
+    $$("#actions-kind-pills .pill").forEach((p) => p.classList.toggle("active", (p.dataset.kind || "") === ""));
     $("#conversation-active").classList.add("hidden");
     $("#conversation-empty").classList.remove("hidden");
     $("#info-drawer").classList.add("hidden");
@@ -3656,8 +4029,7 @@
       if (!st || !st.needs_location) {
         await Promise.all([loadSidebarChats(), checkBackups()]);
       }
-      if (state.view === "storage") loadStorageTable();
-      if (state.view === "sources") loadSources();
+      reloadActivePanelView();
       showToast(`Switched to ${state.activeLocation?.name || "storage location"}`);
     } catch (err) {
       showToast(err.message);
@@ -3680,8 +4052,7 @@
     if (!st || !st.needs_location) {
       await Promise.all([loadSidebarChats(), checkBackups()]);
     }
-    if (state.view === "storage") loadStorageTable();
-    if (state.view === "sources") loadSources();
+    reloadActivePanelView();
     return res;
   }
 
@@ -3702,8 +4073,7 @@
         openSetupLocationModal();
       } else {
         await Promise.all([loadSidebarChats(), checkBackups()]);
-        if (state.view === "storage") loadStorageTable();
-        if (state.view === "sources") loadSources();
+        reloadActivePanelView();
       }
       showToast(`Removed "${loc.name}" from list (files kept on disk).`);
     } catch (err) {
@@ -3921,8 +4291,7 @@
           if (!status || !status.needs_location) {
             await Promise.all([loadSidebarChats(), checkBackups()]);
           }
-          if (state.view === "storage") loadStorageTable();
-          if (state.view === "sources") loadSources();
+          reloadActivePanelView();
         }
       } catch (e) {
         console.error(e);
@@ -4059,6 +4428,344 @@
           showToast(err.message);
         }
       },
+    });
+  });
+
+  // =========================================================================
+  // Part B Slice 3: Receipts & Calendar/Actions Domain Views
+  // =========================================================================
+  let receiptsLoadSeq = 0;
+  let actionsLoadSeq = 0;
+
+  function syncChatFilterOptions(selectEl, items, extraChats = []) {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    const byJid = new Map();
+    for (const c of state.allChats) {
+      if (c?.chat_jid) byJid.set(c.chat_jid, c.display_name || c.chat_jid);
+    }
+    for (const it of [...(extraChats || []), ...(items || [])]) {
+      if (it?.chat_jid && !byJid.has(it.chat_jid)) {
+        byJid.set(it.chat_jid, it.chat_name || it.chat_jid);
+      }
+    }
+    const sorted = Array.from(byJid.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+    selectEl.innerHTML = `<option value="">All chats</option>` + sorted
+      .map(([jid, name]) => `<option value="${escapeHtml(jid)}">${escapeHtml(name)}</option>`)
+      .join("");
+    if (prev && byJid.has(prev)) selectEl.value = prev;
+  }
+
+  function syncCurrencyFilterOptions(selectEl, items, extraCurrencies = []) {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    const set = new Set();
+    for (const c of extraCurrencies || []) {
+      if (c) set.add(String(c).trim().toUpperCase());
+    }
+    for (const it of items || []) {
+      if (it?.currency) set.add(String(it.currency).trim().toUpperCase());
+    }
+    if (prev) set.add(prev);
+    const sorted = Array.from(set).sort();
+    selectEl.innerHTML = `<option value="">All currencies</option>` + sorted
+      .map((cur) => `<option value="${escapeHtml(cur)}">${escapeHtml(cur)}</option>`)
+      .join("");
+    if (prev) selectEl.value = prev;
+  }
+
+  function renderReceiptsKpis(items) {
+    $("#kpi-receipts-count").textContent = items.length.toLocaleString();
+    const byCur = new Map();
+    let pricedCount = 0;
+    for (const it of items) {
+      const rawAmt = it.amount ?? it.total;
+      const amt = rawAmt !== null && rawAmt !== undefined && rawAmt !== "" ? Number(rawAmt) : NaN;
+      if (!Number.isFinite(amt)) continue;
+      pricedCount += 1;
+      const cur = it.currency ? String(it.currency).trim().toUpperCase() : "—";
+      byCur.set(cur, (byCur.get(cur) || 0) + amt);
+    }
+    const curEntries = Array.from(byCur.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    $("#kpi-receipts-count-sub").textContent = `${curEntries.length} currenc${curEntries.length === 1 ? "y" : "ies"}`;
+    if (!curEntries.length) {
+      $("#kpi-receipts-totals").textContent = "—";
+      $("#kpi-receipts-totals-sub").textContent = items.length ? "No numeric amounts extracted" : "Computed from displayed receipts";
+      return;
+    }
+    $("#kpi-receipts-totals").textContent = curEntries
+      .map(([cur, sum]) => `${cur === "—" ? "" : cur + " "}${sum.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+      .join(" · ");
+    $("#kpi-receipts-totals-sub").textContent = `From ${pricedCount.toLocaleString()} of ${items.length.toLocaleString()} displayed`;
+  }
+
+  function renderReceiptsList(items, hasFilters) {
+    const listEl = $("#receipts-list");
+    if (!items.length) {
+      const cmd = "wa-vault enrich --vault <dir> --scope thread --task receipt";
+      listEl.innerHTML = `
+        <div class="domain-empty-state">
+          <h3>${hasFilters ? "No receipts match these filters" : "No Extracted Receipts Yet"}</h3>
+          <p>${hasFilters ? "Try clearing your search, chat, currency, or category filters." : "Run local receipt extraction on your vault to populate merchant totals and deep links."}</p>
+          <div class="cmd-snippet"><code>${escapeHtml(cmd)}</code></div>
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = `<div class="domain-card-grid">${items.map((it) => {
+      const merchant = it.merchant || it.title || "Unknown Merchant";
+      const dateStr = it.date || (it.sent_ts ? fmtDate(it.sent_ts) : "") || it.window_key || "";
+      const hasThumb = it.media_sha256 && String(it.media_mime || "").toLowerCase().startsWith("image/");
+      const thumbUrl = hasThumb ? mediaUrlFor(it.media_sha256) : "";
+      const thumbHtml = hasThumb
+        ? `<img class="receipt-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" data-receipt-lightbox="${escapeHtml(thumbUrl)}" data-caption="${escapeHtml(merchant)}" data-stanza="${escapeHtml(it.stanza_id || "")}" alt="Receipt">`
+        : "";
+      const chatLabel = it.chat_name || it.chat_jid || "Chat";
+      const summary = it.summary || it.notes || it.text || "";
+      return `
+        <article class="receipt-card">
+          <div class="receipt-card-body">
+            ${thumbHtml}
+            <div class="receipt-main">
+              <div class="receipt-card-top">
+                <span class="receipt-merchant">${escapeHtml(merchant)}</span>
+                <span class="receipt-amount">${formatReceiptAmount(it.amount ?? it.total, it.currency)}</span>
+              </div>
+              <div class="receipt-meta-row">
+                ${dateStr ? `<span class="muted small">${escapeHtml(dateStr)}</span>` : ""}
+                ${it.category ? `<span class="badge-category">${escapeHtml(it.category)}</span>` : ""}
+              </div>
+              ${summary ? `<div class="receipt-summary">${escapeHtml(summary)}</div>` : ""}
+            </div>
+          </div>
+          <div class="receipt-card-foot">
+            <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
+            ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+          </div>
+        </article>
+      `;
+    }).join("")}</div>`;
+
+    listEl.querySelectorAll("[data-open-chat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.stanza;
+        openChat(btn.dataset.openChat, sid ? { aroundStanzaId: sid } : {});
+      });
+    });
+    listEl.querySelectorAll("[data-receipt-lightbox]").forEach((img) => {
+      img.addEventListener("click", () => {
+        openLightbox(img.dataset.receiptLightbox, img.dataset.caption || "", img.dataset.stanza || null);
+      });
+    });
+  }
+
+  async function loadReceiptsView() {
+    const seq = ++receiptsLoadSeq;
+    const listEl = $("#receipts-list");
+    listEl.innerHTML = loadingMarkup("Loading receipts…");
+
+    const q = $("#receipts-search").value.trim();
+    const chatJid = $("#receipts-chat-filter").value;
+    const currency = $("#receipts-currency-filter").value;
+    const category = state.receiptsCategory;
+
+    const params = new URLSearchParams({ limit: "200" });
+    if (q) params.set("q", q);
+    if (chatJid) params.set("chat_jid", chatJid);
+    if (currency) params.set("currency", currency);
+    if (category) params.set("category", category);
+
+    let data;
+    try {
+      data = await api(`/api/enrichments/receipts?${params}`);
+    } catch (err) {
+      if (seq !== receiptsLoadSeq) return;
+      state.receiptsItems = [];
+      renderReceiptsKpis([]);
+      listEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load receipts: ${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== receiptsLoadSeq) return;
+
+    const items = Array.isArray(data?.items) ? data.items : (Array.isArray(data?.receipts) ? data.receipts : []);
+    state.receiptsItems = items;
+    syncChatFilterOptions($("#receipts-chat-filter"), items, data?.chats || []);
+    syncCurrencyFilterOptions($("#receipts-currency-filter"), items, data?.currencies || []);
+    renderReceiptsKpis(items);
+    const hasFilters = Boolean(q || chatJid || currency || category);
+    renderReceiptsList(items, hasFilters);
+  }
+
+  function formatAgendaDateHeading(dayKey) {
+    if (!dayKey || dayKey === "Undated") return "Undated";
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
+    if (!m) return dayKey;
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    if (Number.isNaN(dt.getTime())) return dayKey;
+    return `${dayKey} · ${dt.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}`;
+  }
+
+  function renderActionsKpis(items, countsByKind) {
+    const counts = { event: 0, task: 0, reminder: 0 };
+    if (countsByKind && typeof countsByKind === "object") {
+      counts.event = Number(countsByKind.event || 0);
+      counts.task = Number(countsByKind.task || 0);
+      counts.reminder = Number(countsByKind.reminder || 0);
+    } else {
+      for (const it of items) {
+        const k = formatActionKindMeta(it.kind).key;
+        counts[k] = (counts[k] || 0) + 1;
+      }
+    }
+    const total = countsByKind && countsByKind.total !== undefined
+      ? Number(countsByKind.total)
+      : (counts.event + counts.task + counts.reminder || items.length);
+    $("#kpi-actions-total").textContent = total.toLocaleString();
+    $("#kpi-actions-events").textContent = counts.event.toLocaleString();
+    $("#kpi-actions-tasks").textContent = counts.task.toLocaleString();
+    $("#kpi-actions-reminders").textContent = counts.reminder.toLocaleString();
+  }
+
+  function renderActionsAgenda(items, hasFilters) {
+    const listEl = $("#actions-list");
+    if (!items.length) {
+      const cmd = "wa-vault enrich --vault <dir> --scope thread --task actions";
+      listEl.innerHTML = `
+        <div class="domain-empty-state">
+          <h3>${hasFilters ? "No actions match these filters" : "No Extracted Events or Tasks Yet"}</h3>
+          <p>${hasFilters ? "Try clearing your search, chat, or kind filters." : "Run local action extraction on your vault to view chronological events, tasks, and reminders."}</p>
+          <div class="cmd-snippet"><code>${escapeHtml(cmd)}</code></div>
+        </div>
+      `;
+      return;
+    }
+
+    const groups = new Map();
+    for (const it of items) {
+      const rawDate = String(it.due_or_start || "").trim();
+      const match = /^(\d{4}-\d{2}-\d{2})/.exec(rawDate);
+      const dayKey = match ? match[1] : "Undated";
+      if (!groups.has(dayKey)) groups.set(dayKey, []);
+      groups.get(dayKey).push(it);
+    }
+    const sortedKeys = Array.from(groups.keys()).sort((a, b) => {
+      if (a === "Undated") return 1;
+      if (b === "Undated") return -1;
+      return a.localeCompare(b);
+    });
+
+    listEl.innerHTML = `<div class="agenda-list">${sortedKeys.map((dayKey) => {
+      const groupItems = groups.get(dayKey);
+      const cardsHtml = groupItems.map((it) => {
+        const km = formatActionKindMeta(it.kind);
+        const chatLabel = it.chat_name || it.chat_jid || "Chat";
+        const notes = it.notes || it.summary || "";
+        return `
+          <article class="action-card">
+            <div class="action-card-top">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
+                <span class="badge ${km.cls}">${escapeHtml(km.label)}</span>
+                <span class="action-title">${escapeHtml(it.title || it.summary || "Untitled action")}</span>
+              </div>
+              ${it.due_or_start ? `<span class="muted small" style="white-space:nowrap">${escapeHtml(it.due_or_start)}</span>` : ""}
+            </div>
+            ${(it.owner || it.location) ? `
+              <div class="action-meta-chips">
+                ${it.owner ? `<span class="meta-chip">Owner: ${escapeHtml(it.owner)}</span>` : ""}
+                ${it.location ? `<span class="meta-chip">Loc: ${escapeHtml(it.location)}</span>` : ""}
+              </div>
+            ` : ""}
+            ${notes ? `<div class="action-notes">${escapeHtml(notes)}</div>` : ""}
+            <div class="action-card-foot">
+              <span class="badge-chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
+              ${it.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(it.chat_jid)}" data-stanza="${escapeHtml(it.stanza_id || "")}">Jump to message ↗</button>` : ""}
+            </div>
+          </article>
+        `;
+      }).join("");
+      return `
+        <section class="agenda-group">
+          <div class="agenda-date-header">
+            <span>${escapeHtml(formatAgendaDateHeading(dayKey))}</span>
+            <span class="muted small">${groupItems.length} item${groupItems.length === 1 ? "" : "s"}</span>
+          </div>
+          <div class="agenda-items">${cardsHtml}</div>
+        </section>
+      `;
+    }).join("")}</div>`;
+
+    listEl.querySelectorAll("[data-open-chat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.stanza;
+        openChat(btn.dataset.openChat, sid ? { aroundStanzaId: sid } : {});
+      });
+    });
+  }
+
+  async function loadActionsView() {
+    const seq = ++actionsLoadSeq;
+    const listEl = $("#actions-list");
+    listEl.innerHTML = loadingMarkup("Loading actions…");
+
+    const q = $("#actions-search").value.trim();
+    const chatJid = $("#actions-chat-filter").value;
+    const kind = state.actionsKind;
+
+    const params = new URLSearchParams({ limit: "200" });
+    if (kind) params.set("kind", kind);
+    if (chatJid) params.set("chat_jid", chatJid);
+    if (q) params.set("q", q);
+
+    let data;
+    try {
+      data = await api(`/api/enrichments/actions?${params}`);
+    } catch (err) {
+      if (seq !== actionsLoadSeq) return;
+      state.actionsItems = [];
+      renderActionsKpis([], null);
+      listEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load actions: ${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== actionsLoadSeq) return;
+
+    const items = Array.isArray(data?.items) ? data.items : (Array.isArray(data?.actions) ? data.actions : []);
+    state.actionsItems = items;
+    state.actionsCounts = data?.counts_by_kind || null;
+    syncChatFilterOptions($("#actions-chat-filter"), items, data?.chats || []);
+    renderActionsKpis(items, state.actionsCounts);
+    const hasFilters = Boolean(kind || chatJid || q);
+    renderActionsAgenda(items, hasFilters);
+  }
+
+  let receiptsSearchDebounce = null;
+  $("#receipts-search").addEventListener("input", () => {
+    clearTimeout(receiptsSearchDebounce);
+    receiptsSearchDebounce = setTimeout(loadReceiptsView, 180);
+  });
+  $("#receipts-chat-filter").addEventListener("change", loadReceiptsView);
+  $("#receipts-currency-filter").addEventListener("change", loadReceiptsView);
+  $("#receipts-refresh-btn").addEventListener("click", loadReceiptsView);
+  $$("#receipts-category-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.receiptsCategory = pill.dataset.category || "";
+      $$("#receipts-category-pills .pill").forEach((p) => p.classList.toggle("active", p === pill));
+      loadReceiptsView();
+    });
+  });
+
+  let actionsSearchDebounce = null;
+  $("#actions-search").addEventListener("input", () => {
+    clearTimeout(actionsSearchDebounce);
+    actionsSearchDebounce = setTimeout(loadActionsView, 180);
+  });
+  $("#actions-chat-filter").addEventListener("change", loadActionsView);
+  $("#actions-refresh-btn").addEventListener("click", loadActionsView);
+  $$("#actions-kind-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.actionsKind = pill.dataset.kind || "";
+      $$("#actions-kind-pills .pill").forEach((p) => p.classList.toggle("active", p === pill));
+      loadActionsView();
     });
   });
 

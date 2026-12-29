@@ -207,6 +207,410 @@ func handleTranscript(sha: String, path: String, engineId: String) async {
     }
 }
 
+@available(macOS 26.0, *)
+func fmOptionalString(_ dict: [String: Any], _ key: String) -> Any {
+    guard let val = dict[key] as? String else { return NSNull() }
+    let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? NSNull() : trimmed
+}
+
+@available(macOS 26.0, *)
+func fmOptionalNumber(_ dict: [String: Any], _ key: String) -> Any {
+    if let n = dict[key] as? NSNumber {
+        return n.doubleValue
+    }
+    if let d = dict[key] as? Double {
+        return d
+    }
+    return NSNull()
+}
+
+@available(macOS 26.0, *)
+func fmMapRefs(_ raw: Any?, refMap: [String: String]) -> [String] {
+    guard let arr = raw as? [String] else { return [] }
+    var seen = Set<String>()
+    var out: [String] = []
+    for tag in arr {
+        let key = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sid = refMap[key], !seen.contains(sid) {
+            seen.insert(sid)
+            out.append(sid)
+        }
+    }
+    return out
+}
+
+@available(macOS 26.0, *)
+func buildThreadSchema(task: String) throws -> GenerationSchema {
+    let strSchema = DynamicGenerationSchema(type: String.self)
+    let strArrSchema = DynamicGenerationSchema(arrayOf: strSchema)
+    switch task {
+    case "minutes":
+        let itemSchema = DynamicGenerationSchema(
+            name: "MinutesItem",
+            properties: [
+                DynamicGenerationSchema.Property(
+                    name: "text",
+                    description: "Concise bullet statement grounded in the transcript.",
+                    schema: strSchema
+                ),
+                DynamicGenerationSchema.Property(
+                    name: "refs",
+                    description: "Exact message tags like M1, M2 supporting this item.",
+                    schema: strArrSchema
+                ),
+            ]
+        )
+        let itemArr = DynamicGenerationSchema(arrayOf: DynamicGenerationSchema(referenceTo: "MinutesItem"))
+        let root = DynamicGenerationSchema(
+            name: "MinutesOutput",
+            properties: [
+                DynamicGenerationSchema.Property(name: "title", description: "Short window title.", schema: strSchema),
+                DynamicGenerationSchema.Property(name: "summary", description: "Brief narrative summary.", schema: strSchema),
+                DynamicGenerationSchema.Property(name: "key_points", description: "Main topics discussed.", schema: itemArr),
+                DynamicGenerationSchema.Property(name: "decisions", description: "Concrete decisions reached.", schema: itemArr),
+                DynamicGenerationSchema.Property(name: "open_questions", description: "Unresolved questions or follow-ups.", schema: itemArr),
+            ]
+        )
+        return try GenerationSchema(root: root, dependencies: [itemSchema])
+
+    case "actions":
+        let kindSchema = DynamicGenerationSchema(
+            name: "ActionKind",
+            anyOf: ["task", "reminder", "event"]
+        )
+        let actionSchema = DynamicGenerationSchema(
+            name: "ActionItem",
+            properties: [
+                DynamicGenerationSchema.Property(name: "kind", schema: kindSchema),
+                DynamicGenerationSchema.Property(name: "title", description: "Clear actionable title.", schema: strSchema),
+                DynamicGenerationSchema.Property(name: "due_or_start", description: "Date/time phrase if stated.", schema: strSchema, isOptional: true),
+                DynamicGenerationSchema.Property(name: "owner", description: "Person responsible if stated.", schema: strSchema, isOptional: true),
+                DynamicGenerationSchema.Property(name: "location", description: "Place or venue if stated.", schema: strSchema, isOptional: true),
+                DynamicGenerationSchema.Property(name: "notes", description: "Short extra detail if stated.", schema: strSchema, isOptional: true),
+                DynamicGenerationSchema.Property(name: "ref", description: "Exact source message tag like M1.", schema: strSchema),
+            ]
+        )
+        let root = DynamicGenerationSchema(
+            name: "ActionsOutput",
+            properties: [
+                DynamicGenerationSchema.Property(
+                    name: "items",
+                    description: "Concrete tasks, reminders, or events; empty array if none.",
+                    schema: DynamicGenerationSchema(arrayOf: actionSchema)
+                ),
+            ]
+        )
+        return try GenerationSchema(root: root, dependencies: [])
+
+    case "receipt":
+        let catSchema = DynamicGenerationSchema(
+            name: "ReceiptCategory",
+            anyOf: ["food", "transport", "shopping", "bills", "tech", "travel", "other"]
+        )
+        let receiptSchema = DynamicGenerationSchema(
+            name: "ReceiptItem",
+            properties: [
+                DynamicGenerationSchema.Property(name: "merchant", description: "Merchant or vendor name.", schema: strSchema),
+                DynamicGenerationSchema.Property(name: "date", description: "Receipt date if shown.", schema: strSchema, isOptional: true),
+                DynamicGenerationSchema.Property(name: "currency", description: "Currency code or symbol like HKD, USD, HK$.", schema: strSchema, isOptional: true),
+                DynamicGenerationSchema.Property(name: "total", description: "Total amount paid as a number if shown.", schema: DynamicGenerationSchema(type: Double.self), isOptional: true),
+                DynamicGenerationSchema.Property(name: "category", schema: catSchema),
+                DynamicGenerationSchema.Property(name: "summary", description: "Brief description of items/payment.", schema: strSchema),
+                DynamicGenerationSchema.Property(name: "ref", description: "Exact source message tag like M1.", schema: strSchema),
+            ]
+        )
+        let root = DynamicGenerationSchema(
+            name: "ReceiptOutput",
+            properties: [
+                DynamicGenerationSchema.Property(
+                    name: "receipts",
+                    description: "Only actual purchase receipts, invoices, or payment confirmations; empty array if none.",
+                    schema: DynamicGenerationSchema(arrayOf: receiptSchema)
+                ),
+            ]
+        )
+        return try GenerationSchema(root: root, dependencies: [])
+
+    default:
+        throw NSError(domain: "AppleEnrich", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unsupported thread task: \(task)"])
+    }
+}
+
+@available(macOS 26.0, *)
+func buildThreadInstructions(task: String, langHint: String) -> String {
+    let langRule = (langHint.isEmpty || langHint == "auto")
+        ? "Match the conversation language naturally (Hong Kong Traditional Chinese or English)."
+        : "Respond in language: \(langHint)."
+    let refRule = "Each message starts with a tag like [M1]. Cite ONLY exact tags present in the transcript (e.g. \"M1\"). Never invent tags or facts."
+    switch task {
+    case "minutes":
+        return "You summarize a WhatsApp chat window into structured meeting-style minutes. \(langRule) \(refRule) Keep points concise and grounded strictly in the messages."
+    case "actions":
+        return "You extract concrete tasks, reminders, and scheduled events from a WhatsApp chat window. \(langRule) \(refRule) If no concrete task, reminder, or event exists, return items: []. Do not invent dates, owners, or locations."
+    case "receipt":
+        return "You extract real purchase receipts, invoices, and payment confirmations from a WhatsApp chat window (including attached Media OCR text). \(langRule) \(refRule) Strictly return receipts: [] if no real receipt, invoice, or payment confirmation exists. Never fabricate receipts from casual chatter."
+    default:
+        return "Extract structured data strictly grounded in the transcript. \(langRule) \(refRule)"
+    }
+}
+
+@available(macOS 26.0, *)
+func sanitizeThreadOutput(
+    task: String,
+    raw: [String: Any],
+    refMap: [String: String]
+) -> ([String: Any], String) {
+    var searchParts: [String] = []
+    switch task {
+    case "minutes":
+        let title = (raw["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = (raw["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { searchParts.append(title) }
+        if !summary.isEmpty { searchParts.append(summary) }
+
+        func mapSection(_ key: String) -> [[String: Any]] {
+            let arr = raw[key] as? [[String: Any]] ?? []
+            var out: [[String: Any]] = []
+            for item in arr {
+                let text = (item["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty { continue }
+                let sids = fmMapRefs(item["refs"], refMap: refMap)
+                out.append(["text": text, "stanza_ids": sids])
+                searchParts.append(text)
+            }
+            return out
+        }
+
+        let data: [String: Any] = [
+            "title": title,
+            "summary": summary,
+            "key_points": mapSection("key_points"),
+            "decisions": mapSection("decisions"),
+            "open_questions": mapSection("open_questions"),
+        ]
+        return (data, searchParts.joined(separator: "\n"))
+
+    case "actions":
+        let allowedKinds: Set<String> = ["task", "reminder", "event"]
+        let arr = raw["items"] as? [[String: Any]] ?? []
+        var items: [[String: Any]] = []
+        for item in arr {
+            let refTag = (item["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let stanzaId = refMap[refTag] else { continue }
+            let title = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty { continue }
+            let rawKind = (item["kind"] as? String ?? "task").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let kind = allowedKinds.contains(rawKind) ? rawKind : "task"
+            let due = fmOptionalString(item, "due_or_start")
+            let owner = fmOptionalString(item, "owner")
+            let location = fmOptionalString(item, "location")
+            let notes = fmOptionalString(item, "notes")
+            items.append([
+                "kind": kind,
+                "title": title,
+                "due_or_start": due,
+                "owner": owner,
+                "location": location,
+                "notes": notes,
+                "stanza_id": stanzaId,
+            ])
+            var lineParts = [title]
+            if let s = owner as? String { lineParts.append(s) }
+            if let s = location as? String { lineParts.append(s) }
+            if let s = due as? String { lineParts.append(s) }
+            if let s = notes as? String { lineParts.append(s) }
+            searchParts.append(lineParts.joined(separator: " "))
+        }
+        return (["items": items], searchParts.joined(separator: "\n"))
+
+    case "receipt":
+        let allowedCats: Set<String> = ["food", "transport", "shopping", "bills", "tech", "travel", "other"]
+        let arr = raw["receipts"] as? [[String: Any]] ?? []
+        var receipts: [[String: Any]] = []
+        for item in arr {
+            let refTag = (item["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let stanzaId = refMap[refTag] else { continue }
+            let merchant = (item["merchant"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if merchant.isEmpty { continue }
+            let rawCat = (item["category"] as? String ?? "other").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let category = allowedCats.contains(rawCat) ? rawCat : "other"
+            let dateVal = fmOptionalString(item, "date")
+            let currVal = fmOptionalString(item, "currency")
+            let totalVal = fmOptionalNumber(item, "total")
+            let summary = (item["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            receipts.append([
+                "merchant": merchant,
+                "date": dateVal,
+                "currency": currVal,
+                "total": totalVal,
+                "category": category,
+                "summary": summary,
+                "stanza_id": stanzaId,
+            ])
+            var lineParts = [merchant]
+            if let s = dateVal as? String { lineParts.append(s) }
+            if let s = currVal as? String { lineParts.append(s) }
+            if let d = totalVal as? Double { lineParts.append(String(format: "%.2f", d)) }
+            lineParts.append(category)
+            if !summary.isEmpty { lineParts.append(summary) }
+            searchParts.append(lineParts.joined(separator: " "))
+        }
+        return (["receipts": receipts], searchParts.joined(separator: "\n"))
+
+    default:
+        return ([:], "")
+    }
+}
+
+@available(macOS 26.0, *)
+func handleFoundationModels(req: [String: Any], engineId: String) async {
+    let chatJid = (req["chat_jid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let windowKey = (req["window_key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let task = (req["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let langHint = (req["lang_hint"] as? String ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+    let chatName = (req["chat_name"] as? String ?? chatJid).trimmingCharacters(in: .whitespacesAndNewlines)
+
+    guard !chatJid.isEmpty, !windowKey.isEmpty, !task.isEmpty else {
+        emitLine([
+            "chat_jid": chatJid,
+            "window_key": windowKey,
+            "task": task,
+            "engine": engineId,
+            "error": "Missing chat_jid, window_key, or task",
+        ])
+        return
+    }
+
+    let model = SystemLanguageModel.default
+    guard case .available = model.availability else {
+        emitLine([
+            "chat_jid": chatJid,
+            "window_key": windowKey,
+            "task": task,
+            "engine": engineId,
+            "error": "SystemLanguageModel unavailable: \(model.availability)",
+        ])
+        return
+    }
+
+    let messages = req["messages"] as? [[String: Any]] ?? []
+    var refMap: [String: String] = [:]
+    var lines: [String] = []
+    for (idx, msg) in messages.enumerated() {
+        let sid = (msg["stanza_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { continue }
+        let tag = "M\(idx + 1)"
+        let ts = (msg["ts"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = (msg["sender"] as? String ?? "Unknown").trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mediaText = (msg["media_text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var bodyParts: [String] = []
+        if !text.isEmpty { bodyParts.append(text) }
+        if !mediaText.isEmpty { bodyParts.append("Media: \(mediaText)") }
+        if bodyParts.isEmpty { continue }
+        refMap[tag] = sid
+        lines.append("[\(tag)] \(ts) \(sender): \(bodyParts.joined(separator: " | "))")
+    }
+
+    if lines.isEmpty {
+        let (emptyData, emptyText) = sanitizeThreadOutput(task: task, raw: [:], refMap: refMap)
+        emitLine([
+            "chat_jid": chatJid,
+            "window_key": windowKey,
+            "task": task,
+            "engine": engineId,
+            "lang": langHint.isEmpty ? "auto" : langHint,
+            "text": emptyText,
+            "data_json": emptyData,
+            "elapsed_ms": 0,
+        ])
+        return
+    }
+
+    let t0 = nowMs()
+    do {
+        let schema = try buildThreadSchema(task: task)
+        let instructions = buildThreadInstructions(task: task, langHint: langHint)
+        let prompt = """
+        Chat: \(chatName)
+        Window: \(windowKey)
+        Transcript:
+        \(lines.joined(separator: "\n"))
+        """
+        let session = LanguageModelSession(instructions: instructions)
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 1200)
+        let response = try await session.respond(
+            to: prompt,
+            schema: schema,
+            includeSchemaInPrompt: true,
+            options: options
+        )
+        let jsonStr = response.content.jsonString
+        guard let jsonData = jsonStr.data(using: .utf8),
+              let parsed = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            emitLine([
+                "chat_jid": chatJid,
+                "window_key": windowKey,
+                "task": task,
+                "engine": engineId,
+                "error": "Failed to parse generated JSON object",
+            ])
+            return
+        }
+        let (sanitized, plainText) = sanitizeThreadOutput(task: task, raw: parsed, refMap: refMap)
+        emitLine([
+            "chat_jid": chatJid,
+            "window_key": windowKey,
+            "task": task,
+            "engine": engineId,
+            "lang": langHint.isEmpty ? "auto" : langHint,
+            "text": plainText,
+            "data_json": sanitized,
+            "elapsed_ms": Int((nowMs() - t0).rounded()),
+        ])
+    } catch let genErr as LanguageModelSession.GenerationError {
+        let reason: String
+        switch genErr {
+        case .exceededContextWindowSize(let ctx):
+            reason = "exceededContextWindowSize: \(ctx.debugDescription)"
+        case .assetsUnavailable(let ctx):
+            reason = "assetsUnavailable: \(ctx.debugDescription)"
+        case .guardrailViolation(let ctx):
+            reason = "guardrailViolation: \(ctx.debugDescription)"
+        case .unsupportedGuide(let ctx):
+            reason = "unsupportedGuide: \(ctx.debugDescription)"
+        case .unsupportedLanguageOrLocale(let ctx):
+            reason = "unsupportedLanguageOrLocale: \(ctx.debugDescription)"
+        case .decodingFailure(let ctx):
+            reason = "decodingFailure: \(ctx.debugDescription)"
+        case .rateLimited(let ctx):
+            reason = "rateLimited: \(ctx.debugDescription)"
+        case .concurrentRequests(let ctx):
+            reason = "concurrentRequests: \(ctx.debugDescription)"
+        case .refusal(_, let ctx):
+            reason = "refusal: \(ctx.debugDescription)"
+        @unknown default:
+            reason = "generationError: \(genErr)"
+        }
+        emitLine([
+            "chat_jid": chatJid,
+            "window_key": windowKey,
+            "task": task,
+            "engine": engineId,
+            "error": reason,
+        ])
+    } catch {
+        emitLine([
+            "chat_jid": chatJid,
+            "window_key": windowKey,
+            "task": task,
+            "engine": engineId,
+            "error": "\(error)",
+        ])
+    }
+}
+
 @main
 struct AppleEnrichCLI {
     static func main() async {
@@ -231,8 +635,15 @@ struct AppleEnrichCLI {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
             guard let data = trimmed.data(using: .utf8),
-                  let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let sha = req["sha256"] as? String,
+                  let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                emitLine(["engine": engineId, "error": "Invalid JSONL request"])
+                continue
+            }
+            if engineId == "apple-fm-26" {
+                await handleFoundationModels(req: req, engineId: engineId)
+                continue
+            }
+            guard let sha = req["sha256"] as? String,
                   let path = req["path"] as? String else {
                 emitLine(["engine": engineId, "error": "Invalid JSONL request"])
                 continue

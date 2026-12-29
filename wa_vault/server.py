@@ -753,6 +753,15 @@ def _make_handler(app: VaultApp):
             if path.startswith("/api/chats/") and path.endswith("/messages"):
                 jid = unquote(path[len("/api/chats/") : -len("/messages")])
                 return self._handle_get_messages(jid, qs)
+            if path.startswith("/api/chats/") and path.endswith("/thread-enrichments"):
+                jid = unquote(path[len("/api/chats/") : -len("/thread-enrichments")])
+                return self._handle_chat_thread_enrichments(jid, qs)
+            if path == "/api/enrichments/receipts":
+                return self._handle_enrichments_receipts(qs)
+            if path == "/api/enrichments/actions":
+                return self._handle_enrichments_actions(qs)
+            if path == "/api/enrichments/minutes":
+                return self._handle_enrichments_minutes(qs)
             if path == "/api/search":
                 return self._handle_search(qs)
             if path == "/api/export/cleanup-checklist":
@@ -2308,16 +2317,119 @@ def _make_handler(app: VaultApp):
                     d["sender_name"] = (
                         "You"
                         if d.get("is_from_me")
-                        else resolver.resolve(
-                            raw_sjid,
-                            chat_jid=d.get("chat_jid"),
-                            fallback_name=d.get("sender_name"),
-                        )["display_name"]
+                        else (
+                            ""
+                            if d.get("window_key") and not raw_sjid and not d.get("sender_name")
+                            else resolver.resolve(
+                                raw_sjid,
+                                chat_jid=d.get("chat_jid"),
+                                fallback_name=d.get("sender_name"),
+                            )["display_name"]
+                        )
                     )
                     if m_map:
                         d["mentions"] = m_map
                     d.pop("media_sha256", None)
             self._send_json({"results": results})
+
+        def _parse_query_limit(self, qs: dict[str, list[str]], default: int, max_limit: int = 500) -> int:
+            raw = (qs.get("limit", [str(default)])[0] or str(default)).strip()
+            try:
+                val = int(raw)
+            except ValueError:
+                val = default
+            return min(max_limit, max(1, val))
+
+        def _handle_chat_thread_enrichments(self, chat_jid: str, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            task = (qs.get("task", [""])[0] or "").strip() or None
+            window_key = (qs.get("window_key", [""])[0] or "").strip() or None
+            with LayeredVaultReader(vdir, odir) as reader:
+                if not reader.get_chat(chat_jid):
+                    return self._send_json({"error": "Chat not found."}, 404)
+                payload = reader.get_thread_enrichments(chat_jid, task=task, window_key=window_key)
+            self._send_json(payload)
+
+        def _handle_enrichments_receipts(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json(
+                    {"has_enrich": False, "total": 0, "chats": [], "currencies": [], "items": []}
+                )
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            window_key = (qs.get("window_key", [""])[0] or "").strip() or None
+            q = (qs.get("q", [""])[0] or "").strip() or None
+            currency = (qs.get("currency", [""])[0] or "").strip() or None
+            category = (qs.get("category", [""])[0] or "").strip() or None
+            limit = self._parse_query_limit(qs, 200, 500)
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.list_receipts(
+                    chat_jid=chat_jid,
+                    window_key=window_key,
+                    q=q,
+                    currency=currency,
+                    category=category,
+                    limit=limit,
+                )
+            self._send_json(payload)
+
+        def _handle_enrichments_actions(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json(
+                    {
+                        "has_enrich": False,
+                        "total": 0,
+                        "counts_by_kind": {"event": 0, "task": 0, "reminder": 0},
+                        "chats": [],
+                        "items": [],
+                    }
+                )
+            kind = (qs.get("kind", [""])[0] or "").strip() or None
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            window_key = (qs.get("window_key", [""])[0] or "").strip() or None
+            q = (qs.get("q", [""])[0] or "").strip() or None
+            limit = self._parse_query_limit(qs, 200, 500)
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.list_actions(
+                    kind=kind,
+                    chat_jid=chat_jid,
+                    window_key=window_key,
+                    q=q,
+                    limit=limit,
+                )
+            self._send_json(payload)
+
+        def _handle_enrichments_minutes(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"has_enrich": False, "total": 0, "items": []})
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            window_key = (qs.get("window_key", [""])[0] or "").strip() or None
+            q = (qs.get("q", [""])[0] or "").strip() or None
+            limit = self._parse_query_limit(qs, 100, 500)
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.list_minutes(
+                    chat_jid=chat_jid,
+                    window_key=window_key,
+                    q=q,
+                    limit=limit,
+                )
+            self._send_json(payload)
 
         def _handle_export_checklist(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)

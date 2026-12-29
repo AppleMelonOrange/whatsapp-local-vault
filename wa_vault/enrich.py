@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -16,10 +18,25 @@ from pathlib import Path
 from typing import Any
 
 from wa_vault.crypto import chmod_private
-from wa_vault.layered import resolve_overlay_dir
+from wa_vault.identity import UNRESOLVED_LID_LABEL
+from wa_vault.layered import LayeredVaultReader, has_any_layer, resolve_overlay_dir
 from wa_vault.schema import connect_vault
 
 ENRICH_DB_NAME = "enrich.sqlite"
+
+THREAD_TASKS: tuple[str, ...] = ("minutes", "actions", "receipt")
+THREAD_ENGINE_ID = "apple-fm-26"
+DEFAULT_THREAD_ENGINE_ORDER: tuple[str, ...] = (THREAD_ENGINE_ID,)
+DEFAULT_THREAD_MAX_CHARS = 5500
+DEFAULT_THREAD_MAX_TOKENS = 2000
+THREAD_TASKS_BY_ENGINE: dict[str, tuple[str, ...]] = {
+    THREAD_ENGINE_ID: THREAD_TASKS,
+}
+_MEDIA_CONTEXT_TASKS: tuple[str, ...] = ("ocr", "transcript", "describe", "action")
+_RECEIPT_HINT_RE = re.compile(
+    r"(\d|[$€£¥]|HK\$|USD|RMB|CNY|total|receipt|invoice|paid|payment|收據|發票|總計|合計|付款)",
+    re.IGNORECASE,
+)
 
 # Single owner of default engine order per task (no is_primary column in DB).
 DEFAULT_PREFERRED_ENGINES: dict[str, list[str]] = {
@@ -33,6 +50,9 @@ DEFAULT_PREFERRED_ENGINES: dict[str, list[str]] = {
     "describe": ["qwen2.5-vl-3b-1024", "internvl3-9b-1024"],
     "action": ["qwen2.5-vl-3b-1024", "internvl3-9b-1024"],
     "summary": ["apple-fm-26"],
+    "minutes": ["apple-fm-26"],
+    "actions": ["apple-fm-26"],
+    "receipt": ["apple-fm-26"],
 }
 
 IMAGE_MIMES = ("image/",)
@@ -46,6 +66,9 @@ DEFAULT_TASK_ORDER: tuple[str, ...] = (
     "action",
     "labels",
     "summary",
+    "minutes",
+    "actions",
+    "receipt",
 )
 
 VLM_ENGINE_MODELS: dict[str, str] = {
@@ -128,6 +151,49 @@ CREATE TRIGGER IF NOT EXISTS media_enrichments_au AFTER UPDATE ON media_enrichme
     INSERT INTO media_enrichments_fts(rowid, text)
     VALUES (new.rowid, COALESCE(new.text, ''));
 END;
+
+CREATE TABLE IF NOT EXISTS thread_enrichments (
+    chat_jid   TEXT NOT NULL,
+    window_key TEXT NOT NULL,
+    task       TEXT NOT NULL,
+    engine     TEXT NOT NULL,
+    lang       TEXT,
+    text       TEXT,
+    data_json  TEXT,
+    elapsed_ms INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (chat_jid, window_key, task, engine)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_enrich_chat_window
+    ON thread_enrichments (chat_jid, window_key);
+
+CREATE INDEX IF NOT EXISTS idx_thread_enrich_task_engine
+    ON thread_enrichments (task, engine);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS thread_enrichments_fts USING fts5(
+    text,
+    content='thread_enrichments',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS thread_enrichments_ai AFTER INSERT ON thread_enrichments BEGIN
+    INSERT INTO thread_enrichments_fts(rowid, text)
+    VALUES (new.rowid, COALESCE(new.text, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS thread_enrichments_ad AFTER DELETE ON thread_enrichments BEGIN
+    INSERT INTO thread_enrichments_fts(thread_enrichments_fts, rowid, text)
+    VALUES ('delete', old.rowid, COALESCE(old.text, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS thread_enrichments_au AFTER UPDATE ON thread_enrichments BEGIN
+    INSERT INTO thread_enrichments_fts(thread_enrichments_fts, rowid, text)
+    VALUES ('delete', old.rowid, COALESCE(old.text, ''));
+    INSERT INTO thread_enrichments_fts(rowid, text)
+    VALUES (new.rowid, COALESCE(new.text, ''));
+END;
 """
 
 
@@ -170,15 +236,16 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def upsert_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
-    """Persist one adapter result row. Returns False if row is an error or invalid."""
-    if row.get("error"):
-        return False
-    sha256 = str(row.get("sha256") or "").strip()
-    task = str(row.get("task") or "").strip()
-    engine = str(row.get("engine") or "").strip()
-    if not sha256 or not task or not engine:
-        return False
+def has_thread_enrich_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_enrichments'"
+    ).fetchone()
+    return row is not None
+
+
+def _normalize_enrichment_fields(
+    row: dict[str, Any],
+) -> tuple[str | None, str, str | None, int | None, str]:
     lang = row.get("lang")
     lang_str = str(lang).strip() if lang is not None and str(lang).strip() else None
     text = row.get("text")
@@ -193,6 +260,19 @@ def upsert_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
     elapsed_raw = row.get("elapsed_ms")
     elapsed_ms = int(elapsed_raw) if isinstance(elapsed_raw, (int, float)) else None
     created_at = str(row.get("created_at") or _now_iso())
+    return lang_str, text_str, data_json, elapsed_ms, created_at
+
+
+def upsert_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
+    """Persist one adapter result row. Returns False if row is an error or invalid."""
+    if row.get("error"):
+        return False
+    sha256 = str(row.get("sha256") or "").strip()
+    task = str(row.get("task") or "").strip()
+    engine = str(row.get("engine") or "").strip()
+    if not sha256 or not task or not engine:
+        return False
+    lang_str, text_str, data_json, elapsed_ms, created_at = _normalize_enrichment_fields(row)
 
     conn.execute(
         """
@@ -211,7 +291,36 @@ def upsert_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
     return True
 
 
-def _effective_preferred(preferred: dict[str, list[str]] | None) -> dict[str, list[str]]:
+def upsert_thread_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
+    """Persist one thread-window enrichment row. Returns False if row is an error or invalid."""
+    if row.get("error"):
+        return False
+    chat_jid = str(row.get("chat_jid") or "").strip()
+    window_key = str(row.get("window_key") or "").strip()
+    task = str(row.get("task") or "").strip()
+    engine = str(row.get("engine") or "").strip()
+    if not chat_jid or not window_key or not task or not engine:
+        return False
+    lang_str, text_str, data_json, elapsed_ms, created_at = _normalize_enrichment_fields(row)
+
+    conn.execute(
+        """
+        INSERT INTO thread_enrichments
+            (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_jid, window_key, task, engine) DO UPDATE SET
+            lang = excluded.lang,
+            text = excluded.text,
+            data_json = excluded.data_json,
+            elapsed_ms = excluded.elapsed_ms,
+            created_at = excluded.created_at
+        """,
+        (chat_jid, window_key, task, engine, lang_str, text_str, data_json, elapsed_ms, created_at),
+    )
+    return True
+
+
+def effective_preferred_engines(preferred: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
     merged = {k: list(v) for k, v in DEFAULT_PREFERRED_ENGINES.items()}
     if isinstance(preferred, dict):
         for k, v in preferred.items():
@@ -220,12 +329,26 @@ def _effective_preferred(preferred: dict[str, list[str]] | None) -> dict[str, li
     return merged
 
 
+def preferred_engine_rank(
+    task: str,
+    engine: str,
+    preferred: dict[str, list[str]] | None = None,
+) -> tuple[int, str]:
+    """Return canonical (preference_index, engine) sort key for a (task, engine) pair."""
+    order = effective_preferred_engines(preferred).get(task, [])
+    try:
+        idx = order.index(engine)
+    except ValueError:
+        idx = len(order)
+    return (idx, engine)
+
+
 def group_enrichments_by_sha(
     rows: list[sqlite3.Row | dict[str, Any]],
     preferred: dict[str, list[str]] | None = None,
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
     """Group enrichment rows as {sha256: {task: [entry, ...]}}, ordered by preference."""
-    pref = _effective_preferred(preferred)
+    pref = effective_preferred_engines(preferred)
     grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for raw in rows:
         r = dict(raw)
@@ -249,10 +372,375 @@ def group_enrichments_by_sha(
 
     for tasks_map in grouped.values():
         for task, entries in tasks_map.items():
-            order = pref.get(task, [])
-            rank = {eng: idx for idx, eng in enumerate(order)}
-            entries.sort(key=lambda e: (rank.get(e["engine"], len(order)), e["engine"]))
+            entries.sort(key=lambda e: preferred_engine_rank(task, e["engine"], pref))
     return grouped
+
+
+def window_key_for_ts(sent_ts: float | int, window: str = "month") -> str:
+    """Format a UTC Unix timestamp into a thread window key (YYYY-MM or YYYY-MM-DD)."""
+    dt = datetime.fromtimestamp(float(sent_ts), tz=timezone.utc)
+    if window == "month":
+        return dt.strftime("%Y-%m")
+    if window == "day":
+        return dt.strftime("%Y-%m-%d")
+    raise ValueError(f"Unsupported window: {window!r}")
+
+
+def _fmt_msg_ts(sent_ts: float | int) -> str:
+    return datetime.fromtimestamp(float(sent_ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def _estimate_prompt_tokens(text: str) -> int:
+    """Conservative token estimate for mixed CJK/ASCII text (~1.1/non-ASCII, ~1/3.5 ASCII, +10/line)."""
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_chars = len(text) - ascii_chars
+    lines = text.count("\n") + 1
+    return math.ceil(non_ascii_chars * 1.1 + ascii_chars / 3.5) + lines * 10
+
+
+def _msg_char_cost(msg: dict[str, Any]) -> int:
+    return len(msg["sender"]) + len(msg["ts"]) + len(msg["text"]) + len(msg["media_text"]) + 16
+
+
+def _msg_token_cost(msg: dict[str, Any]) -> int:
+    line = " ".join(p for p in (msg["ts"], msg["sender"], msg["text"], msg["media_text"]) if p)
+    return _estimate_prompt_tokens(line)
+
+
+def _apply_char_budget(msg: dict[str, Any], budget: int) -> dict[str, Any]:
+    text = msg["text"]
+    media_text = msg["media_text"]
+    if len(text) + len(media_text) <= budget:
+        return msg
+    trimmed = dict(msg)
+    if not media_text:
+        trimmed["text"] = text[:budget]
+    elif not text:
+        trimmed["media_text"] = media_text[:budget]
+    else:
+        half = budget // 2
+        if len(text) <= half:
+            trimmed["media_text"] = media_text[: budget - len(text)]
+        elif len(media_text) <= half:
+            trimmed["text"] = text[: budget - len(media_text)]
+        else:
+            trimmed["text"] = text[:half]
+            trimmed["media_text"] = media_text[: budget - half]
+    return trimmed
+
+
+def _trim_single_message(
+    msg: dict[str, Any],
+    *,
+    max_chars: int,
+    max_tokens: int,
+) -> dict[str, Any]:
+    overhead = len(msg["sender"]) + len(msg["ts"]) + 16
+    trimmed = _apply_char_budget(msg, max(0, max_chars - overhead))
+    while trimmed["text"] or trimmed["media_text"]:
+        tok_cost = _msg_token_cost(trimmed)
+        if tok_cost <= max_tokens:
+            break
+        cur_len = len(trimmed["text"]) + len(trimmed["media_text"])
+        ratio = max(0.0, min(0.9, (max_tokens * 0.9) / max(tok_cost, 1)))
+        next_budget = min(cur_len - 1, max(0, int(cur_len * ratio)))
+        trimmed = _apply_char_budget(trimmed, next_budget)
+    return trimmed
+
+
+def _pack_window_messages(
+    msgs: list[dict[str, Any]],
+    *,
+    task: str,
+    max_chars: int,
+    max_tokens: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    costs = [(_msg_char_cost(m), _msg_token_cost(m)) for m in msgs]
+    total_chars = sum(c for c, _ in costs)
+    total_tokens = sum(t for _, t in costs)
+    if total_chars <= max_chars and total_tokens <= max_tokens:
+        selected = msgs
+        truncated = False
+    else:
+        if task == "receipt":
+            priority_idxs = [
+                idx
+                for idx, m in enumerate(msgs)
+                if m["_has_ocr"] or _RECEIPT_HINT_RE.search(f"{m['text']} {m['media_text']}")
+            ]
+            priority_set = set(priority_idxs)
+            other_idxs = [idx for idx in range(len(msgs)) if idx not in priority_set]
+            scan_order = list(reversed(priority_idxs)) + list(reversed(other_idxs))
+            fallback_idx = priority_idxs[-1] if priority_idxs else len(msgs) - 1
+        else:
+            scan_order = list(range(len(msgs) - 1, -1, -1))
+            fallback_idx = len(msgs) - 1
+
+        chosen: set[int] = set()
+        used_chars = 0
+        used_tokens = 0
+        for idx in scan_order:
+            c_cost, t_cost = costs[idx]
+            if used_chars + c_cost <= max_chars and used_tokens + t_cost <= max_tokens:
+                chosen.add(idx)
+                used_chars += c_cost
+                used_tokens += t_cost
+        if chosen:
+            selected = [msgs[i] for i in sorted(chosen)]
+        else:
+            selected = [
+                _trim_single_message(
+                    msgs[fallback_idx],
+                    max_chars=max_chars,
+                    max_tokens=max_tokens,
+                )
+            ]
+        truncated = True
+
+    cleaned = [
+        {
+            "stanza_id": m["stanza_id"],
+            "ts": m["ts"],
+            "sender": m["sender"],
+            "text": m["text"],
+            "media_text": m["media_text"],
+        }
+        for m in selected
+    ]
+    return cleaned, truncated
+
+
+def _load_media_context_by_sha(
+    enrich_conn: sqlite3.Connection | None,
+    shas: set[str],
+) -> dict[str, tuple[str, bool]]:
+    if enrich_conn is None or not shas:
+        return {}
+    sorted_shas = sorted(shas)
+    placeholders_tasks = ",".join("?" for _ in _MEDIA_CONTEXT_TASKS)
+    rows: list[sqlite3.Row] = []
+    for start in range(0, len(sorted_shas), 500):
+        chunk = sorted_shas[start : start + 500]
+        placeholders_shas = ",".join("?" for _ in chunk)
+        rows.extend(
+            enrich_conn.execute(
+                f"""
+                SELECT sha256, task, engine, lang, text, data_json, elapsed_ms, created_at
+                FROM media_enrichments
+                WHERE task IN ({placeholders_tasks})
+                  AND sha256 IN ({placeholders_shas})
+                """,
+                (*_MEDIA_CONTEXT_TASKS, *chunk),
+            ).fetchall()
+        )
+    grouped = group_enrichments_by_sha(rows)
+    out: dict[str, tuple[str, bool]] = {}
+    for sha, task_map in grouped.items():
+        parts: list[str] = []
+        has_ocr = False
+        for t in _MEDIA_CONTEXT_TASKS:
+            entries = task_map.get(t) or []
+            best_text = ""
+            for entry in entries:
+                cand = str(entry.get("text") or "").strip()
+                if cand:
+                    best_text = cand
+                    break
+            if best_text:
+                if t == "ocr":
+                    has_ocr = True
+                parts.append(f"[{t}] {best_text}")
+        if parts:
+            out[sha] = (" | ".join(parts), has_ocr)
+    return out
+
+
+def pending_thread_windows(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    task: str,
+    engine: str,
+    window: str = "month",
+    window_key: str | None = None,
+    chat_jid: str | None = None,
+    newest_first: bool = True,
+    limit: int | None = None,
+    max_chars: int = DEFAULT_THREAD_MAX_CHARS,
+    max_tokens: int | None = None,
+) -> list[dict[str, Any]]:
+    """Derive pending (chat_jid, window_key) thread-enrichment payloads read-only across layers."""
+    if window not in ("month", "day"):
+        raise ValueError(f"Unsupported window: {window!r}")
+    if not has_any_layer(vault_dir, overlay_dir):
+        return []
+    eff_max_tokens = (
+        max_tokens
+        if max_tokens is not None
+        else max(1, (max_chars * DEFAULT_THREAD_MAX_TOKENS) // DEFAULT_THREAD_MAX_CHARS)
+    )
+
+    with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
+        done_keys: set[tuple[str, str]] = set()
+        if reader.enrich_conn is not None and has_thread_enrich_table(reader.enrich_conn):
+            where = ["task = ?", "engine = ?"]
+            params: list[Any] = [task, engine]
+            if chat_jid:
+                where.append("chat_jid = ?")
+                params.append(chat_jid)
+            if window_key:
+                where.append("window_key = ?")
+                params.append(window_key)
+            for r in reader.enrich_conn.execute(
+                f"SELECT chat_jid, window_key FROM thread_enrichments WHERE {' AND '.join(where)}",
+                params,
+            ).fetchall():
+                done_keys.add((str(r["chat_jid"]), str(r["window_key"])))
+
+        chat_names: dict[str, str] = {}
+        msg_sql_where = ["sent_ts IS NOT NULL", "msg_type NOT IN (6, 10)"]
+        msg_params: list[Any] = []
+        if chat_jid:
+            msg_sql_where.append("chat_jid = ?")
+            msg_params.append(chat_jid)
+        msg_sql = (
+            "SELECT chat_jid, stanza_id, sent_ts, is_from_me, sender_jid, sender_name, "
+            "text, caption, link_title, media_sha256 "
+            f"FROM messages WHERE {' AND '.join(msg_sql_where)}"
+        )
+
+        # Dedupe (chat_jid, stanza_id) across live + main: main wins, borrowing live media_sha256.
+        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _load_layer(conn: sqlite3.Connection | None, *, is_main: bool) -> None:
+            if conn is None:
+                return
+            for cr in conn.execute("SELECT chat_jid, display_name FROM chats").fetchall():
+                cj = str(cr["chat_jid"])
+                dn = str(cr["display_name"] or "").strip()
+                if dn and (is_main or cj not in chat_names):
+                    chat_names[cj] = dn
+            for mr in conn.execute(msg_sql, msg_params).fetchall():
+                ts_val = mr["sent_ts"]
+                if ts_val is None:
+                    continue
+                cj = str(mr["chat_jid"])
+                stz = str(mr["stanza_id"] or "")
+                wkey = window_key_for_ts(ts_val, window=window)
+                if window_key and wkey != window_key:
+                    continue
+                if (cj, wkey) in done_keys:
+                    continue
+                key = (cj, stz)
+                row = dict(mr)
+                row["_window_key"] = wkey
+                prev = deduped.get(key)
+                if prev is None:
+                    deduped[key] = row
+                elif is_main:
+                    if not row.get("media_sha256") and prev.get("media_sha256"):
+                        row["media_sha256"] = prev["media_sha256"]
+                    deduped[key] = row
+
+        _load_layer(reader.overlay_conn, is_main=False)
+        _load_layer(reader.main_conn, is_main=True)
+
+        if not deduped:
+            return []
+
+        media_shas = {str(r["media_sha256"]) for r in deduped.values() if r.get("media_sha256")}
+        media_ctx = _load_media_context_by_sha(reader.enrich_conn, media_shas)
+
+        sender_jids = {
+            str(r["sender_jid"])
+            for r in deduped.values()
+            if not r.get("is_from_me") and r.get("sender_jid")
+        }
+        window_chat_jids = {str(r["chat_jid"]) for r in deduped.values()}
+        resolver = reader.identity_resolver(jids=sender_jids, chat_jids=window_chat_jids)
+
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for r in deduped.values():
+            cj = str(r["chat_jid"])
+            wkey = str(r["_window_key"])
+            text_parts = [
+                str(r.get(col) or "").strip()
+                for col in ("text", "caption", "link_title")
+            ]
+            msg_text = "\n".join(p for p in text_parts if p)
+            sha = str(r["media_sha256"]) if r.get("media_sha256") else ""
+            media_text, has_ocr = media_ctx.get(sha, ("", False))
+            if not msg_text and not media_text:
+                continue
+
+            if r.get("is_from_me"):
+                sender = "Me"
+            else:
+                sjid = str(r["sender_jid"]).strip() if r.get("sender_jid") else None
+                sname = str(r["sender_name"]).strip() if r.get("sender_name") else None
+                if sjid:
+                    resolved = resolver.resolve(sjid, chat_jid=cj, fallback_name=sname)["display_name"]
+                    if resolved == UNRESOLVED_LID_LABEL:
+                        sender = sname or sjid or "Unknown"
+                    else:
+                        sender = resolved or sname or sjid or "Unknown"
+                else:
+                    sender = sname or "Unknown"
+
+            ts_num = float(r["sent_ts"])
+            grouped.setdefault((cj, wkey), []).append(
+                {
+                    "_sent_ts": ts_num,
+                    "stanza_id": str(r["stanza_id"] or ""),
+                    "ts": _fmt_msg_ts(ts_num),
+                    "sender": sender,
+                    "text": msg_text,
+                    "media_text": media_text,
+                    "_has_ocr": has_ocr,
+                }
+            )
+
+    if not grouped:
+        return []
+
+    ordered_keys = sorted(
+        grouped.keys(),
+        key=lambda kw: (kw[1], max(m["_sent_ts"] for m in grouped[kw]), kw[0]),
+        reverse=newest_first,
+    )
+    if limit is not None and limit >= 0:
+        ordered_keys = ordered_keys[:limit]
+
+    payloads: list[dict[str, Any]] = []
+    for cj, wkey in ordered_keys:
+        msgs = sorted(grouped[(cj, wkey)], key=lambda m: (m["_sent_ts"], m["stanza_id"]))
+        window_start = msgs[0]["ts"]
+        window_end = msgs[-1]["ts"]
+        packed, truncated = _pack_window_messages(
+            msgs,
+            task=task,
+            max_chars=max_chars,
+            max_tokens=eff_max_tokens,
+        )
+        payloads.append(
+            {
+                "chat_jid": cj,
+                "window_key": wkey,
+                "chat_name": chat_names.get(cj, cj),
+                "task": task,
+                "engine": engine,
+                "lang_hint": "auto",
+                "messages": packed,
+                "window_start": window_start,
+                "window_end": window_end,
+                "message_count": len(packed),
+                "total_messages": len(msgs),
+                "truncated": truncated,
+            }
+        )
+    return payloads
 
 
 def _collect_blobs_from_db(
@@ -388,8 +876,10 @@ def ensure_apple_adapter_binary(bin_path: Path | None = None) -> Path:
     target = bin_path if bin_path is not None else default_apple_bin_path()
     if target.is_file() and target.stat().st_mtime >= src.stat().st_mtime:
         return target
+    created_parent = not target.parent.exists()
     target.parent.mkdir(parents=True, exist_ok=True)
-    chmod_private(target.parent, is_dir=True)
+    if created_parent or (bin_path is None and not os.environ.get("WA_VAULT_APPLE_ENRICH_BIN", "").strip()):
+        chmod_private(target.parent, is_dir=True)
     tmp_target = target.with_suffix(".tmp")
     cmd = [
         "swiftc",
@@ -509,6 +999,9 @@ def find_mlx_vlm_runtime(engine: str) -> tuple[str, str] | None:
 
 def resolve_adapter_command(engine: str) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     """Return (command, extra_env, mime_prefixes) for a built-in engine ID."""
+    if engine in THREAD_TASKS_BY_ENGINE:
+        binary = ensure_apple_adapter_binary()
+        return [str(binary), "--engine-id", engine], {}, ()
     if engine == "apple-vision-26":
         binary = ensure_apple_adapter_binary()
         return [str(binary), "--engine-id", engine], {}, IMAGE_MIMES
@@ -871,6 +1364,217 @@ def run_enrich(
     return summary
 
 
+def _filter_thread_tasks_for_engine(engine: str, requested_tasks: list[str] | None) -> tuple[str, ...]:
+    supported = THREAD_TASKS_BY_ENGINE.get(engine, ())
+    if not requested_tasks or "all" in requested_tasks:
+        return supported
+    return tuple(t for t in requested_tasks if t in supported)
+
+
+def _fallback_thread_text(task: str, data_obj: Any) -> str:
+    if not isinstance(data_obj, dict):
+        return ""
+    parts: list[str] = []
+    if task == "minutes":
+        for k in ("title", "summary"):
+            v = str(data_obj.get(k) or "").strip()
+            if v:
+                parts.append(v)
+        for sec in ("key_points", "decisions", "open_questions"):
+            items = data_obj.get(sec)
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict):
+                        txt = str(it.get("text") or "").strip()
+                        if txt:
+                            parts.append(txt)
+    elif task == "actions":
+        items = data_obj.get("items")
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                seg = " ".join(
+                    str(it.get(k) or "").strip()
+                    for k in ("title", "owner", "location", "due_or_start", "notes")
+                    if str(it.get(k) or "").strip()
+                )
+                if seg:
+                    parts.append(seg)
+    elif task == "receipt":
+        items = data_obj.get("receipts")
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                total = it.get("total")
+                total_str = "" if total is None else str(total)
+                seg = " ".join(
+                    s
+                    for s in (
+                        str(it.get("merchant") or "").strip(),
+                        str(it.get("date") or "").strip(),
+                        str(it.get("currency") or "").strip(),
+                        total_str,
+                        str(it.get("category") or "").strip(),
+                        str(it.get("summary") or "").strip(),
+                    )
+                    if s
+                )
+                if seg:
+                    parts.append(seg)
+    return "\n".join(parts)
+
+
+def run_thread_enrich(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engines: list[str] | None = None,
+    tasks: list[str] | None = None,
+    window: str = "month",
+    window_key: str | None = None,
+    chat_jid: str | None = None,
+    newest_first: bool = True,
+    limit: int | None = None,
+    max_chars: int = DEFAULT_THREAD_MAX_CHARS,
+    max_tokens: int | None = None,
+    runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    batch_commit: int = 10,
+) -> dict[str, Any]:
+    """Run local-only thread-window enrichment (minutes/actions/receipt) into enrich.sqlite."""
+    t0 = time.monotonic()
+    db_path = init_enrich_db(vault_dir)
+    selected_engines = engines if engines else list(DEFAULT_THREAD_ENGINE_ORDER)
+    exec_runner = runner or run_jsonl_adapter
+
+    summary: dict[str, Any] = {
+        "vault_dir": str(vault_dir),
+        "scope": "thread",
+        "window": window,
+        "engines": {},
+        "total_written": 0,
+        "total_errors": 0,
+    }
+
+    econn = connect_enrich(vault_dir, readonly=False)
+    try:
+        for engine in selected_engines:
+            eff_tasks = _filter_thread_tasks_for_engine(engine, tasks)
+            if not eff_tasks:
+                continue
+            try:
+                cmd, extra_env, _ = resolve_adapter_command(engine)
+            except Exception as exc:
+                summary["engines"][engine] = {
+                    "tasks": list(eff_tasks),
+                    "pending": 0,
+                    "written": 0,
+                    "errors": 1,
+                    "error_detail": str(exc),
+                }
+                summary["total_errors"] += 1
+                if progress_cb:
+                    progress_cb(f"[{engine}] skipped: {exc}")
+                continue
+
+            eng_pending = 0
+            eng_written = 0
+            eng_errors: list[dict[str, Any]] = []
+            pending_commit = 0
+
+            for task in eff_tasks:
+                reqs = pending_thread_windows(
+                    vault_dir,
+                    overlay_dir=overlay_dir,
+                    task=task,
+                    engine=engine,
+                    window=window,
+                    window_key=window_key,
+                    chat_jid=chat_jid,
+                    newest_first=newest_first,
+                    limit=limit,
+                    max_chars=max_chars,
+                    max_tokens=max_tokens,
+                )
+                eng_pending += len(reqs)
+                if progress_cb:
+                    progress_cb(f"[{engine}] task={task} pending={len(reqs)}")
+                if not reqs:
+                    continue
+
+                meta_by_key = {
+                    (r["chat_jid"], r["window_key"], r["task"]): r
+                    for r in reqs
+                }
+
+                def _save(obj: dict[str, Any]) -> None:
+                    nonlocal eng_written, pending_commit
+                    if obj.get("error"):
+                        return
+                    merged_obj = dict(obj)
+                    key = (
+                        str(merged_obj.get("chat_jid") or ""),
+                        str(merged_obj.get("window_key") or ""),
+                        str(merged_obj.get("task") or ""),
+                    )
+                    meta = meta_by_key.get(key)
+                    raw_data = merged_obj.get("data_json")
+                    data_obj: Any = None
+                    if isinstance(raw_data, dict):
+                        data_obj = dict(raw_data)
+                    elif isinstance(raw_data, str) and raw_data.strip():
+                        try:
+                            parsed = json.loads(raw_data)
+                            if isinstance(parsed, dict):
+                                data_obj = parsed
+                        except json.JSONDecodeError:
+                            data_obj = None
+                    if meta is not None:
+                        if data_obj is None:
+                            data_obj = {}
+                        for mk in ("window_start", "window_end", "message_count", "total_messages", "truncated"):
+                            if mk not in data_obj:
+                                data_obj[mk] = meta[mk]
+                        merged_obj["data_json"] = data_obj
+                    if not str(merged_obj.get("text") or "").strip():
+                        merged_obj["text"] = _fallback_thread_text(
+                            str(merged_obj.get("task") or task),
+                            data_obj,
+                        )
+                    if upsert_thread_enrichment(econn, merged_obj):
+                        eng_written += 1
+                        pending_commit += 1
+                        if pending_commit >= batch_commit:
+                            econn.commit()
+                            pending_commit = 0
+
+                _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+                if pending_commit > 0:
+                    econn.commit()
+                    pending_commit = 0
+                eng_errors.extend(errs)
+
+            err_count = len(eng_errors)
+            summary["engines"][engine] = {
+                "tasks": list(eff_tasks),
+                "pending": eng_pending,
+                "written": eng_written,
+                "errors": err_count,
+                "sample_errors": eng_errors[:3] if eng_errors else [],
+            }
+            summary["total_written"] += eng_written
+            summary["total_errors"] += err_count
+    finally:
+        econn.close()
+        if db_path.is_file():
+            chmod_private(db_path)
+
+    summary["elapsed_s"] = round(time.monotonic() - t0, 2)
+    return summary
+
+
 def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str, Any]:
     """Summarize total media blobs vs stored enrichment counts per (task, engine)."""
     odir = resolve_overlay_dir(vault_dir, overlay_dir)
@@ -882,6 +1586,9 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
     vid_blobs.update(_collect_blobs_from_db(odir, mime_prefixes=VIDEO_MIMES))
 
     rows: list[dict[str, Any]] = []
+    total_thread_rows = 0
+    by_thread_task: dict[str, int] = {}
+    by_thread_engine: dict[str, int] = {}
     if has_enrich_db(vault_dir):
         econn = connect_enrich(vault_dir, readonly=True)
         try:
@@ -896,6 +1603,21 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
                 """
             ).fetchall():
                 rows.append(dict(r))
+            if has_thread_enrich_table(econn):
+                for r in econn.execute(
+                    """
+                    SELECT task, engine, COUNT(*) AS count
+                    FROM thread_enrichments
+                    GROUP BY task, engine
+                    ORDER BY task, engine
+                    """
+                ).fetchall():
+                    cnt = int(r["count"] or 0)
+                    total_thread_rows += cnt
+                    t = str(r["task"])
+                    eng = str(r["engine"])
+                    by_thread_task[t] = by_thread_task.get(t, 0) + cnt
+                    by_thread_engine[eng] = by_thread_engine.get(eng, 0) + cnt
         finally:
             econn.close()
 
@@ -907,4 +1629,7 @@ def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str,
         "total_audio_blobs": len(aud_blobs),
         "total_video_blobs": len(vid_blobs),
         "enrichments": rows,
+        "total_thread_rows": total_thread_rows,
+        "by_thread_task": by_thread_task,
+        "by_thread_engine": by_thread_engine,
     }

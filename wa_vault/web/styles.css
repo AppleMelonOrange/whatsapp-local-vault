@@ -2371,11 +2371,16 @@ code {
     height: auto;
     min-height: 56px;
     flex-direction: row;
-    justify-content: space-around;
-    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
     border-right: none;
     border-top: 1px solid var(--border);
     gap: 2px;
+  }
+  .rail::-webkit-scrollbar {
+    display: none;
   }
   .rail-brand,
   .rail-spacer {
@@ -2383,11 +2388,24 @@ code {
   }
   .rail-btn {
     width: auto;
-    min-width: 48px;
+    min-width: 42px;
     height: 46px;
-    padding: 4px 6px;
-    flex: 1;
-    max-width: 76px;
+    padding: 4px 2px;
+    flex: 1 0 42px;
+    max-width: 72px;
+  }
+  .rail-btn svg {
+    width: 19px;
+    height: 19px;
+  }
+  .rail-label {
+    font-size: 9px;
+    white-space: nowrap;
+  }
+  .rail-switcher-avatar {
+    width: 22px;
+    height: 22px;
+    font-size: 10px;
   }
   .rail-badge {
     top: 2px;
@@ -2544,8 +2562,13 @@ code {
     flex: 1 1 140px;
     min-width: 0;
   }
-  .toolbar #storage-search {
+  .toolbar #storage-search,
+  .toolbar #receipts-search,
+  .toolbar #actions-search {
     flex: 1 1 100%;
+  }
+  .domain-card-grid {
+    grid-template-columns: 1fr;
   }
   .table-wrap {
     -webkit-overflow-scrolling: touch;
@@ -2877,4 +2900,294 @@ code {
   max-height: 220px;
   overflow-y: auto;
   line-height: 1.4;
+}
+
+/* Part B Slice 3: Domain Views (Receipts & Actions) and Minutes Drawer */
+.domain-filter-pills {
+  padding: 0;
+  border-bottom: none;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.kpi-value-multi {
+  font-size: 16px;
+  line-height: 1.35;
+  word-break: break-word;
+}
+.domain-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+.receipt-card,
+.action-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.receipt-card-body {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  min-width: 0;
+}
+.receipt-thumb {
+  width: 64px;
+  height: 64px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  cursor: zoom-in;
+}
+.receipt-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.receipt-card-top,
+.action-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.receipt-merchant,
+.action-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--text-main);
+  word-break: break-word;
+  min-width: 0;
+}
+.receipt-amount {
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--text-main);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.receipt-meta-row,
+.action-meta-chips,
+.minutes-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.receipt-summary,
+.action-notes {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.receipt-card-foot,
+.action-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.badge-category,
+.badge-chat,
+.meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.badge-category {
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-transform: capitalize;
+}
+.badge-kind-event {
+  background: var(--info-bg);
+  color: var(--info);
+}
+.badge-kind-task {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.badge-kind-reminder {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.agenda-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.agenda-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.agenda-date-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-header);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.agenda-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.domain-empty-state {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 24px 18px;
+  text-align: center;
+  color: var(--text-muted);
+  background: var(--bg-header);
+}
+.domain-empty-state h3 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  color: var(--text-main);
+}
+.domain-empty-state p {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+.cmd-snippet {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  max-width: 100%;
+}
+.cmd-snippet code {
+  word-break: break-all;
+}
+
+/* Info Drawer Minutes Sub-view */
+.minutes-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.minutes-window-select {
+  flex: 1;
+  min-width: 0;
+}
+.minutes-section {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  margin-top: 12px;
+}
+.minutes-section:first-of-type {
+  border-top: none;
+  padding-top: 0;
+  margin-top: 0;
+}
+.minutes-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.minutes-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.minutes-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
+  margin-bottom: 4px;
+}
+.minutes-summary {
+  font-size: 12.5px;
+  color: var(--text-main);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-bottom: 8px;
+}
+.minutes-subhead {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin: 8px 0 4px;
+}
+.minutes-bullets {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.minutes-bullet-item {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-main);
+  word-break: break-word;
+}
+.minutes-source-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+.source-chip-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-header);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.source-chip-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }

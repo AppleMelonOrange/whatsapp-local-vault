@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote
 
 from wa_vault.identity import IdentityResolver
@@ -130,6 +131,50 @@ def _sort_key_desc(row: dict[str, Any]) -> tuple[int, float, int]:
     if ts is None:
         return (0, 0.0, int(row["id"]))
     return (1, float(ts), int(row["id"]))
+
+
+def _parse_json_obj(raw: Any) -> Any:
+    if not raw:
+        return None
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
+def _extract_first_stanza_id(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for field in ("key_points", "decisions", "open_questions"):
+        entries = data.get(field)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            stzs = entry.get("stanza_ids")
+            if isinstance(stzs, list):
+                for s in stzs:
+                    if s and str(s).strip():
+                        return str(s).strip()
+            stz = entry.get("stanza_id")
+            if stz and str(stz).strip():
+                return str(stz).strip()
+    for field in ("items", "receipts"):
+        entries = data.get(field)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                stz = entry.get("stanza_id")
+                if stz and str(stz).strip():
+                    return str(stz).strip()
+    top_stz = data.get("stanza_id")
+    if top_stz and str(top_stz).strip():
+        return str(top_stz).strip()
+    return ""
 
 
 def _merge_chat_row(main_row: dict[str, Any] | None, live_row: dict[str, Any] | None, live_only_cnt: int) -> dict[str, Any]:
@@ -1242,7 +1287,7 @@ class LayeredVaultReader:
 
         if self.has_enrich and self.enrich_conn is not None:
             assert self.enrich_conn is not None
-            from wa_vault.enrich import DEFAULT_PREFERRED_ENGINES, DEFAULT_TASK_ORDER
+            from wa_vault.enrich import DEFAULT_TASK_ORDER, THREAD_TASKS, preferred_engine_rank
 
             task_rank = {t: idx for idx, t in enumerate(DEFAULT_TASK_ORDER)}
             hit_by_sha: dict[str, dict[str, Any]] = {}
@@ -1260,11 +1305,10 @@ class LayeredVaultReader:
                     sha = str(er["sha256"])
                     task = str(er["task"])
                     engine = str(er["engine"])
-                    eng_order = DEFAULT_PREFERRED_ENGINES.get(task, [])
-                    eng_rank = {e: idx for idx, e in enumerate(eng_order)}
+                    eng_idx, _ = preferred_engine_rank(task, engine)
                     rank = (
                         task_rank.get(task, len(DEFAULT_TASK_ORDER)),
-                        eng_rank.get(engine, len(eng_order)),
+                        eng_idx,
                         task,
                         engine,
                     )
@@ -1329,6 +1373,84 @@ class LayeredVaultReader:
                     assert self.overlay_conn is not None
                     _append_enrich_hits(self.overlay_conn, negate=True)
 
+            if self._has_thread_enrich():
+                thread_task_rank = {t: idx for idx, t in enumerate(THREAD_TASKS)}
+                hit_by_thread: dict[tuple[str, str], dict[str, Any]] = {}
+                try:
+                    for tr in self.enrich_conn.execute(
+                        """
+                        SELECT e.chat_jid, e.window_key, e.task, e.engine, e.text, e.data_json
+                        FROM thread_enrichments_fts f
+                        JOIN thread_enrichments e ON e.rowid = f.rowid
+                        WHERE thread_enrichments_fts MATCH ?
+                        LIMIT ?
+                        """,
+                        (fts_q, max(limit * 10, 200)),
+                    ).fetchall():
+                        cjid = str(tr["chat_jid"])
+                        wk = str(tr["window_key"])
+                        task = str(tr["task"])
+                        engine = str(tr["engine"])
+                        eng_idx, _ = preferred_engine_rank(task, engine)
+                        rank = (
+                            thread_task_rank.get(task, len(THREAD_TASKS)),
+                            eng_idx,
+                            task,
+                            engine,
+                        )
+                        tkey = (cjid, wk)
+                        existing = hit_by_thread.get(tkey)
+                        if existing is None or rank < existing["_rank"]:
+                            hit_by_thread[tkey] = {
+                                "_rank": rank,
+                                "chat_jid": cjid,
+                                "window_key": wk,
+                                "task": task,
+                                "engine": engine,
+                                "text": str(tr["text"] or ""),
+                                "data": _parse_json_obj(tr["data_json"]),
+                            }
+                except sqlite3.OperationalError:
+                    hit_by_thread = {}
+
+                if hit_by_thread:
+                    thread_hits = list(hit_by_thread.values())
+                    chats_meta = self._lookup_chats_meta([h["chat_jid"] for h in thread_hits])
+                    stanza_pairs: list[tuple[str, str]] = []
+                    for h in thread_hits:
+                        stz = _extract_first_stanza_id(h["data"])
+                        h["stanza_id"] = stz
+                        if stz:
+                            stanza_pairs.append((h["chat_jid"], stz))
+                    msg_meta = self._lookup_messages_meta(stanza_pairs) if stanza_pairs else {}
+                    for h in thread_hits:
+                        cjid = h["chat_jid"]
+                        cmeta = chats_meta.get(cjid) or {}
+                        stz = h["stanza_id"]
+                        m_info = msg_meta.get((cjid, stz)) if stz else None
+                        snip = h["text"]
+                        results.append(
+                            {
+                                "id": 0,
+                                "chat_jid": cjid,
+                                "chat_name": (cmeta.get("display_name") or "").strip() or cjid,
+                                "chat_type": cmeta.get("chat_type"),
+                                "stanza_id": stz,
+                                "sent_ts": m_info.get("sent_ts") if m_info else None,
+                                "sender_jid": None,
+                                "sender_name": "",
+                                "is_from_me": 0,
+                                "msg_type": None,
+                                "text": None,
+                                "caption": None,
+                                "media_filename": None,
+                                "match_source": h["task"],
+                                "match_engine": h["engine"],
+                                "match_snippet": snip[:220] + ("…" if len(snip) > 220 else ""),
+                                "window_key": h["window_key"],
+                            }
+                        )
+
         results.sort(key=_sort_key_desc, reverse=True)
         return results[:limit]
 
@@ -1355,6 +1477,520 @@ class LayeredVaultReader:
             uniq,
         ).fetchall()
         return group_enrichments_by_sha(rows, preferred=preferred)
+
+    def _has_thread_enrich(self) -> bool:
+        if not self.has_enrich or self.enrich_conn is None:
+            return False
+        from wa_vault.enrich import has_thread_enrich_table
+
+        return bool(has_thread_enrich_table(self.enrich_conn))
+
+    def _lookup_chats_meta(self, jids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        uniq = sorted({str(j) for j in jids if j})
+        if not uniq:
+            return {}
+        chat_rows: dict[str, dict[str, Any]] = {}
+        for idx in range(0, len(uniq), 500):
+            chunk = uniq[idx : idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            if self.has_live and self.overlay_conn is not None:
+                for r in self.overlay_conn.execute(
+                    f"SELECT chat_jid, chat_type, display_name FROM chats WHERE chat_jid IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    chat_rows[str(r["chat_jid"])] = dict(r)
+            if self.has_main and self.main_conn is not None:
+                for r in self.main_conn.execute(
+                    f"SELECT chat_jid, chat_type, display_name FROM chats WHERE chat_jid IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    jid = str(r["chat_jid"])
+                    prev = chat_rows.get(jid)
+                    d = dict(r)
+                    if prev and not d.get("display_name") and prev.get("display_name"):
+                        d["display_name"] = prev["display_name"]
+                    chat_rows[jid] = d
+        return chat_rows
+
+    def _lookup_chat_names(self, jids: Iterable[str]) -> dict[str, str]:
+        uniq = sorted({str(j) for j in jids if j})
+        if not uniq:
+            return {}
+        chat_rows = self._lookup_chats_meta(uniq)
+        dm_jids = [jid for jid in uniq if (chat_rows.get(jid) or {}).get("chat_type") in (None, "dm")]
+        resolver = self.identity_resolver(jids=dm_jids, chat_jids=uniq)
+        names: dict[str, str] = {}
+        for jid in uniq:
+            row = chat_rows.get(jid)
+            if row is None:
+                names[jid] = resolver.resolve(jid)["display_name"]
+            elif row.get("chat_type") == "dm":
+                names[jid] = resolver.resolve(jid, fallback_name=row.get("display_name"))["display_name"]
+            else:
+                names[jid] = (row.get("display_name") or "").strip() or jid
+        return names
+
+    def _lookup_messages_meta(
+        self,
+        pairs: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        by_chat: dict[str, set[str]] = {}
+        for cjid, stz in pairs:
+            if cjid and stz:
+                by_chat.setdefault(str(cjid), set()).add(str(stz))
+        if not by_chat:
+            return {}
+
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _query_conn(conn: sqlite3.Connection, *, fill_missing_only: bool) -> None:
+            for cjid, stz_set in by_chat.items():
+                stzs = sorted(stz_set)
+                for idx in range(0, len(stzs), 500):
+                    chunk = stzs[idx : idx + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for r in conn.execute(
+                        f"""
+                        SELECT stanza_id, sent_ts, media_sha256, media_mime
+                        FROM messages
+                        WHERE chat_jid = ? AND stanza_id IN ({ph})
+                        """,
+                        (cjid, *chunk),
+                    ).fetchall():
+                        key = (cjid, str(r["stanza_id"]))
+                        prev = out.get(key)
+                        if prev is None:
+                            out[key] = {
+                                "sent_ts": r["sent_ts"],
+                                "media_sha256": r["media_sha256"],
+                                "media_mime": r["media_mime"],
+                            }
+                        elif fill_missing_only:
+                            if prev.get("sent_ts") is None and r["sent_ts"] is not None:
+                                prev["sent_ts"] = r["sent_ts"]
+                            if not prev.get("media_sha256") and r["media_sha256"]:
+                                prev["media_sha256"] = r["media_sha256"]
+                                if not prev.get("media_mime") and r["media_mime"]:
+                                    prev["media_mime"] = r["media_mime"]
+
+        if self.has_main and self.main_conn is not None:
+            _query_conn(self.main_conn, fill_missing_only=False)
+        if self.has_live and self.overlay_conn is not None:
+            _query_conn(self.overlay_conn, fill_missing_only=True)
+        return out
+
+    def get_thread_enrichments(
+        self,
+        chat_jid: str,
+        *,
+        task: str | None = None,
+        window_key: str | None = None,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """Return per-chat thread enrichments grouped by window_key (newest first) and task."""
+        from wa_vault.enrich import effective_preferred_engines, preferred_engine_rank
+
+        eff_pref = effective_preferred_engines(preferred)
+        if not self._has_thread_enrich():
+            return {
+                "chat_jid": chat_jid,
+                "has_enrich": False,
+                "preferred": eff_pref,
+                "windows": [],
+            }
+        assert self.enrich_conn is not None
+
+        clauses = ["chat_jid = ?"]
+        params: list[Any] = [chat_jid]
+        if task:
+            clauses.append("task = ?")
+            params.append(task)
+        if window_key:
+            clauses.append("window_key = ?")
+            params.append(window_key)
+
+        rows = self.enrich_conn.execute(
+            f"""
+            SELECT window_key, task, engine, lang, text, data_json, elapsed_ms, created_at
+            FROM thread_enrichments
+            WHERE {' AND '.join(clauses)}
+            """,
+            params,
+        ).fetchall()
+
+        windows_map: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for r in rows:
+            wk = str(r["window_key"])
+            t = str(r["task"])
+            entry = {
+                "engine": str(r["engine"]),
+                "lang": r["lang"],
+                "text": r["text"] or "",
+                "data": _parse_json_obj(r["data_json"]),
+                "elapsed_ms": r["elapsed_ms"],
+                "created_at": r["created_at"],
+            }
+            windows_map.setdefault(wk, {}).setdefault(t, []).append(entry)
+
+        for tasks_map in windows_map.values():
+            for t, entries in tasks_map.items():
+                entries.sort(key=lambda e: preferred_engine_rank(t, e["engine"], eff_pref))
+
+        windows = [
+            {"window_key": wk, "tasks": windows_map[wk]}
+            for wk in sorted(windows_map.keys(), reverse=True)
+        ]
+        return {
+            "chat_jid": chat_jid,
+            "has_enrich": True,
+            "preferred": eff_pref,
+            "windows": windows,
+        }
+
+    def list_thread_enrichments(
+        self,
+        *,
+        task: str,
+        chat_jid: str | None = None,
+        window_key: str | None = None,
+        q: str | None = None,
+        limit: int = 200,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List thread enrichments for one task, deduplicated to the top preferred engine per (chat_jid, window_key)."""
+        if not self._has_thread_enrich():
+            return []
+        assert self.enrich_conn is not None
+        from wa_vault.enrich import preferred_engine_rank
+
+        clauses = ["task = ?"]
+        params: list[Any] = [task]
+        if chat_jid:
+            clauses.append("chat_jid = ?")
+            params.append(chat_jid)
+        if window_key:
+            clauses.append("window_key = ?")
+            params.append(window_key)
+
+        raw_rows = self.enrich_conn.execute(
+            f"""
+            SELECT chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at
+            FROM thread_enrichments
+            WHERE {' AND '.join(clauses)}
+            """,
+            params,
+        ).fetchall()
+
+        best_by_key: dict[tuple[str, str], tuple[tuple[int, str], sqlite3.Row]] = {}
+        for r in raw_rows:
+            key = (str(r["chat_jid"]), str(r["window_key"]))
+            rank = preferred_engine_rank(task, str(r["engine"]), preferred)
+            prev = best_by_key.get(key)
+            if prev is None or rank < prev[0]:
+                best_by_key[key] = (rank, r)
+
+        q_norm = (q or "").strip().lower()
+        selected: list[sqlite3.Row] = []
+        for _, r in best_by_key.values():
+            if q_norm and q_norm not in str(r["text"] or "").lower():
+                continue
+            selected.append(r)
+
+        selected.sort(key=lambda r: str(r["chat_jid"]))
+        selected.sort(key=lambda r: str(r["window_key"]), reverse=True)
+        if limit > 0:
+            selected = selected[:limit]
+
+        chat_names = self._lookup_chat_names([str(r["chat_jid"]) for r in selected])
+        out: list[dict[str, Any]] = []
+        for r in selected:
+            cjid = str(r["chat_jid"])
+            out.append(
+                {
+                    "chat_jid": cjid,
+                    "chat_name": chat_names.get(cjid, cjid),
+                    "window_key": str(r["window_key"]),
+                    "task": str(r["task"]),
+                    "engine": str(r["engine"]),
+                    "lang": r["lang"],
+                    "text": r["text"] or "",
+                    "data": _parse_json_obj(r["data_json"]),
+                    "elapsed_ms": r["elapsed_ms"],
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
+
+    def list_receipts(
+        self,
+        *,
+        chat_jid: str | None = None,
+        window_key: str | None = None,
+        q: str | None = None,
+        currency: str | None = None,
+        category: str | None = None,
+        limit: int = 200,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """Flatten receipt thread enrichments with facets, filtering, and message media metadata."""
+        if not self._has_thread_enrich():
+            return {
+                "has_enrich": False,
+                "total": 0,
+                "chats": [],
+                "currencies": [],
+                "items": [],
+            }
+
+        scan_limit = max(limit * 10, 2000) if limit > 0 else 0
+        rows = self.list_thread_enrichments(
+            task="receipt",
+            chat_jid=chat_jid,
+            window_key=window_key,
+            limit=scan_limit,
+            preferred=preferred,
+        )
+
+        chats_map: dict[str, str] = {}
+        currencies_set: set[str] = set()
+        flattened: list[dict[str, Any]] = []
+        for row in rows:
+            data = row.get("data")
+            if not isinstance(data, dict):
+                continue
+            receipts = data.get("receipts")
+            if not isinstance(receipts, list):
+                continue
+            cjid = row["chat_jid"]
+            cname = row["chat_name"]
+            for rcpt in receipts:
+                if not isinstance(rcpt, dict):
+                    continue
+                item = dict(rcpt)
+                item["chat_jid"] = cjid
+                item["chat_name"] = cname
+                item["window_key"] = row["window_key"]
+                item["engine"] = row["engine"]
+                item["created_at"] = row["created_at"]
+                chats_map[cjid] = cname
+                cur = str(item.get("currency") or "").strip()
+                if cur:
+                    currencies_set.add(cur)
+                flattened.append(item)
+
+        cur_norm = (currency or "").strip().lower()
+        cat_norm = (category or "").strip().lower()
+        q_norm = (q or "").strip().lower()
+
+        filtered: list[dict[str, Any]] = []
+        for item in flattened:
+            if cur_norm and str(item.get("currency") or "").strip().lower() != cur_norm:
+                continue
+            if cat_norm and str(item.get("category") or "").strip().lower() != cat_norm:
+                continue
+            if q_norm:
+                hay = " ".join(
+                    str(item.get(f) or "")
+                    for f in ("merchant", "summary", "category", "chat_name", "currency")
+                ).lower()
+                if q_norm not in hay:
+                    continue
+            filtered.append(item)
+
+        filtered.sort(
+            key=lambda it: (
+                str(it.get("date") or it.get("window_key") or ""),
+                str(it.get("window_key") or ""),
+                str(it.get("chat_jid") or ""),
+            ),
+            reverse=True,
+        )
+
+        total = len(filtered)
+        items = filtered[:limit] if limit > 0 else filtered
+
+        pairs = [
+            (str(it["chat_jid"]), str(it.get("stanza_id") or "").strip())
+            for it in items
+            if it.get("stanza_id") and str(it.get("stanza_id") or "").strip()
+        ]
+        meta_map = self._lookup_messages_meta(pairs) if pairs else {}
+        for it in items:
+            stz = str(it.get("stanza_id") or "").strip()
+            meta = meta_map.get((str(it["chat_jid"]), stz)) if stz else None
+            it["media_sha256"] = meta.get("media_sha256") if meta else None
+            it["media_mime"] = meta.get("media_mime") if meta else None
+            if meta and meta.get("sent_ts") is not None:
+                it["sent_ts"] = meta["sent_ts"]
+
+        chats = [
+            {"chat_jid": jid, "chat_name": name}
+            for jid, name in sorted(chats_map.items(), key=lambda kv: (kv[1].lower(), kv[0]))
+        ]
+        return {
+            "has_enrich": True,
+            "total": total,
+            "chats": chats,
+            "currencies": sorted(currencies_set),
+            "items": items,
+        }
+
+    def list_actions(
+        self,
+        *,
+        kind: str | None = None,
+        chat_jid: str | None = None,
+        window_key: str | None = None,
+        q: str | None = None,
+        limit: int = 200,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """Flatten action/event/reminder thread enrichments with kind counts and upcoming-first ordering."""
+        if not self._has_thread_enrich():
+            return {
+                "has_enrich": False,
+                "total": 0,
+                "counts_by_kind": {"event": 0, "task": 0, "reminder": 0},
+                "chats": [],
+                "items": [],
+            }
+
+        scan_limit = max(limit * 10, 2000) if limit > 0 else 0
+        rows = self.list_thread_enrichments(
+            task="actions",
+            chat_jid=chat_jid,
+            window_key=window_key,
+            limit=scan_limit,
+            preferred=preferred,
+        )
+
+        chats_map: dict[str, str] = {}
+        q_norm = (q or "").strip().lower()
+        pre_kind_items: list[dict[str, Any]] = []
+        for row in rows:
+            data = row.get("data")
+            if not isinstance(data, dict):
+                continue
+            raw_items = data.get("items")
+            if not isinstance(raw_items, list):
+                continue
+            cjid = row["chat_jid"]
+            cname = row["chat_name"]
+            for act in raw_items:
+                if not isinstance(act, dict):
+                    continue
+                item = dict(act)
+                item["chat_jid"] = cjid
+                item["chat_name"] = cname
+                item["window_key"] = row["window_key"]
+                item["engine"] = row["engine"]
+                item["created_at"] = row["created_at"]
+                chats_map[cjid] = cname
+                if q_norm:
+                    hay = " ".join(
+                        str(v)
+                        for v in (
+                            cname,
+                            *(
+                                val
+                                for val in act.values()
+                                if isinstance(val, (str, int, float))
+                            ),
+                        )
+                    ).lower()
+                    if q_norm not in hay:
+                        continue
+                pre_kind_items.append(item)
+
+        counts_by_kind: dict[str, int] = {"event": 0, "task": 0, "reminder": 0}
+        for item in pre_kind_items:
+            k = str(item.get("kind") or "").strip().lower()
+            if k:
+                counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
+
+        kind_norm = (kind or "").strip().lower()
+        if kind_norm:
+            filtered = [
+                it
+                for it in pre_kind_items
+                if str(it.get("kind") or "").strip().lower() == kind_norm
+            ]
+        else:
+            filtered = pre_kind_items
+
+        dated = [it for it in filtered if str(it.get("due_or_start") or "").strip()]
+        undated = [it for it in filtered if not str(it.get("due_or_start") or "").strip()]
+        dated.sort(
+            key=lambda it: (
+                str(it.get("due_or_start") or "").strip(),
+                str(it.get("chat_jid") or ""),
+            )
+        )
+        undated.sort(
+            key=lambda it: (
+                str(it.get("window_key") or ""),
+                str(it.get("chat_jid") or ""),
+            ),
+            reverse=True,
+        )
+        ordered = dated + undated
+
+        total = len(ordered)
+        items = ordered[:limit] if limit > 0 else ordered
+        chats = [
+            {"chat_jid": jid, "chat_name": name}
+            for jid, name in sorted(chats_map.items(), key=lambda kv: (kv[1].lower(), kv[0]))
+        ]
+        return {
+            "has_enrich": True,
+            "total": total,
+            "counts_by_kind": counts_by_kind,
+            "chats": chats,
+            "items": items,
+        }
+
+    def list_minutes(
+        self,
+        *,
+        chat_jid: str | None = None,
+        window_key: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        preferred: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """List meeting/conversation minutes windows sorted newest window_key first."""
+        if not self._has_thread_enrich():
+            return {"has_enrich": False, "total": 0, "items": []}
+
+        scan_limit = max(limit * 10, 2000) if limit > 0 else 0
+        rows = self.list_thread_enrichments(
+            task="minutes",
+            chat_jid=chat_jid,
+            window_key=window_key,
+            limit=scan_limit,
+            preferred=preferred,
+        )
+        q_norm = (q or "").strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            if q_norm:
+                hay = f"{r.get('chat_name') or ''} {r.get('text') or ''}".lower()
+                if q_norm not in hay:
+                    continue
+            filtered.append(
+                {
+                    "chat_jid": r["chat_jid"],
+                    "chat_name": r["chat_name"],
+                    "window_key": r["window_key"],
+                    "engine": r["engine"],
+                    "created_at": r["created_at"],
+                    "text": r["text"],
+                    "data": r["data"],
+                }
+            )
+        total = len(filtered)
+        items = filtered[:limit] if limit > 0 else filtered
+        return {"has_enrich": True, "total": total, "items": items}
 
     def find_media_blob(self, sha256: str) -> tuple[dict[str, Any], Path, Path] | None:
         """Return (blob_row, file_path, cache_base_dir) checking archive first then live overlay."""

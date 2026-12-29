@@ -11,7 +11,12 @@ from pathlib import Path
 
 from wa_vault.crypto import discover_local_backups
 from wa_vault.desktop_sync import ingest_from_desktop
-from wa_vault.enrich import enrich_status, run_enrich
+from wa_vault.enrich import (
+    DEFAULT_THREAD_MAX_CHARS,
+    enrich_status,
+    run_enrich,
+    run_thread_enrich,
+)
 from wa_vault.ingest import (
     check_watched_backups,
     ingest_from_decrypted_files,
@@ -131,6 +136,22 @@ def cmd_enrich(args: argparse.Namespace) -> None:
     if args.status:
         print(json.dumps(enrich_status(vault_dir, overlay_dir=overlay_dir), indent=2, ensure_ascii=False))
         return
+    if args.scope == "thread":
+        res = run_thread_enrich(
+            vault_dir,
+            overlay_dir=overlay_dir,
+            engines=args.engine or None,
+            tasks=args.task or None,
+            window=args.window,
+            window_key=args.window_key,
+            chat_jid=args.chat,
+            newest_first=not args.oldest_first,
+            limit=args.limit,
+            max_chars=args.max_chars,
+            progress_cb=lambda msg: print(msg, flush=True),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
     res = run_enrich(
         vault_dir,
         engines=args.engine or None,
@@ -235,14 +256,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_enr.add_argument("--vault", required=True, help="Target vault directory.")
     p_enr.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
     p_enr.add_argument(
+        "--scope",
+        choices=("media", "thread"),
+        default="media",
+        help="Enrichment scope: media blobs (default) or thread windows.",
+    )
+    p_enr.add_argument(
+        "--window",
+        choices=("month", "day"),
+        default="month",
+        help="Thread window granularity for --scope thread (default: month).",
+    )
+    p_enr.add_argument(
+        "--window-key",
+        default=None,
+        help="Optional specific UTC window key (YYYY-MM or YYYY-MM-DD) for --scope thread.",
+    )
+    p_enr.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_THREAD_MAX_CHARS,
+        help=f"Max transcript characters packed per thread window (default: {DEFAULT_THREAD_MAX_CHARS}).",
+    )
+    p_enr.add_argument(
         "--engine",
         action="append",
-        help="Engine ID to run (repeatable), e.g. apple-vision-26, apple-dictation:zh_HK, whisper-v3-turbo:auto, qwen2.5-vl-3b-1024, internvl3-9b-1024. Defaults to built-in default engines.",
+        help="Engine ID to run (repeatable), e.g. apple-vision-26, apple-dictation:zh_HK, whisper-v3-turbo:auto, qwen2.5-vl-3b-1024, internvl3-9b-1024, apple-fm-26. Defaults to built-in default engines.",
     )
     p_enr.add_argument(
         "--task",
         action="append",
-        help="Task to run: ocr, labels, transcript, describe, action, or all.",
+        choices=("ocr", "labels", "transcript", "describe", "action", "minutes", "actions", "receipt", "all"),
+        help="Task to run: ocr, labels, transcript, describe, action, minutes, actions, receipt, or all.",
     )
     p_enr.add_argument("--limit", type=int, default=None, help="Max pending blobs per engine.")
     p_enr.add_argument("--chat", default=None, help="Limit to media blobs referenced by this chat_jid.")
