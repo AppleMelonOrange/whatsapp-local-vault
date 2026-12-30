@@ -898,6 +898,154 @@ class TestContextualAIHTTP(unittest.TestCase):
             self.assertEqual(out["bad"], "")
             self.assertTrue(out["sc"].startswith("shortcuts://run-shortcut?name=Add%20WhatsApp%20Reminder"))
 
+    def test_composite_key_lid_4part_matching_and_minutes_engine(self) -> None:
+        from wa_vault.contextual_ai import _split_composite_key
+
+        self.assertEqual(
+            _split_composite_key("1234567890:1@lid:STZ-1", require_at_prefix=True),
+            ("1234567890:1@lid", "STZ-1"),
+        )
+        self.assertEqual(
+            _split_composite_key("999:0@s.whatsapp.net:MSG-9", require_at_prefix=True),
+            ("999:0@s.whatsapp.net", "MSG-9"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            chat_dm = "1234567890:1@lid"
+            init_vault_db(vault)
+            conn = connect_vault(vault)
+            try:
+                conn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type) VALUES (?, ?, 'dm')",
+                    (chat_dm, "Alex"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text) VALUES (?, ?, ?, 0, 0, ?)",
+                    (chat_dm, "STZ-SHARED", 1738713600.0, "Two receipts and two actions here"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            init_enrich_db(vault)
+            econn = connect_enrich(vault)
+            try:
+                # Two receipts sharing STZ-SHARED + one without stanza_id
+                econn.execute(
+                    """
+                    INSERT INTO thread_enrichments (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES (?, '2025-02', 'receipt', 'apple-fm-26', 'en', 'receipts', ?, 10, '2025-02-05T00:00:00Z')
+                    """,
+                    (
+                        chat_dm,
+                        json.dumps(
+                            {
+                                "receipts": [
+                                    {"merchant": "Alpha Cafe", "date": "2025-02-05", "currency": "HKD", "total": 50.0, "stanza_id": "STZ-SHARED"},
+                                    {"merchant": "Beta Bakery", "date": "2025-02-05", "currency": "HKD", "total": 80.0, "stanza_id": "STZ-SHARED"},
+                                    {"merchant": "Gamma Books", "date": "2025-02-06", "currency": "HKD", "total": 120.0, "stanza_id": ""},
+                                ]
+                            }
+                        ),
+                    ),
+                )
+                # Two actions sharing STZ-SHARED + one without stanza_id
+                econn.execute(
+                    """
+                    INSERT INTO thread_enrichments (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES (?, '2025-02', 'actions', 'apple-fm-26', 'en', 'actions', ?, 10, '2025-02-05T00:00:00Z')
+                    """,
+                    (
+                        chat_dm,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {"kind": "task", "title": "Draft agenda", "stanza_id": "STZ-SHARED"},
+                                    {"kind": "event", "title": "Client lunch", "due_or_start": "2025-02-10 12:30", "stanza_id": "STZ-SHARED"},
+                                    {"kind": "reminder", "title": "Renew pass", "stanza_id": ""},
+                                ]
+                            }
+                        ),
+                    ),
+                )
+                # Two minutes engines for the same window
+                for eng, txt in (("qwen3.6-35b-a3b-4bit", "Deep minutes"), ("apple-fm-26", "Fast minutes")):
+                    econn.execute(
+                        """
+                        INSERT INTO thread_enrichments (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+                        VALUES (?, '2025-02', 'minutes', ?, 'en', ?, ?, 10, '2025-02-05T00:00:00Z')
+                        """,
+                        (chat_dm, eng, txt, json.dumps({"title": txt, "summary": txt})),
+                    )
+                econn.commit()
+            finally:
+                econn.close()
+
+            with LayeredVaultReader(vault, None) as reader:
+                rcpt_b = resolve_target_context(
+                    reader,
+                    vault,
+                    target_type="receipt",
+                    target_key=f"{chat_dm}|2025-02|STZ-SHARED|Beta Bakery",
+                    chat_jid=chat_dm,
+                    window_key="2025-02",
+                    stanza_id="STZ-SHARED",
+                )
+                self.assertEqual(rcpt_b["structured_item"]["merchant"], "Beta Bakery")
+
+                rcpt_g = resolve_target_context(
+                    reader,
+                    vault,
+                    target_type="receipt",
+                    target_key=f"{chat_dm}|2025-02||Gamma Books",
+                    chat_jid=chat_dm,
+                    window_key="2025-02",
+                )
+                self.assertEqual(rcpt_g["structured_item"]["merchant"], "Gamma Books")
+
+                act_lunch = resolve_target_context(
+                    reader,
+                    vault,
+                    target_type="action",
+                    target_key=f"{chat_dm}|2025-02|STZ-SHARED|Client lunch",
+                    chat_jid=chat_dm,
+                    window_key="2025-02",
+                    stanza_id="STZ-SHARED",
+                )
+                self.assertEqual(act_lunch["structured_item"]["title"], "Client lunch")
+
+                act_pass = resolve_target_context(
+                    reader,
+                    vault,
+                    target_type="action",
+                    target_key=f"{chat_dm}|2025-02||Renew pass",
+                    chat_jid=chat_dm,
+                    window_key="2025-02",
+                )
+                self.assertEqual(act_pass["structured_item"]["title"], "Renew pass")
+
+                min_fast = resolve_target_context(
+                    reader,
+                    vault,
+                    target_type="minutes",
+                    target_key=f"{chat_dm}|2025-02",
+                    chat_jid=chat_dm,
+                    window_key="2025-02",
+                    engine="apple-fm-26",
+                )
+                self.assertEqual(min_fast["structured_item"]["engine"], "apple-fm-26")
+
+                min_default = resolve_target_context(
+                    reader,
+                    vault,
+                    target_type="minutes",
+                    target_key=f"{chat_dm}|2025-02",
+                    chat_jid=chat_dm,
+                    window_key="2025-02",
+                )
+                self.assertEqual(min_default["structured_item"]["engine"], "qwen3.6-35b-a3b-4bit")
+
 
 if __name__ == "__main__":
     unittest.main()

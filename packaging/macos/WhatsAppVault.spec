@@ -25,6 +25,7 @@ if tomllib is not None and pyproject_path.is_file():
 
 datas = [
     (str(ROOT_DIR / "wa_vault" / "web"), "wa_vault/web"),
+    (str(ROOT_DIR / "wa_vault" / "adapters"), "wa_vault/adapters"),
 ]
 
 binaries = []

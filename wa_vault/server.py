@@ -2835,6 +2835,7 @@ def _make_handler(app: VaultApp):
             stanza_id = (qs.get("stanza_id", [""])[0] or "").strip() or None
             window_key = (qs.get("window_key", [""])[0] or "").strip() or None
             sha256 = (qs.get("sha256", [""])[0] or "").strip() or None
+            engine = (qs.get("engine", [""])[0] or "").strip() or None
             try:
                 with LayeredVaultReader(vdir, odir) as reader:
                     ctx = resolve_target_context(
@@ -2846,6 +2847,7 @@ def _make_handler(app: VaultApp):
                         stanza_id=stanza_id,
                         window_key=window_key,
                         sha256=sha256,
+                        engine=engine,
                     )
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
@@ -2894,6 +2896,7 @@ def _make_handler(app: VaultApp):
                     stanza_id=body.get("stanza_id"),
                     window_key=body.get("window_key"),
                     sha256=body.get("sha256"),
+                    engine=body.get("engine"),
                 )
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)

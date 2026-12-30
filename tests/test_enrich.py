@@ -3235,6 +3235,102 @@ class TestEnrichStagedStage3(unittest.TestCase):
         self.assertEqual(len(results), 80)
         self.assertEqual(len(seen), 80)
 
+    def test_frozen_app_mlx_runtime_discovery_and_adapters(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from wa_vault import enrich
+
+        fake_app_bin = "/Applications/WhatsApp Vault.app/Contents/MacOS/WhatsApp Vault"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+            # Fake executable Python candidates
+            bad_py = tmp / "bad_py"
+            bad_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            bad_py.chmod(0o755)
+            good_py = tmp / "good_py"
+            good_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            good_py.chmod(0o755)
+
+            # Fake model dirs for LLM, VLM, Whisper
+            llm_dir = home / "models" / "llm-mlx" / "mlx-models" / "Qwen3.6-35B-A3B-4bit"
+            llm_dir.mkdir(parents=True)
+            (llm_dir / "config.json").write_text("{}", encoding="utf-8")
+            (llm_dir / "weights.safetensors").write_bytes(b"ok")
+
+            vlm_snap = home / ".cache" / "huggingface" / "hub" / "models--mlx-community--Qwen2.5-VL-3B-Instruct-4bit" / "snapshots" / "s1"
+            vlm_snap.mkdir(parents=True)
+            (vlm_snap / "config.json").write_text("{}", encoding="utf-8")
+            (vlm_snap / "weights.safetensors").write_bytes(b"ok")
+
+            wh_snap = home / ".cache" / "huggingface" / "hub" / "models--mlx-community--whisper-large-v3-turbo" / "snapshots" / "s1"
+            wh_snap.mkdir(parents=True)
+            (wh_snap / "weights.safetensors").write_bytes(b"ok")
+
+            called_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd: list[str], **kwargs: Any) -> Any:
+                called_cmds.append(list(cmd))
+                if cmd[0] == str(bad_py):
+                    raise subprocess.TimeoutExpired(cmd, timeout=15)
+                if cmd[0] == str(good_py):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected probe binary: {cmd}")
+
+            env_patch = {
+                "WA_VAULT_LLM_PYTHON": str(bad_py),
+                "WA_VAULT_VLM_PYTHON": str(bad_py),
+                "WA_VAULT_WHISPER_PYTHON": str(bad_py),
+                "WA_VAULT_MLX_PYTHON": str(good_py),
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "executable", fake_app_bin),
+                mock.patch.object(Path, "home", return_value=home),
+                mock.patch.object(enrich.subprocess, "run", side_effect=fake_subproc),
+            ):
+                llm_res = enrich.find_mlx_llm_runtime("qwen3.6-35b-a3b-4bit")
+                vlm_res = enrich.find_mlx_vlm_runtime("qwen2.5-vl-3b-1024")
+                wh_res = enrich.find_mlx_whisper_runtime()
+
+            self.assertEqual(llm_res, (str(good_py), str(llm_dir)))
+            self.assertEqual(vlm_res, (str(good_py), str(vlm_snap)))
+            self.assertEqual(wh_res, (str(good_py), str(wh_snap)))
+            self.assertTrue(all(cmd[0] != fake_app_bin for cmd in called_cmds))
+            self.assertTrue(any(cmd[0] == str(bad_py) for cmd in called_cmds))
+            self.assertTrue(any(cmd[0] == str(good_py) for cmd in called_cmds))
+
+            # _adapter_file resolves sys._MEIPASS/wa_vault/adapters/<name>
+            meipass = tmp / "bundle"
+            adapters_dir = meipass / "wa_vault" / "adapters"
+            adapters_dir.mkdir(parents=True)
+            fake_llm_script = adapters_dir / "mlx_llm_adapter.py"
+            fake_llm_script.write_text("# bundled\n", encoding="utf-8")
+            with mock.patch.object(sys, "_MEIPASS", str(meipass), create=True):
+                self.assertEqual(enrich._llm_adapter_script(), fake_llm_script)
+
+            # ensure_apple_adapter_binary reuses existing executable when Swift source is absent
+            fake_bin = tmp / "wa-enrich-apple"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)
+            missing_src = tmp / "missing_apple_enrich.swift"
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(enrich, "_apple_adapter_source", return_value=missing_src),
+            ):
+                self.assertEqual(enrich.ensure_apple_adapter_binary(fake_bin), fake_bin)
+
+        # PyInstaller spec bundles wa_vault/adapters
+        spec_text = (Path(__file__).resolve().parent.parent / "packaging" / "macos" / "WhatsAppVault.spec").read_text("utf-8")
+        self.assertIn("wa_vault/adapters", spec_text)
+
 
 if __name__ == "__main__":
     unittest.main()

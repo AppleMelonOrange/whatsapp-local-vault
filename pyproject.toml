@@ -32,4 +32,4 @@ wa-vault-desktop = "wa_vault.app_entry:main"
 include = ["wa_vault*"]
 
 [tool.setuptools.package-data]
-wa_vault = ["web/*.html", "web/*.css", "web/*.js", "web/*.json", "web/*.svg", "web/*.png"]
+wa_vault = ["web/*.html", "web/*.css", "web/*.js", "web/*.json", "web/*.svg", "web/*.png", "adapters/*"]

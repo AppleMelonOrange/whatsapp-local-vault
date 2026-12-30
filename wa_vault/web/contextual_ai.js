@@ -774,6 +774,7 @@
     if (t.stanza_id) qs.set("stanza_id", t.stanza_id);
     if (t.window_key) qs.set("window_key", t.window_key);
     if (t.sha256) qs.set("sha256", t.sha256);
+    if (t.engine) qs.set("engine", t.engine);
 
     try {
       const data = await apiFetch(`/api/contextual-ai/context?${qs.toString()}`);
@@ -818,6 +819,10 @@
     } else if (act === "extract_receipt") {
       sheetState.eventDraft = null;
       sheetState.taskDraft = null;
+    } else {
+      sheetState.eventDraft = null;
+      sheetState.taskDraft = null;
+      sheetState.receiptResult = null;
     }
 
     const runBtn = sheetOverlay.querySelector("#ctx-ai-run-btn");
@@ -837,6 +842,7 @@
           stanza_id: t.stanza_id || null,
           window_key: t.window_key || null,
           sha256: t.sha256 || null,
+          engine: t.engine || null,
         }),
       });
       if (seq !== sheetState.runSeq || !sheetState.open) return;
@@ -901,6 +907,7 @@
       stanza_id: target.stanza_id || null,
       window_key: target.window_key || null,
       sha256: target.sha256 || null,
+      engine: target.engine || null,
       structured_item: target.structured_item || null,
     };
     sheetState.running = false;
@@ -951,6 +958,8 @@
     renderAnnotations();
 
     sheetOverlay.classList.remove("hidden");
+    const bodyEl = sheetOverlay.querySelector(".ctx-ai-body");
+    if (bodyEl) bodyEl.scrollTop = 0;
     loadTargetContext();
   }
 
@@ -1107,49 +1116,104 @@
     }
   }
 
+  let suppressContextMenuUntil = 0;
+  let globalTriggersBound = false;
+
+  function parseAiTarget(el) {
+    if (!el || !el.dataset || !el.dataset.aiTarget) return null;
+    try {
+      const parsed = JSON.parse(el.dataset.aiTarget);
+      if (parsed && typeof parsed === "object" && parsed.target_type && parsed.target_key) {
+        return parsed;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
   function attachLongPress(container, selector, getTarget) {
     if (!container || !selector || typeof getTarget !== "function") return () => {};
     let timer = null;
     let startX = 0;
     let startY = 0;
     let activeTargetEl = null;
+    let activePointerId = null;
+    let firedPointerId = null;
     let suppressClickUntil = 0;
 
-    const cancel = () => {
+    const cancelTimer = () => {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
       activeTargetEl = null;
+      activePointerId = null;
+    };
+
+    const hasSelection = () => {
+      try {
+        return Boolean(window.getSelection && String(window.getSelection()).trim());
+      } catch (_) {
+        return false;
+      }
     };
 
     const onPointerDown = (ev) => {
       if (ev.pointerType === "mouse") return;
-      if (ev.target && ev.target.closest("a, button, input, select, textarea, audio, video")) return;
-      const matched = ev.target ? ev.target.closest(selector) : null;
+      if (activePointerId !== null && ev.pointerId !== activePointerId) {
+        cancelTimer();
+        return;
+      }
+      const rawTarget = ev.target && ev.target.closest ? ev.target : null;
+      if (!rawTarget) return;
+      if (rawTarget.closest("input, select, textarea, [contenteditable]")) return;
+      const matched = rawTarget.closest(selector);
       if (!matched || !container.contains(matched)) return;
-      cancel();
+      // Allow long-press directly on <button data-ai-target>, but ignore inner interactive controls.
+      const interactive = rawTarget.closest("a, button, audio, video");
+      if (interactive && interactive !== matched && matched.contains(interactive)) return;
+      cancelTimer();
       startX = ev.clientX;
       startY = ev.clientY;
       activeTargetEl = matched;
+      activePointerId = ev.pointerId;
       timer = setTimeout(() => {
         const el = activeTargetEl;
+        const pid = activePointerId;
         timer = null;
         activeTargetEl = null;
-        if (!el) return;
+        activePointerId = null;
+        if (!el || hasSelection()) return;
         const target = getTarget(el, ev);
         if (target) {
-          suppressClickUntil = Date.now() + 600;
+          firedPointerId = pid;
+          suppressContextMenuUntil = Date.now() + 1000;
           open(target);
         }
       }, 500);
     };
 
     const onPointerMove = (ev) => {
-      if (timer === null) return;
-      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 10) {
-        cancel();
+      if (timer === null || ev.pointerId !== activePointerId) return;
+      if (hasSelection() || Math.hypot(ev.clientX - startX, ev.clientY - startY) > 10) {
+        cancelTimer();
       }
+    };
+
+    const onPointerUp = (ev) => {
+      if (ev.pointerId === firedPointerId) {
+        suppressClickUntil = Date.now() + 450;
+        firedPointerId = null;
+      }
+      if (ev.pointerId === activePointerId) {
+        cancelTimer();
+      }
+    };
+
+    const onPointerCancel = (ev) => {
+      if (ev.pointerId === firedPointerId) firedPointerId = null;
+      if (ev.pointerId === activePointerId) cancelTimer();
     };
 
     const onClickCapture = (ev) => {
@@ -1162,20 +1226,63 @@
 
     container.addEventListener("pointerdown", onPointerDown, { passive: true });
     container.addEventListener("pointermove", onPointerMove, { passive: true });
-    container.addEventListener("pointerup", cancel, { passive: true });
-    container.addEventListener("pointercancel", cancel, { passive: true });
-    container.addEventListener("scroll", cancel, { passive: true, capture: true });
+    container.addEventListener("pointerup", onPointerUp, { passive: true });
+    container.addEventListener("pointercancel", onPointerCancel, { passive: true });
+    container.addEventListener("scroll", cancelTimer, { passive: true, capture: true });
     container.addEventListener("click", onClickCapture, { capture: true });
 
     return () => {
-      cancel();
+      cancelTimer();
+      firedPointerId = null;
       container.removeEventListener("pointerdown", onPointerDown);
       container.removeEventListener("pointermove", onPointerMove);
-      container.removeEventListener("pointerup", cancel);
-      container.removeEventListener("pointercancel", cancel);
-      container.removeEventListener("scroll", cancel, { capture: true });
+      container.removeEventListener("pointerup", onPointerUp);
+      container.removeEventListener("pointercancel", onPointerCancel);
+      container.removeEventListener("scroll", cancelTimer, { capture: true });
       container.removeEventListener("click", onClickCapture, { capture: true });
     };
+  }
+
+  function bindGlobalTriggers() {
+    if (globalTriggersBound) return;
+    globalTriggersBound = true;
+
+    document.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest(".card-ai-btn, .msg-ai-btn") : null;
+      if (!btn) return;
+      const host = btn.closest("[data-ai-target]");
+      if (!host) return;
+      const target = parseAiTarget(host);
+      if (!target) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      open(target);
+    });
+
+    document.addEventListener("contextmenu", (ev) => {
+      if (Date.now() < suppressContextMenuUntil) {
+        ev.preventDefault();
+        return;
+      }
+      try {
+        if (window.getSelection && String(window.getSelection()).trim()) return;
+      } catch (_) {}
+      const rawTarget = ev.target && ev.target.closest ? ev.target : null;
+      if (!rawTarget) return;
+      if (rawTarget.closest("input, textarea, select, [contenteditable]")) return;
+      const host = rawTarget.closest("[data-ai-target]");
+      if (!host) return;
+      const innerMedia = rawTarget.closest("a, audio, video");
+      if (innerMedia && innerMedia !== host && host.contains(innerMedia)) return;
+      const target = parseAiTarget(host);
+      if (!target) return;
+      ev.preventDefault();
+      open(target);
+    });
+
+    if (document.body) {
+      attachLongPress(document.body, "[data-ai-target]", (el) => parseAiTarget(el));
+    }
   }
 
   document.addEventListener("keydown", (ev) => {
@@ -1191,6 +1298,7 @@
     if (typeof options.getVaultParam === "function") cfg.getVaultParam = options.getVaultParam;
     if (typeof options.onJumpToMessage === "function") cfg.onJumpToMessage = options.onJumpToMessage;
     if (typeof options.showToast === "function") cfg.showToast = options.showToast;
+    bindGlobalTriggers();
   }
 
   window.ContextualAI = {
@@ -1201,5 +1309,7 @@
     closeSettings,
     buildIcsUrl,
     attachLongPress,
+    parseAiTarget,
+    bindGlobalTriggers,
   };
 })();

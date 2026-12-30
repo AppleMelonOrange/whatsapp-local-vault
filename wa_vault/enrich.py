@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import statistics
 import subprocess
@@ -1897,20 +1898,29 @@ def pending_blobs(
     return items
 
 
+def _adapter_file(filename: str) -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "wa_vault" / "adapters" / filename
+        if bundled.exists():
+            return bundled
+    return Path(__file__).resolve().parent / "adapters" / filename
+
+
 def _apple_adapter_source() -> Path:
-    return Path(__file__).resolve().parent / "adapters" / "apple_enrich.swift"
+    return _adapter_file("apple_enrich.swift")
 
 
 def _whisper_adapter_script() -> Path:
-    return Path(__file__).resolve().parent / "adapters" / "mlx_whisper_adapter.py"
+    return _adapter_file("mlx_whisper_adapter.py")
 
 
 def _vlm_adapter_script() -> Path:
-    return Path(__file__).resolve().parent / "adapters" / "mlx_vlm_adapter.py"
+    return _adapter_file("mlx_vlm_adapter.py")
 
 
 def _llm_adapter_script() -> Path:
-    return Path(__file__).resolve().parent / "adapters" / "mlx_llm_adapter.py"
+    return _adapter_file("mlx_llm_adapter.py")
 
 
 def default_apple_bin_path() -> Path:
@@ -1927,11 +1937,12 @@ def ensure_apple_adapter_binary(bin_path: Path | None = None) -> Path:
     if sys.platform != "darwin":
         raise RuntimeError("Apple Vision/Speech enrichment requires macOS.")
     src = _apple_adapter_source()
+    target = bin_path if bin_path is not None else default_apple_bin_path()
+    if target.is_file() and os.access(target, os.X_OK):
+        if not src.is_file() or target.stat().st_mtime >= src.stat().st_mtime:
+            return target
     if not src.is_file():
         raise FileNotFoundError(f"Missing Swift adapter source: {src}")
-    target = bin_path if bin_path is not None else default_apple_bin_path()
-    if target.is_file() and target.stat().st_mtime >= src.stat().st_mtime:
-        return target
     created_parent = not target.parent.exists()
     target.parent.mkdir(parents=True, exist_ok=True)
     if created_parent or (bin_path is None and not os.environ.get("WA_VAULT_APPLE_ENRICH_BIN", "").strip()):
@@ -1959,30 +1970,87 @@ def ensure_apple_adapter_binary(bin_path: Path | None = None) -> Path:
     return target
 
 
+def _mlx_python_candidates(env_var: str) -> list[str]:
+    """Return deduplicated executable Python interpreters suitable for MLX probes."""
+    raw_candidates: list[str] = []
+    env_py = os.environ.get(env_var, "").strip()
+    if env_py:
+        raw_candidates.append(str(Path(env_py).expanduser()))
+    shared_env_py = os.environ.get("WA_VAULT_MLX_PYTHON", "").strip()
+    if shared_env_py:
+        raw_candidates.append(str(Path(shared_env_py).expanduser()))
+    # In a PyInstaller .app bundle sys.executable is the GUI binary, not Python;
+    # invoking it with `-c` ignores unknown flags and starts a hanging app copy.
+    if not getattr(sys, "frozen", False):
+        raw_candidates.append(sys.executable)
+    raw_candidates.append(str(Path.home() / "mlx-bench-venv" / "bin" / "python"))
+    which_py3 = shutil.which("python3")
+    if which_py3:
+        raw_candidates.append(which_py3)
+    # GUI .app launches via LaunchServices omit Homebrew directories from PATH.
+    raw_candidates.extend(
+        (
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        )
+    )
+
+    # Deduplicate by logical path, NOT realpath: venv/bin/python is a symlink to
+    # the base interpreter, yet Python selects site-packages from argv[0].
+    seen_paths: set[str] = set()
+    candidates: list[str] = []
+    for cand in raw_candidates:
+        if not cand:
+            continue
+        p = Path(cand)
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            continue
+        norm = os.path.abspath(str(p))
+        if norm in seen_paths:
+            continue
+        seen_paths.add(norm)
+        candidates.append(norm)
+    return candidates
+
+
+def _probe_python_imports(
+    py_candidates: list[str],
+    import_stmt: str,
+    *,
+    timeout: int = 15,
+) -> str | None:
+    """Return the first candidate Python that can import required offline MLX modules."""
+    probe_env = os.environ.copy()
+    probe_env.update(
+        {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "KMP_DUPLICATE_LIB_OK": "TRUE",
+        }
+    )
+    for cand in py_candidates:
+        try:
+            chk = subprocess.run(
+                [cand, "-c", import_stmt],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=probe_env,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        if chk.returncode == 0:
+            return cand
+    return None
+
+
 def find_mlx_whisper_runtime() -> tuple[str, str] | None:
     """Locate offline Python executable with mlx_whisper + cached whisper-large-v3-turbo snapshot."""
-    py_candidates = []
-    env_py = os.environ.get("WA_VAULT_WHISPER_PYTHON", "").strip()
-    if env_py:
-        py_candidates.append(env_py)
-    bench_py = Path.home() / "mlx-bench-venv" / "bin" / "python"
-    if bench_py.is_file():
-        py_candidates.append(str(bench_py))
-    py_candidates.append(sys.executable)
-
-    chosen_py = None
-    for cand in py_candidates:
-        if not Path(cand).is_file():
-            continue
-        chk = subprocess.run(
-            [cand, "-c", "import mlx_whisper"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if chk.returncode == 0:
-            chosen_py = cand
-            break
+    chosen_py = _probe_python_imports(
+        _mlx_python_candidates("WA_VAULT_WHISPER_PYTHON"),
+        "import mlx_whisper",
+    )
     if not chosen_py:
         return None
 
@@ -2004,38 +2072,10 @@ def find_mlx_vlm_runtime(engine: str) -> tuple[str, str] | None:
     if not repo_dir:
         return None
 
-    py_candidates: list[str] = []
-    env_py = os.environ.get("WA_VAULT_VLM_PYTHON", "").strip()
-    if env_py:
-        py_candidates.append(env_py)
-    bench_py = Path.home() / "mlx-bench-venv" / "bin" / "python"
-    if bench_py.is_file():
-        py_candidates.append(str(bench_py))
-    py_candidates.append(sys.executable)
-
-    probe_env = os.environ.copy()
-    probe_env.update(
-        {
-            "HF_HUB_OFFLINE": "1",
-            "TRANSFORMERS_OFFLINE": "1",
-            "KMP_DUPLICATE_LIB_OK": "TRUE",
-        }
+    chosen_py = _probe_python_imports(
+        _mlx_python_candidates("WA_VAULT_VLM_PYTHON"),
+        "import mlx_vlm, PIL",
     )
-
-    chosen_py = None
-    for cand in py_candidates:
-        if not Path(cand).is_file():
-            continue
-        chk = subprocess.run(
-            [cand, "-c", "import mlx_vlm, PIL"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=probe_env,
-        )
-        if chk.returncode == 0:
-            chosen_py = cand
-            break
     if not chosen_py:
         return None
 
@@ -2064,39 +2104,10 @@ def find_mlx_llm_runtime(engine: str) -> tuple[str, str] | None:
         return None
     local_name, hf_repo = model_spec
 
-    py_candidates: list[str] = []
-    env_py = os.environ.get("WA_VAULT_LLM_PYTHON", "").strip()
-    if env_py:
-        py_candidates.append(env_py)
-    if sys.executable not in py_candidates:
-        py_candidates.append(sys.executable)
-    bench_py = Path.home() / "mlx-bench-venv" / "bin" / "python"
-    if bench_py.is_file() and str(bench_py) not in py_candidates:
-        py_candidates.append(str(bench_py))
-
-    probe_env = os.environ.copy()
-    probe_env.update(
-        {
-            "HF_HUB_OFFLINE": "1",
-            "TRANSFORMERS_OFFLINE": "1",
-            "KMP_DUPLICATE_LIB_OK": "TRUE",
-        }
+    chosen_py = _probe_python_imports(
+        _mlx_python_candidates("WA_VAULT_LLM_PYTHON"),
+        "import mlx_lm",
     )
-
-    chosen_py = None
-    for cand in py_candidates:
-        if not Path(cand).is_file():
-            continue
-        chk = subprocess.run(
-            [cand, "-c", "import mlx_lm"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=probe_env,
-        )
-        if chk.returncode == 0:
-            chosen_py = cand
-            break
     if not chosen_py:
         return None
 

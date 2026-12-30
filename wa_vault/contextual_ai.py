@@ -115,7 +115,8 @@ def _fmt_ts(ts: Any) -> str:
 def _split_composite_key(raw: str, *, require_at_prefix: bool = False) -> tuple[str | None, str]:
     for sep in ("|", "::", ":"):
         if sep in raw:
-            left, right = raw.split(sep, 1)
+            # Preserve device suffixes inside @lid / @s.whatsapp.net JIDs (e.g. "123:1@lid:STZ").
+            left, right = raw.rsplit(sep, 1) if sep == ":" else raw.split(sep, 1)
             left_s, right_s = left.strip(), right.strip()
             if left_s and right_s and (not require_at_prefix or "@" in left_s):
                 return left_s, right_s
@@ -269,6 +270,7 @@ def resolve_target_context(
     stanza_id: str | None = None,
     window_key: str | None = None,
     sha256: str | None = None,
+    engine: str | None = None,
 ) -> dict[str, Any]:
     """Resolve read-only context, source refs, and user annotations for any of the 9 target types."""
     tk = canonical_target_key(target_type, target_key)
@@ -400,7 +402,7 @@ def resolve_target_context(
         rows = msg_res[0] if msg_res is not None else []
         shas = [str(r["media_sha256"]) for r in rows if r.get("media_sha256")]
         enrich_map = reader.get_enrichments_for_shas(shas) if shas else {}
-        profiles = reader.list_chat_profiles(limit=500).get("items", [])
+        profiles = reader.list_chat_profiles(limit=5000).get("items", [])
         prof = next((p for p in profiles if p.get("chat_jid") == resolved_chat), None)
         structured_item = {
             "chat": chat_meta,
@@ -429,26 +431,39 @@ def resolve_target_context(
             chat_jid=resolved_chat, window_key=resolved_window, limit=500
         ).get("items", [])
         matched = None
+        tk_low = tk.lower()
         for idx, it in enumerate(receipts):
             stz = str(it.get("stanza_id") or "").strip()
             cj = str(it.get("chat_jid") or "")
             wk = str(it.get("window_key") or "")
             merch = str(it.get("merchant") or "")
             candidates = {
-                stz,
+                f"{cj}|{wk}|{stz}|{merch}",
                 f"{cj}|{wk}|{stz}",
+                f"{cj}|{wk}|{merch}",
                 f"{cj}|{wk}|{idx}",
                 f"{cj}:{wk}:{stz}",
                 f"{cj}:{wk}:{idx}",
-                f"{cj}|{wk}|{merch}",
             }
-            if (resolved_stanza and stz == resolved_stanza) or tk in candidates:
+            if tk in candidates or tk_low == f"{cj}|{wk}|{stz}|{merch}".lower():
                 matched = it
                 break
+        if matched is None:
+            if resolved_stanza:
+                matched = next(
+                    (it for it in receipts if str(it.get("stanza_id") or "").strip() == resolved_stanza),
+                    None,
+                )
+            elif tk:
+                matched = next(
+                    (it for it in receipts if str(it.get("stanza_id") or "").strip() == tk),
+                    None,
+                )
         if matched is None and receipts and (resolved_chat or resolved_window):
-            tk_low = tk.lower()
+            parts = [p.strip() for p in tk.split("|") if p.strip()]
+            needle = (parts[-1] if len(parts) >= 2 else tk).lower()
             matched = next(
-                (it for it in receipts if tk_low in str(it.get("merchant") or "").lower()),
+                (it for it in receipts if needle and needle in str(it.get("merchant") or "").lower()),
                 receipts[0],
             )
         if matched is not None:
@@ -486,26 +501,39 @@ def resolve_target_context(
             chat_jid=resolved_chat, window_key=resolved_window, limit=500
         ).get("items", [])
         matched = None
+        tk_low = tk.lower()
         for idx, it in enumerate(actions):
             stz = str(it.get("stanza_id") or "").strip()
             cj = str(it.get("chat_jid") or "")
             wk = str(it.get("window_key") or "")
             title = str(it.get("title") or "")
             candidates = {
-                stz,
-                title,
+                f"{cj}|{wk}|{stz}|{title}",
                 f"{cj}|{wk}|{stz}",
-                f"{cj}|{wk}|{idx}",
                 f"{cj}|{wk}|{title}",
+                f"{cj}|{wk}|{idx}",
                 f"{cj}:{wk}:{stz}",
+                title,
             }
-            if (resolved_stanza and stz == resolved_stanza) or tk in candidates:
+            if tk in candidates or tk_low == f"{cj}|{wk}|{stz}|{title}".lower():
                 matched = it
                 break
+        if matched is None:
+            if resolved_stanza:
+                matched = next(
+                    (it for it in actions if str(it.get("stanza_id") or "").strip() == resolved_stanza),
+                    None,
+                )
+            elif tk:
+                matched = next(
+                    (it for it in actions if str(it.get("stanza_id") or "").strip() == tk),
+                    None,
+                )
         if matched is None and actions and (resolved_chat or resolved_window):
-            tk_low = tk.lower()
+            parts = [p.strip() for p in tk.split("|") if p.strip()]
+            needle = (parts[-1] if len(parts) >= 2 else tk).lower()
             matched = next(
-                (it for it in actions if tk_low in str(it.get("title") or "").lower()),
+                (it for it in actions if needle and needle in str(it.get("title") or "").lower()),
                 actions[0],
             )
         if matched is not None:
@@ -535,10 +563,32 @@ def resolve_target_context(
         if not resolved_chat and split_chat:
             resolved_chat = split_chat
         resolved_window = resolved_window or (split_wk if split_chat or resolved_chat else None)
-        entries = reader.list_thread_enrichments(
-            task="minutes", chat_jid=resolved_chat, window_key=resolved_window, limit=20
-        )
-        matched = entries[0] if entries else None
+        req_engine = (engine or "").strip()
+        matched = None
+        if req_engine and resolved_chat:
+            te = reader.get_thread_enrichments(
+                resolved_chat, task="minutes", window_key=resolved_window
+            )
+            chat_meta = reader.get_chat(resolved_chat)
+            cname = (chat_meta or {}).get("display_name") or resolved_chat
+            for win in te.get("windows") or []:
+                for e in (win.get("tasks") or {}).get("minutes") or []:
+                    if str(e.get("engine") or "") == req_engine:
+                        matched = {
+                            "chat_jid": resolved_chat,
+                            "chat_name": cname,
+                            "window_key": win.get("window_key"),
+                            "task": "minutes",
+                            **e,
+                        }
+                        break
+                if matched is not None:
+                    break
+        if matched is None:
+            entries = reader.list_thread_enrichments(
+                task="minutes", chat_jid=resolved_chat, window_key=resolved_window, limit=20
+            )
+            matched = entries[0] if entries else None
         if matched is not None:
             structured_item = matched
             resolved_chat = resolved_chat or str(matched.get("chat_jid") or "") or None
@@ -609,7 +659,7 @@ def resolve_target_context(
 
     elif tt == "profile":
         resolved_chat = resolved_chat or tk
-        profiles = reader.list_chat_profiles(limit=500).get("items", [])
+        profiles = reader.list_chat_profiles(limit=5000).get("items", [])
         prof = next((p for p in profiles if p.get("chat_jid") == resolved_chat), None)
         chat_meta = reader.get_chat(resolved_chat)
         chat_name = (prof or {}).get("chat_name") or (chat_meta or {}).get("display_name") or resolved_chat
@@ -928,6 +978,7 @@ def run_contextual_action(
     stanza_id: str | None = None,
     window_key: str | None = None,
     sha256: str | None = None,
+    engine: str | None = None,
     provider_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run one contextual AI action against read-only vault data and user annotations."""
@@ -955,6 +1006,7 @@ def run_contextual_action(
             stanza_id=stanza_id,
             window_key=window_key,
             sha256=sha256,
+            engine=engine,
         )
 
     sys_prompt, usr_prompt = build_contextual_prompts(act, ctx, prompt)

@@ -751,7 +751,7 @@
         ? c.last_message_preview
         : fallback;
       return `
-        <div class="chat-item ${active}" data-jid="${escapeHtml(c.chat_jid)}" role="listitem">
+        <div class="chat-item ${active}" data-jid="${escapeHtml(c.chat_jid)}" role="listitem" ${aiTargetAttr(buildChatAiTarget(c.chat_jid, c.display_name))}>
           <div class="avatar" style="background:${bg}">${avatarInnerHtml(c.avatar_sha256, c.display_name)}</div>
           <div class="chat-item-body">
             <div class="chat-item-top">
@@ -807,8 +807,18 @@
       const bodyPreview = r.match_source && r.match_snippet
         ? escapeHtml(r.match_snippet)
         : (r.text || r.caption ? renderRichText(r.text || r.caption, r.mentions) : escapeHtml(snippet));
+      const hitAiTarget = r.stanza_id
+        ? {
+            target_type: "message",
+            target_key: `${r.chat_jid}:${r.stanza_id}`,
+            label: `Message in ${r.chat_name || r.chat_jid}`,
+            chat_jid: r.chat_jid,
+            stanza_id: r.stanza_id,
+            sha256: r.media_sha256 || null,
+          }
+        : buildChatAiTarget(r.chat_jid, r.chat_name);
       return `
-        <div class="chat-item" data-jid="${escapeHtml(r.chat_jid)}" data-stanza="${escapeHtml(r.stanza_id || "")}">
+        <div class="chat-item" data-jid="${escapeHtml(r.chat_jid)}" data-stanza="${escapeHtml(r.stanza_id || "")}" ${aiTargetAttr(hitAiTarget)}>
           <div class="avatar" style="background:${colorFor(r.chat_jid)}">${escapeHtml(initials(r.chat_name))}</div>
           <div class="chat-item-body">
             <div class="chat-item-top">
@@ -1206,7 +1216,7 @@
       if (m.msg_type === 6 || m.msg_type === 10) {
         lastSenderKey = null;
         const fallbackLabel = m.msg_type === 10 ? "System / security code or chat status event" : "Group event";
-        parts.push(`<div class="system-pill" data-stanza="${escapeHtml(m.stanza_id)}">${m.text ? renderRichText(m.text, m.mentions) : escapeHtml(fallbackLabel)}</div>`);
+        parts.push(`<div class="system-pill" data-stanza="${escapeHtml(m.stanza_id)}" ${aiTargetAttr(buildMessageAiTarget(m))}>${m.text ? renderRichText(m.text, m.mentions) : escapeHtml(fallbackLabel)}<button type="button" class="msg-ai-btn" title="Ask AI &amp; Notes" aria-label="Ask AI for this event">AI</button></div>`);
         continue;
       }
 
@@ -1438,13 +1448,13 @@
         if (sections.length) enrichHtml = `<div class="enrich-wrap">${sections.join("")}</div>`;
       }
       parts.push(`
-        <div class="msg-row ${side}${hasReactions ? " has-reactions" : ""}"${tailAttr} data-stanza="${escapeHtml(m.stanza_id)}">
+        <div class="msg-row ${side}${hasReactions ? " has-reactions" : ""}"${tailAttr} data-stanza="${escapeHtml(m.stanza_id)}" ${aiTargetAttr(buildMessageAiTarget(m))}>
           <div class="bubble ${bubbleExtraClass}">
             ${senderHtml}
             ${quoteHtml}
             ${bodyHtml}
             ${enrichHtml}
-            <div class="msg-meta">${star}${fmtTime(m.sent_ts)} ${ticks}<button type="button" class="msg-ai-btn" data-msg-ai="${escapeHtml(m.stanza_id)}" title="Ask AI &amp; Notes" aria-label="Ask AI for this message">AI</button></div>
+            <div class="msg-meta">${star}${fmtTime(m.sent_ts)} ${ticks}<button type="button" class="msg-ai-btn" title="Ask AI &amp; Notes" aria-label="Ask AI for this message">AI</button></div>
             ${reactionsHtml}
           </div>
         </div>
@@ -1482,6 +1492,8 @@
         src: el.dataset.lightbox,
         caption: el.dataset.caption || "",
         stanzaId,
+        sha256: msg ? (msg.media_sha256 || null) : null,
+        chatJid: state.activeChatJid || null,
         mentions: msg ? (msg.mentions || null) : null,
       };
     });
@@ -1683,7 +1695,7 @@
         (m.is_admin ? ` <span class="badge badge-admin">Admin</span>` : "") +
         (!m.is_active ? ` <span class="badge badge-former">Former</span>` : "");
       return `
-        <div class="member-row ${m.has_dm ? "clickable" : ""}" ${m.has_dm ? `data-open-dm="${escapeHtml(m.member_jid)}"` : ""}>
+        <div class="member-row ${m.has_dm ? "clickable" : ""}" ${m.has_dm ? `data-open-dm="${escapeHtml(m.member_jid)}"` : ""} ${aiTargetAttr(buildChatAiTarget(m.member_jid, title))}>
           <div class="member-avatar" style="background:${colorFor(m.member_jid)}">${avatarInnerHtml(m.avatar_sha256, title)}</div>
           <div class="member-meta">
             <div class="member-name">${escapeHtml(title)}${badges}</div>
@@ -1739,16 +1751,19 @@
     const stripHtml = mediaPreview.length
       ? `<div class="info-media-strip">${mediaPreview.map((item) => {
           const isVideo = isVideoType(item.msg_type);
+          const aiAttr = aiTargetAttr(item.media_sha256
+            ? buildMediaAiTarget(item.media_sha256, { chat_jid: c.chat_jid, stanza_id: item.stanza_id, label: item.media_filename || "Media" })
+            : buildMessageAiTarget(item));
           if (item.media_sha256 && !isVideo) {
             const url = mediaUrlFor(item.media_sha256);
-            return `<div class="info-media-thumb" data-preview-lightbox="${escapeHtml(url)}" data-caption="${escapeHtml(item.caption || "")}" data-stanza="${escapeHtml(item.stanza_id || "")}"><img loading="lazy" src="${escapeHtml(url)}" alt=""></div>`;
+            return `<div class="info-media-thumb" data-preview-lightbox="${escapeHtml(url)}" data-caption="${escapeHtml(item.caption || "")}" data-stanza="${escapeHtml(item.stanza_id || "")}" data-sha="${escapeHtml(item.media_sha256)}" ${aiAttr}><img loading="lazy" src="${escapeHtml(url)}" alt=""></div>`;
           }
           if (item.media_sha256 && isVideo) {
             const thumbUrl = mediaUrlFor(item.media_sha256, "thumb=1");
             const badge = Number(item.msg_type) === 11 ? "GIF" : "▶";
-            return `<div class="info-media-thumb" data-open-media="media"><img loading="lazy" src="${escapeHtml(thumbUrl)}" alt=""><span class="info-play-badge">${badge}</span></div>`;
+            return `<div class="info-media-thumb" data-open-media="media" ${aiAttr}><img loading="lazy" src="${escapeHtml(thumbUrl)}" alt=""><span class="info-play-badge">${badge}</span></div>`;
           }
-          return `<div class="info-media-thumb" data-open-media="media">${isVideo ? "🎬" : "📷"}</div>`;
+          return `<div class="info-media-thumb" data-open-media="media" ${aiAttr}>${isVideo ? "🎬" : "📷"}</div>`;
         }).join("")}</div>`
       : "";
 
@@ -1807,7 +1822,7 @@
     } else {
       const shared = data.shared_groups || [];
       const sharedHtml = shared.map((g) => `
-        <div class="member-row clickable" data-open-group="${escapeHtml(g.chat_jid)}">
+        <div class="member-row clickable" data-open-group="${escapeHtml(g.chat_jid)}" ${aiTargetAttr(buildChatAiTarget(g.chat_jid, g.display_name))}>
           <div class="member-avatar" style="background:${colorFor(g.chat_jid)}">${avatarInnerHtml(g.avatar_sha256, g.display_name)}</div>
           <div class="member-meta">
             <div class="member-name">${escapeHtml(g.display_name)}</div>
@@ -1890,6 +1905,8 @@
       src: el.dataset.previewLightbox,
       caption: el.dataset.caption || "",
       stanzaId: el.dataset.stanza || null,
+      sha256: el.dataset.sha || null,
+      chatJid: c.chat_jid || null,
     }));
     previewEls.forEach((el, idx) => {
       el.addEventListener("click", () => openLightbox(el.dataset.previewLightbox, el.dataset.caption, el.dataset.stanza || null, previewItems, idx));
@@ -2000,14 +2017,20 @@
     } else if (tab === "media") {
       contentHtml = `<div class="drawer-media-grid">${state.infoMediaItems.map((item) => {
         const isVideo = isVideoType(item.msg_type);
+        const aiTarget = item.media_sha256
+          ? buildMediaAiTarget(item.media_sha256, { chat_jid: state.activeChatJid, stanza_id: item.stanza_id, label: item.media_filename || "Media" })
+          : buildMessageAiTarget(item);
+        const aiAttr = aiTargetAttr(aiTarget);
+        const aiBtn = aiAttr ? `<button type="button" class="card-ai-btn drawer-tile-ai" title="Ask AI &amp; Notes">AI</button>` : "";
         const jumpBtn = item.stanza_id
           ? `<button class="drawer-tile-jump" data-jump-stanza="${escapeHtml(item.stanza_id)}" title="Jump to message">↗</button>`
           : "";
         if (item.media_sha256 && !isVideo) {
           const url = mediaUrlFor(item.media_sha256);
           return `
-            <div class="drawer-media-tile has-thumb" data-tile-lightbox="${escapeHtml(url)}" data-caption="${escapeHtml(item.caption || "")}" data-stanza="${escapeHtml(item.stanza_id || "")}">
+            <div class="drawer-media-tile has-thumb" data-tile-lightbox="${escapeHtml(url)}" data-caption="${escapeHtml(item.caption || "")}" data-stanza="${escapeHtml(item.stanza_id || "")}" data-sha="${escapeHtml(item.media_sha256)}" ${aiAttr}>
               <img loading="lazy" src="${escapeHtml(url)}" alt="">
+              ${aiBtn}
               ${jumpBtn}
             </div>
           `;
@@ -2016,14 +2039,16 @@
           const thumbUrl = mediaUrlFor(item.media_sha256, "thumb=1");
           const badge = Number(item.msg_type) === 11 ? "GIF" : "▶";
           return `
-            <div class="drawer-media-tile has-thumb" data-jump-stanza="${escapeHtml(item.stanza_id || "")}">
+            <div class="drawer-media-tile has-thumb" data-jump-stanza="${escapeHtml(item.stanza_id || "")}" ${aiAttr}>
               <img loading="lazy" src="${escapeHtml(thumbUrl)}" alt="">
+              ${aiBtn}
               <span class="info-play-badge">${badge}</span>
             </div>
           `;
         }
         return `
-          <div class="drawer-media-tile" data-jump-stanza="${escapeHtml(item.stanza_id || "")}">
+          <div class="drawer-media-tile" data-jump-stanza="${escapeHtml(item.stanza_id || "")}" ${aiAttr}>
+            ${aiBtn}
             <div style="font-size:18px">${isVideo ? "🎬" : "📷"}</div>
             <div>${escapeHtml(mediaTypeLabel(item.msg_type))}</div>
           </div>
@@ -2034,15 +2059,19 @@
         const url = item.url || "";
         const title = item.link_title || extractDomain(url);
         const snippet = item.link_summary || item.text || item.caption || "";
+        const aiAttr = aiTargetAttr(buildMessageAiTarget(item));
         return `
-          <div class="drawer-card">
+          <div class="drawer-card" ${aiAttr}>
             <div class="drawer-card-top">
               <span class="drawer-card-title">${escapeHtml(title)}</span>
               <span class="muted small">${fmtDate(item.sent_ts)}</span>
             </div>
             ${url ? `<a class="drawer-card-url" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>` : ""}
             ${snippet ? `<div class="muted small" style="margin-top:3px">${renderRichText(snippet, item.mentions)}</div>` : ""}
-            ${item.stanza_id ? `<div style="margin-top:6px"><button class="link-btn" data-jump-stanza="${escapeHtml(item.stanza_id)}">Jump to message ↗</button></div>` : ""}
+            <div class="card-foot-actions" style="margin-top:6px;justify-content:flex-end">
+              ${item.stanza_id ? `<button class="link-btn" data-jump-stanza="${escapeHtml(item.stanza_id)}">Jump to message ↗</button>` : ""}
+              ${aiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
+            </div>
           </div>
         `;
       }).join("")}</div>`;
@@ -2052,17 +2081,21 @@
         const openLink = item.media_sha256
           ? `<a class="btn btn-sm btn-ghost" href="${escapeHtml(mediaUrlFor(item.media_sha256))}" target="_blank" rel="noopener noreferrer">Open</a>`
           : "";
+        const aiAttr = aiTargetAttr(item.media_sha256
+          ? buildMediaAiTarget(item.media_sha256, { chat_jid: state.activeChatJid, stanza_id: item.stanza_id, label: fname })
+          : buildMessageAiTarget(item));
         return `
-          <div class="drawer-card">
+          <div class="drawer-card" ${aiAttr}>
             <div class="drawer-card-top">
               <span class="drawer-card-title">📄 ${escapeHtml(fname)}</span>
               <span class="muted small">${fmtDate(item.sent_ts)}</span>
             </div>
             <div class="row-between" style="margin-top:4px">
               <span class="muted small">${fmtBytes(item.media_size)}</span>
-              <div style="display:flex;gap:8px;align-items:center">
+              <div class="card-foot-actions">
                 ${openLink}
                 ${item.stanza_id ? `<button class="link-btn" data-jump-stanza="${escapeHtml(item.stanza_id)}">Jump ↗</button>` : ""}
+                ${aiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
               </div>
             </div>
           </div>
@@ -2088,6 +2121,8 @@
         src: el.dataset.tileLightbox,
         caption: el.dataset.caption || "",
         stanzaId,
+        sha256: el.dataset.sha || (mediaItem ? (mediaItem.media_sha256 || null) : null),
+        chatJid: state.activeChatJid || null,
         mentions: mediaItem ? (mediaItem.mentions || null) : null,
       };
     });
@@ -2151,8 +2186,9 @@
       const thumbHtml = thumbUrl
         ? `<img class="drawer-starred-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" alt="">`
         : "";
+      const aiAttr = aiTargetAttr(buildMessageAiTarget(m));
       return `
-        <div class="drawer-starred-item" data-jump-stanza="${escapeHtml(m.stanza_id)}">
+        <div class="drawer-starred-item" data-jump-stanza="${escapeHtml(m.stanza_id)}" ${aiAttr}>
           ${thumbHtml}
           <div style="flex:1;min-width:0">
             <div class="drawer-card-top">
@@ -2160,6 +2196,7 @@
               <span class="muted small">${fmtDate(m.sent_ts)} ${fmtTime(m.sent_ts)}</span>
             </div>
             <div class="small" style="color:var(--text-main);word-break:break-word">${m.text || m.caption ? renderRichText(m.text || m.caption, m.mentions) : escapeHtml(preview)}</div>
+            ${aiAttr ? `<div style="margin-top:6px;display:flex;justify-content:flex-end"><button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button></div>` : ""}
           </div>
         </div>
       `;
@@ -2345,25 +2382,19 @@
       : `<div class="minutes-toolbar"><span class="badge-chat">Window: ${escapeHtml(activeWinKey)}</span></div>`;
 
     const sectionsHtml = [];
-    const minutesAiPayloads = [];
-    const pushMinutesPayload = (entry) => {
-      const idx = minutesAiPayloads.length;
-      minutesAiPayloads.push({
-        target_type: "minutes",
-        target_key: `${reqJid}|${activeWinKey}`,
-        label: `Minutes: ${state.activeChat?.display_name || reqJid} (${activeWinKey})`,
-        chat_jid: reqJid,
-        window_key: activeWinKey,
-        structured_item: entry || null,
-      });
-      return idx;
-    };
+    const buildMinutesTarget = (engine = null) => ({
+      target_type: "minutes",
+      target_key: `${reqJid}|${activeWinKey}`,
+      label: `Minutes: ${state.activeChat?.display_name || reqJid} (${activeWinKey})`,
+      chat_jid: reqJid,
+      window_key: activeWinKey,
+      engine: engine || null,
+    });
 
     // Minutes section
     const minPick = pickEntry("minutes");
     if (minPick.entry) {
       const d = minPick.entry;
-      const aiIdx = pushMinutesPayload(d);
       const title = d.title ? `<div class="minutes-title">${escapeHtml(d.title)}</div>` : "";
       const summary = (d.summary || (!d.title && !d.key_points && d.text))
         ? `<div class="minutes-summary">${escapeHtml(d.summary || d.text || "")}</div>`
@@ -2374,12 +2405,12 @@
         renderMinutesBulletListHtml("Open Questions", d.open_questions),
       ].join("");
       sectionsHtml.push(`
-        <section class="minutes-section">
+        <section class="minutes-section" ${aiTargetAttr(buildMinutesTarget(minPick.engine))}>
           <div class="minutes-section-head">
             <span class="minutes-section-title">Minutes</span>
             <div class="minutes-section-tools">
               ${renderTaskEngineTabsHtml("minutes", minPick.entries, minPick.engine)}
-              <button type="button" class="card-ai-btn" data-ai-minutes-idx="${aiIdx}" title="Ask AI &amp; Notes">AI</button>
+              <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
             </div>
           </div>
           ${title}${summary}${bullets}
@@ -2392,15 +2423,15 @@
     const actPick = pickEntry("actions");
     if (actPick.entry) {
       const d = actPick.entry;
-      const aiIdx = pushMinutesPayload(d);
       const rawItems = Array.isArray(d.items) ? d.items : (Array.isArray(d.actions) ? d.actions : (d.title ? [d] : []));
       const cardsHtml = rawItems.length
         ? `<div class="drawer-list">${rawItems.map((it) => {
             const km = formatActionKindMeta(it.kind);
             const sids = it.source_stanza_ids || it.stanza_ids || it.stanza_id || d.stanza_id;
             const firstSid = Array.isArray(sids) ? sids[0] : sids;
+            const itemTarget = buildActionAiTarget({ ...it, chat_jid: reqJid, window_key: activeWinKey, stanza_id: firstSid || it.stanza_id || null });
             return `
-              <div class="drawer-card">
+              <div class="drawer-card" ${aiTargetAttr(itemTarget)}>
                 <div class="drawer-card-top">
                   <span class="badge ${km.cls}">${escapeHtml(km.label)}</span>
                   ${it.due_or_start ? `<span class="muted small">${escapeHtml(it.due_or_start)}</span>` : ""}
@@ -2411,18 +2442,21 @@
                   ${it.location ? `<span class="meta-chip">${escapeHtml(it.location)}</span>` : ""}
                 </div>
                 ${it.notes ? `<div class="muted small" style="margin-top:4px">${escapeHtml(it.notes)}</div>` : ""}
-                ${firstSid ? `<div style="margin-top:6px"><button type="button" class="link-btn" data-jump-stanza="${escapeHtml(firstSid)}">Jump to message ↗</button></div>` : ""}
+                <div class="card-foot-actions" style="margin-top:6px;justify-content:flex-end">
+                  ${firstSid ? `<button type="button" class="link-btn" data-jump-stanza="${escapeHtml(firstSid)}">Jump to message ↗</button>` : ""}
+                  <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
+                </div>
               </div>
             `;
           }).join("")}</div>`
         : (d.text ? `<div class="minutes-summary">${escapeHtml(d.text)}</div>` : "");
       sectionsHtml.push(`
-        <section class="minutes-section">
+        <section class="minutes-section" ${aiTargetAttr(buildMinutesTarget(actPick.engine))}>
           <div class="minutes-section-head">
             <span class="minutes-section-title">Actions</span>
             <div class="minutes-section-tools">
               ${renderTaskEngineTabsHtml("actions", actPick.entries, actPick.engine)}
-              <button type="button" class="card-ai-btn" data-ai-minutes-idx="${aiIdx}" title="Ask AI &amp; Notes">AI</button>
+              <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
             </div>
           </div>
           ${cardsHtml}
@@ -2434,14 +2468,14 @@
     const recPick = pickEntry("receipt");
     if (recPick.entry) {
       const d = recPick.entry;
-      const aiIdx = pushMinutesPayload(d);
       const rawItems = Array.isArray(d.items) ? d.items : (Array.isArray(d.receipts) ? d.receipts : (d.merchant || d.amount !== undefined || d.total !== undefined ? [d] : []));
       const cardsHtml = rawItems.length
         ? `<div class="drawer-list">${rawItems.map((it) => {
             const sids = it.source_stanza_ids || it.stanza_ids || it.stanza_id || d.stanza_id;
             const firstSid = Array.isArray(sids) ? sids[0] : sids;
+            const itemTarget = buildReceiptAiTarget({ ...it, chat_jid: reqJid, window_key: activeWinKey, stanza_id: firstSid || it.stanza_id || null });
             return `
-              <div class="drawer-card">
+              <div class="drawer-card" ${aiTargetAttr(itemTarget)}>
                 <div class="drawer-card-top">
                   <span class="drawer-card-title">${escapeHtml(it.merchant || it.title || "Receipt")}</span>
                   <span class="receipt-amount" style="font-size:13px">${formatReceiptAmount(it.amount ?? it.total, it.currency)}</span>
@@ -2451,18 +2485,21 @@
                   ${it.category ? `<span class="badge-category">${escapeHtml(it.category)}</span>` : ""}
                 </div>
                 ${it.summary ? `<div class="muted small" style="margin-top:4px">${escapeHtml(it.summary)}</div>` : ""}
-                ${firstSid ? `<div style="margin-top:6px"><button type="button" class="link-btn" data-jump-stanza="${escapeHtml(firstSid)}">Jump to message ↗</button></div>` : ""}
+                <div class="card-foot-actions" style="margin-top:6px;justify-content:flex-end">
+                  ${firstSid ? `<button type="button" class="link-btn" data-jump-stanza="${escapeHtml(firstSid)}">Jump to message ↗</button>` : ""}
+                  <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
+                </div>
               </div>
             `;
           }).join("")}</div>`
         : (d.text ? `<div class="minutes-summary">${escapeHtml(d.text)}</div>` : "");
       sectionsHtml.push(`
-        <section class="minutes-section">
+        <section class="minutes-section" ${aiTargetAttr(buildMinutesTarget(recPick.engine))}>
           <div class="minutes-section-head">
             <span class="minutes-section-title">Receipts</span>
             <div class="minutes-section-tools">
               ${renderTaskEngineTabsHtml("receipt", recPick.entries, recPick.engine)}
-              <button type="button" class="card-ai-btn" data-ai-minutes-idx="${aiIdx}" title="Ask AI &amp; Notes">AI</button>
+              <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
             </div>
           </div>
           ${cardsHtml}
@@ -2471,8 +2508,6 @@
     }
 
     body.innerHTML = windowSelectorHtml + sectionsHtml.join("");
-
-    wireAiButtons(body, "aiMinutesIdx", minutesAiPayloads, (p) => p);
 
     const winSel = body.querySelector("#minutes-window-select");
     if (winSel) {
@@ -2550,21 +2585,40 @@
   });
 
   // Lightbox
-  function applyLightboxItem(src, caption, stanzaId, mentions = null) {
-    $("#lightbox-img").src = src;
+  function applyLightboxItem(src, caption, stanzaId, mentions = null, meta = null) {
+    const imgEl = $("#lightbox-img");
+    imgEl.src = src;
     $("#lightbox-caption").innerHTML = renderRichText(caption || "", mentions);
     state.lightboxStanzaId = stanzaId || null;
     $("#lightbox-jump").classList.toggle("hidden", !state.lightboxStanzaId);
+
+    const aiBtn = $("#lightbox-ai-btn");
+    const sha = meta && meta.sha256 ? String(meta.sha256).trim() : "";
+    const cj = (meta && meta.chatJid) || state.activeChatJid || null;
+    const lbTarget = sha
+      ? buildMediaAiTarget(sha, { chat_jid: cj, stanza_id: stanzaId || null, label: caption || "Media" })
+      : (stanzaId && cj ? { target_type: "message", target_key: `${cj}:${stanzaId}`, label: caption || "Message", chat_jid: cj, stanza_id: stanzaId } : null);
+    if (lbTarget) {
+      const encoded = JSON.stringify(lbTarget);
+      aiBtn.dataset.aiTarget = encoded;
+      imgEl.dataset.aiTarget = encoded;
+      aiBtn.classList.remove("hidden");
+    } else {
+      delete aiBtn.dataset.aiTarget;
+      delete imgEl.dataset.aiTarget;
+      aiBtn.classList.add("hidden");
+    }
   }
-  function openLightbox(src, caption, stanzaId = null, items = null, index = -1) {
+  function openLightbox(src, caption, stanzaId = null, items = null, index = -1, meta = null) {
     if (Array.isArray(items) && items.length && index >= 0 && index < items.length) {
       state.lightboxItems = items;
       state.lightboxIndex = index;
-      applyLightboxItem(src, caption, stanzaId, items[index].mentions || null);
+      applyLightboxItem(src, caption, stanzaId, items[index].mentions || null, items[index]);
     } else {
-      state.lightboxItems = [{ src, caption: caption || "", stanzaId: stanzaId || null, mentions: null }];
+      const entry = { src, caption: caption || "", stanzaId: stanzaId || null, mentions: null, ...(meta || {}) };
+      state.lightboxItems = [entry];
       state.lightboxIndex = 0;
-      applyLightboxItem(src, caption, stanzaId, null);
+      applyLightboxItem(src, caption, stanzaId, null, entry);
     }
     $("#lightbox").classList.remove("hidden");
   }
@@ -2574,11 +2628,16 @@
     if (next < 0 || next >= state.lightboxItems.length) return;
     state.lightboxIndex = next;
     const item = state.lightboxItems[next];
-    applyLightboxItem(item.src, item.caption, item.stanzaId, item.mentions || null);
+    applyLightboxItem(item.src, item.caption, item.stanzaId, item.mentions || null, item);
   }
   function closeLightbox() {
     $("#lightbox").classList.add("hidden");
-    $("#lightbox-img").src = "";
+    const imgEl = $("#lightbox-img");
+    imgEl.src = "";
+    delete imgEl.dataset.aiTarget;
+    const aiBtn = $("#lightbox-ai-btn");
+    delete aiBtn.dataset.aiTarget;
+    aiBtn.classList.add("hidden");
     state.lightboxStanzaId = null;
     state.lightboxItems = [];
     state.lightboxIndex = -1;
@@ -4639,7 +4698,10 @@
     if (!rootEl) return;
     rootEl.querySelectorAll("[data-receipt-lightbox]").forEach((img) => {
       img.addEventListener("click", () => {
-        openLightbox(img.dataset.receiptLightbox, img.dataset.caption || "", img.dataset.stanza || null);
+        openLightbox(img.dataset.receiptLightbox, img.dataset.caption || "", img.dataset.stanza || null, null, -1, {
+          sha256: img.dataset.sha || null,
+          chatJid: img.dataset.chatJid || null,
+        });
       });
     });
   }
@@ -4684,7 +4746,7 @@
     const topics = extractItemTopics(item);
     if (!topics.length) return "";
     return `<div class="card-topics-row">${topics.map((tp) =>
-      `<button type="button" class="topic-link-chip topic-link-chip-sm" data-open-topic="${escapeHtml(tp.topic_id)}" title="${escapeHtml(tp.name)}">${escapeHtml(tp.name)}</button>`
+      `<button type="button" class="topic-link-chip topic-link-chip-sm" data-open-topic="${escapeHtml(tp.topic_id)}" title="${escapeHtml(tp.name)}" ${aiTargetAttr({ target_type: "topic", target_key: tp.topic_id, label: `Topic: ${tp.name}` })}>${escapeHtml(tp.name)}</button>`
     ).join("")}</div>`;
   }
 
@@ -4706,6 +4768,64 @@
     selectEl.value = prev && byId.has(prev) ? prev : "";
   }
 
+  function compactAiTarget(target) {
+    if (!target || !target.target_type || !target.target_key) return null;
+    const out = {
+      target_type: String(target.target_type).trim(),
+      target_key: String(target.target_key).trim(),
+    };
+    if (target.label) out.label = String(target.label);
+    if (target.chat_jid) out.chat_jid = String(target.chat_jid);
+    if (target.stanza_id) out.stanza_id = String(target.stanza_id);
+    if (target.window_key) out.window_key = String(target.window_key);
+    if (target.sha256) out.sha256 = String(target.sha256);
+    if (target.engine) out.engine = String(target.engine);
+    if (out.target_type === "action" && target.structured_item && typeof target.structured_item === "object") {
+      const si = target.structured_item;
+      out.structured_item = {
+        kind: si.kind || null,
+        title: si.title || si.summary || null,
+        due_or_start: si.due_or_start || si.start || null,
+        end: si.end || null,
+        all_day: Boolean(si.all_day),
+        location: si.location || null,
+        notes: si.notes || si.summary || null,
+      };
+    }
+    return out;
+  }
+
+  function aiTargetAttr(target) {
+    const compact = compactAiTarget(target);
+    if (!compact) return "";
+    return `data-ai-target="${escapeHtml(JSON.stringify(compact))}"`;
+  }
+
+  function buildMediaAiTarget(sha256, opts = {}) {
+    const sha = String(sha256 || "").trim();
+    if (!sha) return null;
+    return {
+      target_type: "media",
+      target_key: sha,
+      label: opts.label || "Media",
+      chat_jid: opts.chat_jid || null,
+      stanza_id: opts.stanza_id || null,
+      sha256: sha,
+    };
+  }
+
+  function buildBriefingAiTarget(topicId, title, wk) {
+    const tid = String(topicId || "").trim();
+    if (!tid) return null;
+    const win = String(wk || "").trim();
+    return {
+      target_type: "briefing",
+      target_key: `${tid}|${win}`,
+      label: `Briefing: ${title || tid}${win ? ` (${win})` : ""}`,
+      window_key: win || null,
+    };
+  }
+
   function buildMessageAiTarget(m) {
     if (!m || !state.activeChatJid || !m.stanza_id) return null;
     return {
@@ -4715,7 +4835,6 @@
       chat_jid: state.activeChatJid,
       stanza_id: m.stanza_id,
       sha256: m.media_sha256 || null,
-      structured_item: m,
     };
   }
 
@@ -4730,7 +4849,6 @@
       target_key: `${jid}`,
       label: `Chat: ${label}`,
       chat_jid: jid,
-      structured_item: chatObj || null,
     };
   }
 
@@ -4744,7 +4862,6 @@
       stanza_id: it.stanza_id || null,
       window_key: it.window_key || null,
       sha256: it.media_sha256 || null,
-      structured_item: it,
     };
   }
 
@@ -4767,7 +4884,6 @@
       target_type: "topic",
       target_key: `${t.topic_id}`,
       label: `Topic: ${t.name || t.topic_id}`,
-      structured_item: t,
     };
   }
 
@@ -4778,22 +4894,7 @@
       target_key: `${item.chat_jid}`,
       label: `Profile: ${item.chat_name || item.display_name || item.chat_jid}`,
       chat_jid: item.chat_jid,
-      structured_item: item,
     };
-  }
-
-  function wireAiButtons(rootEl, datasetKey, items, buildTarget) {
-    if (!rootEl || !window.ContextualAI) return;
-    const kebab = datasetKey.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
-    rootEl.querySelectorAll(`[data-${kebab}]`).forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const idx = Number(btn.dataset[datasetKey]);
-        const item = Array.isArray(items) ? items[idx] : null;
-        const target = buildTarget(item);
-        if (target) window.ContextualAI.open(target);
-      });
-    });
   }
 
   function renderReceiptCardHtml(it, opts = {}) {
@@ -4804,17 +4905,16 @@
     const hasThumb = it.media_sha256 && String(it.media_mime || "").toLowerCase().startsWith("image/");
     const thumbUrl = hasThumb ? mediaUrlFor(it.media_sha256) : "";
     const thumbHtml = hasThumb
-      ? `<img class="receipt-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" data-receipt-lightbox="${escapeHtml(thumbUrl)}" data-caption="${escapeHtml(merchant)}" data-stanza="${escapeHtml(it.stanza_id || "")}" alt="Receipt">`
+      ? `<img class="receipt-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" data-receipt-lightbox="${escapeHtml(thumbUrl)}" data-caption="${escapeHtml(merchant)}" data-stanza="${escapeHtml(it.stanza_id || "")}" data-sha="${escapeHtml(it.media_sha256 || "")}" data-chat-jid="${escapeHtml(it.chat_jid || "")}" alt="Receipt">`
       : "";
     const chatLabel = it.chat_name || (chatNameByJid && it.chat_jid ? chatNameByJid.get(it.chat_jid) : "") || it.chat_jid || "Chat";
     const summary = it.summary || it.notes || it.text || "";
     const payer = String(it.payer || "").trim();
     const topicChipsHtml = showTopicChips ? renderItemTopicChipsHtml(it) : "";
-    const aiBtnHtml = typeof opts.aiIdx === "number"
-      ? `<button type="button" class="card-ai-btn" data-ai-receipt-idx="${opts.aiIdx}" title="Ask AI &amp; Notes">AI</button>`
-      : "";
+    const aiAttr = aiTargetAttr(buildReceiptAiTarget(it));
+    const aiBtnHtml = aiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : "";
     return `
-      <article class="receipt-card">
+      <article class="receipt-card" ${aiAttr}>
         <div class="receipt-card-body">
           ${thumbHtml}
           <div class="receipt-main">
@@ -4863,11 +4963,10 @@
     const calLinkHtml = icsUrl
       ? `<a class="link-btn" href="${escapeHtml(icsUrl)}">Add to Calendar</a>`
       : "";
-    const aiBtnHtml = typeof opts.aiIdx === "number"
-      ? `<button type="button" class="card-ai-btn" data-ai-action-idx="${opts.aiIdx}" title="Ask AI &amp; Notes">AI</button>`
-      : "";
+    const aiAttr = aiTargetAttr(buildActionAiTarget(it));
+    const aiBtnHtml = aiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : "";
     return `
-      <article class="action-card">
+      <article class="action-card" ${aiAttr}>
         <div class="action-card-top">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
             <span class="badge ${km.cls}">${escapeHtml(km.label)}</span>
@@ -4971,12 +5070,11 @@
       return;
     }
 
-    listEl.innerHTML = `<div class="domain-card-grid">${items.map((it, idx) => renderReceiptCardHtml(it, { aiIdx: idx })).join("")}</div>`;
+    listEl.innerHTML = `<div class="domain-card-grid">${items.map((it) => renderReceiptCardHtml(it)).join("")}</div>`;
 
     wireOpenChatButtons(listEl);
     wireOpenTopicButtons(listEl);
     wireReceiptLightbox(listEl);
-    wireAiButtons(listEl, "aiReceiptIdx", items, buildReceiptAiTarget);
   }
 
   async function loadReceiptsView() {
@@ -5080,14 +5178,9 @@
       return state.actionsSort === "date_desc" ? b.localeCompare(a) : a.localeCompare(b);
     });
 
-    const cardItems = [];
     listEl.innerHTML = `<div class="agenda-list">${sortedKeys.map((dayKey) => {
       const groupItems = groups.get(dayKey);
-      const cardsHtml = groupItems.map((it) => {
-        const idx = cardItems.length;
-        cardItems.push(it);
-        return renderActionCardHtml(it, { aiIdx: idx });
-      }).join("");
+      const cardsHtml = groupItems.map((it) => renderActionCardHtml(it)).join("");
       return `
         <section class="agenda-group">
           <div class="agenda-date-header">
@@ -5101,7 +5194,6 @@
 
     wireOpenChatButtons(listEl);
     wireOpenTopicButtons(listEl);
-    wireAiButtons(listEl, "aiActionIdx", cardItems, buildActionAiTarget);
   }
 
   async function loadActionsView() {
@@ -5292,7 +5384,7 @@
       return;
     }
 
-    listEl.innerHTML = `<div class="topics-card-grid">${items.map((t, idx) => {
+    listEl.innerHTML = `<div class="topics-card-grid">${items.map((t) => {
       const tid = String(t.topic_id || "").trim();
       const kindKey = String(t.kind || "other").trim().toLowerCase();
       const kindLabel = formatTopicKindLabel(kindKey);
@@ -5303,21 +5395,26 @@
         ? `<div class="topic-chats-list">${chats.map((ch) => {
             const chatName = ch.chat_name || ch.display_name || ch.chat_jid || "Chat";
             const relMeta = relevanceBadgeMeta(ch.relevance);
+            const chAiAttr = aiTargetAttr(buildChatAiTarget(ch.chat_jid, chatName));
             return `
-              <div class="topic-chat-row">
+              <div class="topic-chat-row" ${chAiAttr}>
                 <div class="topic-chat-info">
                   <span class="topic-chat-name" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
                   ${ch.role ? `<span class="badge badge-topic-role">${escapeHtml(ch.role)}</span>` : ""}
                   ${relMeta ? `<span class="badge ${relMeta.cls}">${escapeHtml(relMeta.label)}</span>` : ""}
                 </div>
-                ${ch.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(ch.chat_jid)}">Open chat ↗</button>` : ""}
+                <div class="card-foot-actions">
+                  ${ch.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(ch.chat_jid)}">Open chat ↗</button>` : ""}
+                  ${chAiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
+                </div>
               </div>
             `;
           }).join("")}</div>`
         : "";
 
+      const topicAiAttr = aiTargetAttr(buildTopicAiTarget(t));
       return `
-        <article class="topic-card">
+        <article class="topic-card" ${topicAiAttr}>
           <div class="topic-card-top">
             <h3 class="topic-name">${tid
               ? `<button type="button" class="topic-name-btn" data-open-topic="${escapeHtml(tid)}">${escapeHtml(titleText)}</button>`
@@ -5334,7 +5431,7 @@
           ${tid ? `
             <div class="topic-card-foot">
               <button type="button" class="btn btn-sm btn-ghost" data-open-topic="${escapeHtml(tid)}">Open Workspace</button>
-              <button type="button" class="card-ai-btn" data-ai-topic-idx="${idx}" title="Ask AI &amp; Notes">AI</button>
+              <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
             </div>
           ` : ""}
         </article>
@@ -5343,7 +5440,6 @@
 
     wireOpenChatButtons(listEl);
     wireOpenTopicButtons(listEl);
-    wireAiButtons(listEl, "aiTopicIdx", items, buildTopicAiTarget);
   }
 
   function extractBriefingSourceRefs(entry, chatNameByJid) {
@@ -5370,11 +5466,19 @@
 
   function renderBriefingRefChipsHtml(refs) {
     if (!refs.length) return "";
-    return `<span class="briefing-ref-chips">${refs.map((ref) =>
-      ref.chat_jid
-        ? `<button type="button" class="source-chip-btn" data-open-chat="${escapeHtml(ref.chat_jid)}" data-stanza="${escapeHtml(ref.stanza_id || "")}">${escapeHtml(ref.chat_name)} · Jump</button>`
-        : `<span class="meta-chip">${escapeHtml(ref.chat_name)}</span>`
-    ).join("")}</span>`;
+    return `<span class="briefing-ref-chips">${refs.map((ref) => {
+      if (!ref.chat_jid) return `<span class="meta-chip">${escapeHtml(ref.chat_name)}</span>`;
+      const refTarget = ref.stanza_id
+        ? {
+            target_type: "message",
+            target_key: `${ref.chat_jid}:${ref.stanza_id}`,
+            label: `Message in ${ref.chat_name || ref.chat_jid}`,
+            chat_jid: ref.chat_jid,
+            stanza_id: ref.stanza_id,
+          }
+        : buildChatAiTarget(ref.chat_jid, ref.chat_name);
+      return `<button type="button" class="source-chip-btn" data-open-chat="${escapeHtml(ref.chat_jid)}" data-stanza="${escapeHtml(ref.stanza_id || "")}" ${aiTargetAttr(refTarget)}>${escapeHtml(ref.chat_name)} · Jump</button>`;
+    }).join("")}</span>`;
   }
 
   function renderBriefingTextListHtml(title, items, chatNameByJid) {
@@ -5394,7 +5498,7 @@
     return `<div class="minutes-subhead">${escapeHtml(title)}</div><ul class="minutes-bullets">${rowsHtml}</ul>`;
   }
 
-  function renderTopicBriefingSectionHtml(briefings, chatNameByJid) {
+  function renderTopicBriefingSectionHtml(briefings, chatNameByJid, topicId = "", title = "") {
     if (!briefings.length) {
       const cmd = "wa-vault enrich --scope briefings";
       return `
@@ -5476,13 +5580,14 @@
     const questionsHtml = renderBriefingTextListHtml("Open Questions", active.open_questions, chatNameByJid);
     const hasContent = Boolean(active.title || summaryText || updatesHtml || decisionsHtml || questionsHtml);
 
+    const briefingAiAttr = aiTargetAttr(buildBriefingAiTarget(topicId, title, active._windowKey));
     return `
-      <section class="topic-detail-section card">
+      <section class="topic-detail-section card" ${briefingAiAttr}>
         <div class="topic-section-head">
           <h2>Cross-Chat Briefing</h2>
           <div class="topic-section-tools">
             ${selectorHtml}
-            <button type="button" class="card-ai-btn" data-ai-briefing-window="${escapeHtml(active._windowKey)}" title="Ask AI &amp; Notes">AI</button>
+            ${briefingAiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
           </div>
         </div>
         ${active.title ? `<div class="minutes-title">${escapeHtml(active.title)}</div>` : ""}
@@ -5522,15 +5627,19 @@
           if (!ch.chat_jid) {
             return `<span class="topic-chat-pill topic-chat-pill-static">${escapeHtml(cname)}${roleHtml}</span>`;
           }
-          return `<button type="button" class="topic-chat-pill" data-open-chat="${escapeHtml(ch.chat_jid)}" title="Open chat ${escapeHtml(cname)}">${escapeHtml(cname)}${roleHtml}</button>`;
+          return `<button type="button" class="topic-chat-pill" data-open-chat="${escapeHtml(ch.chat_jid)}" title="Open chat ${escapeHtml(cname)}" ${aiTargetAttr(buildChatAiTarget(ch.chat_jid, cname))}>${escapeHtml(cname)}${roleHtml}</button>`;
         }).join("")}</div>`
       : "";
 
+    const headerAiAttr = aiTargetAttr(buildTopicAiTarget({ ...topic, topic_id: topicId, name: title }));
     const headerHtml = `
-      <section class="topic-detail-header card">
+      <section class="topic-detail-header card" ${headerAiAttr}>
         <div class="topic-detail-header-top">
           <h2 class="topic-detail-title">${escapeHtml(title)}</h2>
-          <span class="badge badge-topic-kind badge-topic-kind-${escapeHtml(kindKey)}">${escapeHtml(kindLabel)}</span>
+          <div class="topic-section-tools">
+            <span class="badge badge-topic-kind badge-topic-kind-${escapeHtml(kindKey)}">${escapeHtml(kindLabel)}</span>
+            ${headerAiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
+          </div>
         </div>
         ${topic.summary ? `<div class="topic-detail-summary">${escapeHtml(topic.summary)}</div>` : ""}
         ${renderEntityChips(topic.entities)}
@@ -5542,11 +5651,13 @@
     const briefings = Array.isArray(data?.briefings)
       ? data.briefings
       : (Array.isArray(topic.briefings) ? topic.briefings : []);
-    const briefingHtml = renderTopicBriefingSectionHtml(briefings, chatNameByJid);
+    const briefingHtml = renderTopicBriefingSectionHtml(briefings, chatNameByJid, topicId, title);
 
     const actions = Array.isArray(data?.actions)
       ? data.actions
-      : (Array.isArray(topic.actions) ? topic.actions : []);
+      : (Array.isArray(data?.actions?.items)
+          ? data.actions.items
+          : (Array.isArray(topic.actions) ? topic.actions : []));
     const actionsHtml = `
       <section class="topic-detail-section">
         <div class="topic-section-head">
@@ -5554,14 +5665,16 @@
           <span class="badge-chat">${actions.length.toLocaleString()}</span>
         </div>
         ${actions.length
-          ? `<div class="topic-detail-actions-grid">${actions.map((it, idx) => renderActionCardHtml(it, { showTopicChips: false, chatNameByJid, aiIdx: idx })).join("")}</div>`
+          ? `<div class="topic-detail-actions-grid">${actions.map((it) => renderActionCardHtml(it, { showTopicChips: false, chatNameByJid })).join("")}</div>`
           : `<div class="topic-section-empty muted small">No extracted actions or events linked to this topic yet.</div>`}
       </section>
     `;
 
     const receipts = Array.isArray(data?.receipts)
       ? data.receipts
-      : (Array.isArray(topic.receipts) ? topic.receipts : []);
+      : (Array.isArray(data?.receipts?.items)
+          ? data.receipts.items
+          : (Array.isArray(topic.receipts) ? topic.receipts : []));
     const receiptsHtml = `
       <section class="topic-detail-section">
         <div class="topic-section-head">
@@ -5569,7 +5682,7 @@
           <span class="badge-chat">${receipts.length.toLocaleString()}</span>
         </div>
         ${receipts.length
-          ? `<div class="domain-card-grid">${receipts.map((it, idx) => renderReceiptCardHtml(it, { showTopicChips: false, chatNameByJid, aiIdx: idx })).join("")}</div>`
+          ? `<div class="domain-card-grid">${receipts.map((it) => renderReceiptCardHtml(it, { showTopicChips: false, chatNameByJid })).join("")}</div>`
           : `<div class="topic-section-empty muted small">No extracted receipts or payments linked to this topic yet.</div>`}
       </section>
     `;
@@ -5583,25 +5696,9 @@
         renderTopicDetailBody(state.activeTopicDetail, topicId);
       });
     }
-    const briefingAiBtn = bodyEl.querySelector("[data-ai-briefing-window]");
-    if (briefingAiBtn && window.ContextualAI) {
-      briefingAiBtn.addEventListener("click", () => {
-        const wk = briefingAiBtn.dataset.aiBriefingWindow || state.activeTopicBriefingWindow || "";
-        const matched = briefings.find((b, idx) => String(b.window_key || b.window || b.key || `window-${idx + 1}`) === wk) || briefings[0] || null;
-        window.ContextualAI.open({
-          target_type: "briefing",
-          target_key: `${topicId}|${wk}`,
-          label: `Briefing: ${title}${wk ? ` (${wk})` : ""}`,
-          window_key: wk || null,
-          structured_item: matched,
-        });
-      });
-    }
     wireCopyCommandButtons(bodyEl);
     wireOpenChatButtons(bodyEl);
     wireReceiptLightbox(bodyEl);
-    wireAiButtons(bodyEl, "aiActionIdx", actions, buildActionAiTarget);
-    wireAiButtons(bodyEl, "aiReceiptIdx", receipts, buildReceiptAiTarget);
   }
 
   async function openTopicDetail(topicId) {
@@ -5750,13 +5847,17 @@
         .filter(Boolean);
 
       const topicChipsHtml = topicChips.length
-        ? `<div class="profile-topics-row">${topicChips.map((c) =>
-            `<button type="button" class="topic-link-chip" data-jump-topic="${escapeHtml(c.name)}"${c.topicId ? ` data-topic-id="${escapeHtml(c.topicId)}"` : ""}>${escapeHtml(c.name)}</button>`
-          ).join("")}</div>`
+        ? `<div class="profile-topics-row">${topicChips.map((c) => {
+            const chipAiAttr = c.topicId
+              ? aiTargetAttr({ target_type: "topic", target_key: c.topicId, label: `Topic: ${c.name}` })
+              : "";
+            return `<button type="button" class="topic-link-chip" data-jump-topic="${escapeHtml(c.name)}"${c.topicId ? ` data-topic-id="${escapeHtml(c.topicId)}"` : ""} ${chipAiAttr}>${escapeHtml(c.name)}</button>`;
+          }).join("")}</div>`
         : "";
 
+      const profAiAttr = aiTargetAttr(buildProfileAiTarget(item));
       return `
-        <article class="profile-card">
+        <article class="profile-card" ${profAiAttr}>
           <div class="profile-card-top">
             <h3 class="profile-chat-name" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</h3>
             <div class="profile-badges">
@@ -5773,7 +5874,7 @@
             <span class="muted small">${escapeHtml(item.chat_jid || "")}</span>
             <div class="card-foot-actions">
               ${item.chat_jid ? `<button type="button" class="link-btn" data-open-chat="${escapeHtml(item.chat_jid)}">Open chat ↗</button>` : ""}
-              ${item.chat_jid ? `<button type="button" class="card-ai-btn" data-ai-profile-idx="${idx}" title="Ask AI &amp; Notes">AI</button>` : ""}
+              ${item.chat_jid ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
             </div>
           </div>
         </article>
@@ -5781,7 +5882,6 @@
     }).join("")}</div>`;
 
     wireOpenChatButtons(listEl);
-    wireAiButtons(listEl, "aiProfileIdx", items, buildProfileAiTarget);
     listEl.querySelectorAll("[data-jump-topic]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const topicId = (btn.dataset.topicId || "").trim();
@@ -5902,45 +6002,6 @@
 
     $("#ai-settings-btn").addEventListener("click", () => {
       window.ContextualAI.openSettings();
-    });
-
-    const msgListEl = $("#messages-list");
-    msgListEl.addEventListener("click", (ev) => {
-      const btn = ev.target.closest("[data-msg-ai]");
-      if (!btn) return;
-      ev.stopPropagation();
-      const sid = btn.dataset.msgAi;
-      const m = state.messages.find((x) => x.stanza_id === sid);
-      const target = buildMessageAiTarget(m);
-      if (target) window.ContextualAI.open(target);
-    });
-    msgListEl.addEventListener("contextmenu", (ev) => {
-      if (window.getSelection && String(window.getSelection()).trim()) return;
-      if (ev.target.closest("a, input, textarea, audio, video, button")) return;
-      const row = ev.target.closest(".msg-row[data-stanza]");
-      if (!row) return;
-      const m = state.messages.find((x) => x.stanza_id === row.dataset.stanza);
-      const target = buildMessageAiTarget(m);
-      if (!target) return;
-      ev.preventDefault();
-      window.ContextualAI.open(target);
-    });
-    window.ContextualAI.attachLongPress(msgListEl, ".msg-row[data-stanza]", (row) => {
-      const m = state.messages.find((x) => x.stanza_id === row.dataset.stanza);
-      return buildMessageAiTarget(m);
-    });
-
-    const chatListEl = $("#chat-list");
-    chatListEl.addEventListener("contextmenu", (ev) => {
-      const row = ev.target.closest(".chat-item[data-jid]");
-      if (!row) return;
-      const target = buildChatAiTarget(row.dataset.jid, row.querySelector(".chat-name")?.textContent || "");
-      if (!target) return;
-      ev.preventDefault();
-      window.ContextualAI.open(target);
-    });
-    window.ContextualAI.attachLongPress(chatListEl, ".chat-item[data-jid]", (row) => {
-      return buildChatAiTarget(row.dataset.jid, row.querySelector(".chat-name")?.textContent || "");
     });
   }
 
