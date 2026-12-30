@@ -1995,6 +1995,21 @@ def _mlx_python_candidates(env_var: str) -> list[str]:
             "/usr/bin/python3",
         )
     )
+    # Scan versioned Homebrew interpreters (newest minor first) so default python3
+    # formula bumps (e.g. 3.14 -> 3.15) never hide existing MLX site-packages.
+    for bin_dir in (Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+        if not bin_dir.is_dir():
+            continue
+        versioned: list[tuple[int, str]] = []
+        try:
+            for entry in bin_dir.iterdir():
+                m = re.fullmatch(r"python3\.(\d+)", entry.name)
+                if m:
+                    versioned.append((int(m.group(1)), str(entry)))
+        except OSError:
+            continue
+        for _, path_str in sorted(versioned, key=lambda item: item[0], reverse=True):
+            raw_candidates.append(path_str)
 
     # Deduplicate by logical path, NOT realpath: venv/bin/python is a symlink to
     # the base interpreter, yet Python selects site-packages from argv[0].
