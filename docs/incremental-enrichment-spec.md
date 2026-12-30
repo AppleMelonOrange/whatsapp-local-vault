@@ -10,12 +10,16 @@
 - **Two execution tiers over one storage owner (`enrich.sqlite`):**
   - **Fast Tier** *(on Desktop sync, backup import, `user_annotations` edit, or startup; Neural Engine & low RAM)*:
     - Stage 0 cheap media: `apple-vision-26` (`ocr`, `labels`), `apple-dictation:zh_HK`, and `whisper-v3-turbo:auto` only when the shared MLX lock is immediately free (otherwise deferred to Deep Tier).
+    - Recent gated VLM (`qwen2.5-vl-3b-1024`, `describe`/`action`, `0.93s` load, ~2–2.5 GB RAM) under three structural guardrails:
+      1. Recency floor: `latest_ts >= now - enrich_fast_vlm_lookback_days` (default `3` days) so deferred historical photos (30k+) are untouched.
+      2. Per-tick cap: `enrich_fast_vlm_max_blobs = 10` (newest-first), gated by `should_run_vlm_on_blob` (skips screenshots & dense text).
+      3. Non-blocking `MlxResourceLock` (`try_acquire("background")`) + `kern.memorystatus_vm_pressure_level == 1`, executed **before** `apple-fm-26` so text-only Apple FM summaries and search immediately see incoming photo/video descriptions.
     - Deterministic receipt proof-anchor scan (`find_receipt_anchor_indices`) and watermark diffing.
     - `apple-fm-26` provisional text passes: `profile_chat` (new chats, `>= 10` new messages, or `> 7d` silence), `assign_topics` (provisional attachment into existing canonical Deep `topic_clusters`), and stale-window `minutes` / `actions` / `receipt` (respecting Stage 1 relevance gating and zero-anchor receipt skip).
-    - **Never runs** global `cluster_topics`, `topic_briefing`, or VLM.
+    - **Never runs** global `cluster_topics`, `topic_briefing`, or historical bulk VLM backfill.
   - **Deep Tier** *(Mode 1: coalesced idle + AC power, or manual **Run Deep Now**)*:
     - Runs **only** on entities whose input watermark advanced past the Deep row or that hold only provisional Fast rows.
-    - Uses `qwen3.6-35b-a3b-4bit` for Stage 1 `chat_profiles`, Stage 2 incremental `assign_topics` (or thresholded global `cluster_topics`), Stage 3 `thread_enrichments` (`minutes` / `actions` / `receipt`), and Stage 3b `topic_briefings`, plus deferred `whisper-v3-turbo:auto` and opt-in VLM (`qwen2.5-vl-3b-1024`, off by default).
+    - Uses `qwen3.6-35b-a3b-4bit` for Stage 1 `chat_profiles`, Stage 2 incremental `assign_topics` (or thresholded global `cluster_topics`), Stage 3 `thread_enrichments` (`minutes` / `actions` / `receipt`), and Stage 3b `topic_briefings`, plus deferred `whisper-v3-turbo:auto` and any recent VLM blobs skipped when MLX was busy. Full historical VLM backfill (`qwen2.5-vl-3b-1024`) remains independently opt-in (`enrich_vlm_backfill_enabled: bool = False`).
 - **No queue or dirty-flag tables (Structural SSOT):** Pending and stale work is derived directly by comparing merged vault state (`vault.sqlite` + `live_desktop/vault.sqlite`) against watermark columns stored on derived rows in `enrich.sqlite`. Killed, yielded, or cancelled runs resume cleanly without reconciliation code.
 - **Local-only bulk invariant:** Bulk Fast and Deep enrichment never call cloud APIs. Local MLX adapters always run with `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`.
 - **Pure Prompt & Fresh-Run Invariant:**
@@ -72,6 +76,7 @@ Define one shared SSOT selector, `pick_best_enrichment_row(rows, task, preferred
 
 ### Fast Pass (`apple-fm-26` in `wa_vault/adapters/apple_enrich.swift`)
 
+- **Execution order:** `apple-vision-26` (`ocr`, `labels`) → `apple-dictation:zh_HK` → (if MLX lock immediately free & normal memory pressure) `whisper-v3-turbo:auto` + recent gated `qwen2.5-vl-3b-1024` (`<= 3d`, cap `10`) → `apple-fm-26` (`profile_chat`, `assign_topics`, `minutes` / `actions` / `receipt`).
 - Add `profile_chat`: `<= 4500`-char input cap to fit Apple FM's ~4096-token context window (instructions + schema + prompt + response). Runs for new chats, `>= 10` new messages, or `> 7d` silence.
 - Add `assign_topics`: single chat profile plus a compact directory of existing Deep `topic_clusters` (`<= 1500` chars) returning `0..3` matching `topic_id`s with `role` and `confidence`. Skips gracefully when no Deep `topic_clusters` exist yet.
 - Reuse existing `minutes`, `actions`, and `receipt` (`5500`-char / `2000`-token cap), respecting Stage 1 relevance gating and zero-anchor receipt skip.
@@ -112,7 +117,10 @@ Define one shared SSOT selector, `pick_best_enrichment_row(rows, task, preferred
   - `enrich_auto_deep`: `"idle_ac"` | `"manual"` | `"off"`, default `"idle_ac"`.
   - `enrich_idle_seconds`: `int`, default `300`, clamped `60..3600`.
   - `enrich_coalesce_seconds`: `int`, default `900`, clamped `60..7200`.
-  - `enrich_vlm_enabled`: `bool`, default `False`.
+  - `enrich_fast_vlm_enabled`: `bool`, default `True`.
+  - `enrich_fast_vlm_lookback_days`: `int`, default `3`, clamped `1..30`.
+  - `enrich_fast_vlm_max_blobs`: `int`, default `10`, clamped `1..50`.
+  - `enrich_vlm_backfill_enabled`: `bool`, default `False` (independent opt-in for historical bulk VLM backfill).
 - **HTTP routes (`wa_vault/server.py`, vault-scoped via `_resolve_vdir` / `?vault=`):**
   - `GET /api/enrich/status` — tier running state, pending Fast/Deep counts, gate snapshot, last run summary.
   - `POST /api/enrich/run` — trigger `fast`, `deep`, or `all` (`bypass_gates` supported for manual Deep runs).
