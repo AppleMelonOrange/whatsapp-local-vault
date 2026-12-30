@@ -584,15 +584,21 @@ def pick_best_enrichment_row(
 
 def _migrate_enrich_db(conn: sqlite3.Connection) -> None:
     """Idempotently add watermark columns and backfill legacy enrich.sqlite rows without thundering herd."""
+    existing_tables: set[str] = set()
     for table, cols in _WATERMARK_MIGRATIONS.items():
         existing = {
             str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
         }
+        if not existing:
+            continue
+        existing_tables.add(table)
         for col, ddl in cols:
             if col not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
     for table in ("chat_profiles", "thread_enrichments", "topic_briefings"):
+        if table not in existing_tables:
+            continue
         rows = conn.execute(
             f"SELECT rowid, data_json, created_at FROM {table} WHERE source_max_ts = 0"
         ).fetchall()
@@ -616,7 +622,38 @@ def _migrate_enrich_db(conn: sqlite3.Connection) -> None:
                 updates,
             )
 
-    conn.execute("UPDATE topic_chats SET assigned_by = engine WHERE assigned_by = ''")
+    if "topic_chats" in existing_tables:
+        conn.execute("UPDATE topic_chats SET assigned_by = engine WHERE assigned_by = ''")
+
+
+def ensure_enrich_migrated(vault_dir: Path) -> bool:
+    """Fast-path read-only check; migrate legacy enrich.sqlite watermark columns if missing."""
+    if not has_enrich_db(vault_dir):
+        return False
+    ro_conn = connect_enrich(vault_dir, readonly=True)
+    needs_migration = False
+    try:
+        for table, cols in _WATERMARK_MIGRATIONS.items():
+            existing = {
+                str(r[1]) for r in ro_conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if existing and any(col not in existing for col, _ in cols):
+                needs_migration = True
+                break
+    finally:
+        ro_conn.close()
+    if not needs_migration:
+        return False
+
+    rw_conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        rw_conn.execute("BEGIN IMMEDIATE")
+        _migrate_enrich_db(rw_conn)
+        rw_conn.commit()
+    finally:
+        rw_conn.close()
+    chmod_private(enrich_db_path(vault_dir))
+    return True
 
 
 def enrich_db_path(vault_dir: Path) -> Path:
@@ -6526,6 +6563,7 @@ def count_pending_enrichment(
     if not has_any_layer(vault_dir, overlay_dir):
         return _empty_pending_counts(eff_active_days)
 
+    ensure_enrich_migrated(vault_dir)
     odir = resolve_overlay_dir(vault_dir, overlay_dir)
     with LayeredVaultReader(vault_dir, overlay_dir=odir) as reader:
         window_stats, chat_stats = _aggregate_message_windows(reader)

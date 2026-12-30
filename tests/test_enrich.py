@@ -40,6 +40,7 @@ from wa_vault.enrich import (
     enrich_db_path,
     enrich_status,
     enrichment_tier,
+    ensure_enrich_migrated,
     find_receipt_anchor_indices,
     format_time_aware_transcript,
     format_topic_directory,
@@ -5150,6 +5151,222 @@ class TestEnrichIncrementalSlice5B(unittest.TestCase):
         self.assertEqual(out["assignments"], [])
         self.assertFalse(out["new_topic_candidate"])
         self.assertEqual(out["elapsed_ms"], 0)
+
+    def test_legacy_pre_5a_enrich_db_auto_migrates_on_read_and_server_start(self) -> None:
+        from wa_vault.enrich_manager import EnrichmentManager
+        from wa_vault.settings import AppSettings
+
+        def _seed_legacy_vault(root: Path) -> tuple[Path, Path, str]:
+            vault_dir = root / "vault"
+            init_vault_db(vault_dir)
+            chat_jid = "141001@s.whatsapp.net"
+            msg_ts = 1737000000.0
+            vconn = connect_vault(vault_dir)
+            try:
+                vconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts, message_count) VALUES (?, 'Legacy Chat', 'dm', ?, 3)",
+                    (chat_jid, msg_ts),
+                )
+                vconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text) VALUES (?, 'STZ-LEG-1', ?, 0, 0, 'legacy msg')",
+                    (chat_jid, msg_ts),
+                )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            db_path = enrich_db_path(vault_dir)
+            sconn = sqlite3.connect(str(db_path))
+            try:
+                sconn.executescript(
+                    """
+                    CREATE TABLE media_enrichments (
+                        sha256 TEXT NOT NULL,
+                        task TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        lang TEXT,
+                        text TEXT,
+                        data_json TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (sha256, task, engine)
+                    );
+                    CREATE TABLE thread_enrichments (
+                        chat_jid TEXT NOT NULL,
+                        window_key TEXT NOT NULL,
+                        task TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        lang TEXT,
+                        text TEXT,
+                        data_json TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (chat_jid, window_key, task, engine)
+                    );
+                    CREATE TABLE chat_profiles (
+                        chat_jid TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        relevance TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        entities_json TEXT NOT NULL,
+                        data_json TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (chat_jid, engine)
+                    );
+                    CREATE TABLE topic_clusters (
+                        topic_id TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        entities_json TEXT NOT NULL,
+                        data_json TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (topic_id, engine)
+                    );
+                    CREATE TABLE topic_chats (
+                        topic_id TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        chat_jid TEXT NOT NULL,
+                        role TEXT,
+                        confidence REAL,
+                        PRIMARY KEY (topic_id, engine, chat_jid)
+                    );
+                    CREATE TABLE topic_briefings (
+                        topic_id TEXT NOT NULL,
+                        window_key TEXT NOT NULL,
+                        engine TEXT NOT NULL,
+                        lang TEXT,
+                        text TEXT,
+                        data_json TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (topic_id, window_key, engine)
+                    );
+                    """
+                )
+                sconn.execute(
+                    """
+                    INSERT INTO chat_profiles (chat_jid, engine, category, relevance, summary, entities_json, data_json, elapsed_ms, created_at)
+                    VALUES (?, ?, 'work_project', 'high', 'Legacy project chat', '["SMCC"]', ?, 10, '2025-01-16T00:00:00Z')
+                    """,
+                    (chat_jid, DEFAULT_LLM_ENGINE, json.dumps({"latest_msg_ts": msg_ts})),
+                )
+                sconn.execute(
+                    """
+                    INSERT INTO thread_enrichments (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES (?, '2025-01', 'minutes', ?, 'en', 'Legacy minutes', ?, 12, '2025-01-16T00:00:00Z')
+                    """,
+                    (chat_jid, DEFAULT_LLM_ENGINE, json.dumps({"latest_msg_ts": msg_ts})),
+                )
+                sconn.execute(
+                    """
+                    INSERT INTO topic_clusters (topic_id, engine, name, kind, summary, entities_json, data_json, elapsed_ms, created_at)
+                    VALUES ('legacy-topic', ?, 'Legacy Topic', 'project', 'Legacy summary', '[]', NULL, 5, '2025-01-16T00:00:00Z')
+                    """,
+                    (DEFAULT_LLM_ENGINE,),
+                )
+                sconn.execute(
+                    """
+                    INSERT INTO topic_chats (topic_id, engine, chat_jid, role, confidence)
+                    VALUES ('legacy-topic', ?, ?, 'Lead', 0.9)
+                    """,
+                    (DEFAULT_LLM_ENGINE, chat_jid),
+                )
+                sconn.execute(
+                    """
+                    INSERT INTO topic_briefings (topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES ('legacy-topic', '2025-01', ?, 'en', 'Legacy briefing', ?, 15, '2025-01-16T00:00:00Z')
+                    """,
+                    (DEFAULT_LLM_ENGINE, json.dumps({"latest_msg_ts": msg_ts})),
+                )
+                sconn.commit()
+            finally:
+                sconn.close()
+            os.chmod(db_path, 0o600)
+            return vault_dir, db_path, chat_jid
+
+        # 1. Cold LayeredVaultReader on pre-5A enrich.sqlite (no init_enrich_db first)
+        with tempfile.TemporaryDirectory() as td1:
+            vault_dir, db_path, chat_jid = _seed_legacy_vault(Path(td1))
+            with LayeredVaultReader(vault_dir) as reader:
+                profs = reader.list_chat_profiles()
+                self.assertTrue(profs["has_enrich"])
+                self.assertEqual(profs["total"], 1)
+                self.assertEqual(profs["items"][0]["chat_jid"], chat_jid)
+            self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+            # Fast-path read-only check returns False once already migrated
+            self.assertFalse(ensure_enrich_migrated(vault_dir))
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                self.assertEqual(
+                    econn.execute("SELECT source_max_ts FROM chat_profiles").fetchone()[0],
+                    1737000000.0,
+                )
+                self.assertEqual(
+                    econn.execute("SELECT source_max_ts FROM thread_enrichments").fetchone()[0],
+                    1737000000.0,
+                )
+                self.assertEqual(
+                    econn.execute("SELECT source_max_ts FROM topic_briefings").fetchone()[0],
+                    1737000000.0,
+                )
+                self.assertEqual(
+                    econn.execute("SELECT assigned_by FROM topic_chats").fetchone()[0],
+                    DEFAULT_LLM_ENGINE,
+                )
+            finally:
+                econn.close()
+
+        # 2. Cold EnrichmentManager.status() on pre-5A enrich.sqlite
+        with tempfile.TemporaryDirectory() as td2:
+            root2 = Path(td2)
+            vault_dir2, db_path2, _ = _seed_legacy_vault(root2)
+            mgr = EnrichmentManager(
+                vault_dir2,
+                settings=AppSettings(root2 / "settings.json"),
+                scheduler_enabled=False,
+            )
+            st = mgr.status()
+            self.assertIn("pending", st)
+            self.assertEqual(stat.S_IMODE(db_path2.stat().st_mode), 0o600)
+
+        # 3. Cold HTTP server endpoints GET /api/enrichments/profiles and GET /api/enrich/status
+        with tempfile.TemporaryDirectory() as td3:
+            root3 = Path(td3)
+            vault_dir3, db_path3, chat_jid3 = _seed_legacy_vault(root3)
+            srv = create_server(
+                vault_dir3,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root3 / "locations.json",
+                settings=AppSettings(root3 / "settings.json"),
+                start_auto_enrich=False,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with urllib.request.urlopen(f"{base}/api/enrichments/profiles", timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body_p = json.loads(resp.read())
+                self.assertTrue(body_p["has_enrich"])
+                self.assertEqual(body_p["total"], 1)
+                self.assertEqual(body_p["items"][0]["chat_jid"], chat_jid3)
+
+                with urllib.request.urlopen(f"{base}/api/enrich/status", timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body_s = json.loads(resp.read())
+                self.assertIn("pending", body_s)
+                self.assertIn("deep_gates", body_s)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            self.assertEqual(stat.S_IMODE(db_path3.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

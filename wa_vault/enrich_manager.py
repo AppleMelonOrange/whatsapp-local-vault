@@ -19,6 +19,8 @@ from wa_vault.enrich import (
     THREAD_ENGINE_ID,
     THREAD_TASKS,
     count_pending_enrichment,
+    ensure_enrich_migrated,
+    has_enrich_db,
     run_assign_topics,
     run_enrich,
     run_profile_chats,
@@ -178,6 +180,8 @@ class EnrichmentManager:
     ) -> None:
         self.vault_dir = Path(vault_dir)
         self.overlay_dir = resolve_overlay_dir(self.vault_dir, overlay_dir)
+        if has_enrich_db(self.vault_dir):
+            ensure_enrich_migrated(self.vault_dir)
         self.settings = settings
         self.mlx_lock = mlx_lock if mlx_lock is not None else get_mlx_lock()
         self.probe = probe if probe is not None else SystemHealthProbe()

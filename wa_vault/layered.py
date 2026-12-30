@@ -286,10 +286,11 @@ class LayeredVaultReader:
         else:
             self.overlay_conn = connect_vault(self.overlay_dir, readonly=True)
 
-        from wa_vault.enrich import connect_enrich, has_enrich_db
+        from wa_vault.enrich import connect_enrich, ensure_enrich_migrated, has_enrich_db
 
         self.has_enrich = has_enrich_db(self.vault_dir)
         if self.has_enrich:
+            ensure_enrich_migrated(self.vault_dir)
             self.enrich_conn = connect_enrich(self.vault_dir, readonly=True)
 
     def close(self) -> None:
