@@ -236,18 +236,102 @@ def _pull_surrounding_messages(
     return rows, enrich_map
 
 
+_SECTION_LABELS: dict[str, str] = {
+    "summary": "Summary",
+    "key_points": "Key Point",
+    "decisions": "Decision",
+    "open_questions": "Open Question",
+    "key_updates": "Key Update",
+}
+
+
+def _extract_subitem(
+    data: dict[str, Any],
+    fallback_text: str,
+    section: str,
+    idx: int,
+) -> tuple[str, list[str], list[dict[str, str]]]:
+    """Extract a single selectable minutes/briefing sub-item by section name and index."""
+    if section == "summary":
+        raw = str(data.get("summary") or data.get("executive_summary") or fallback_text or "")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            return "", [], []
+        if 0 <= idx < len(lines):
+            return lines[idx], [], []
+        return "\n".join(lines), [], []
+
+    if section not in ("key_points", "decisions", "open_questions", "key_updates"):
+        return "", [], []
+
+    items = data.get(section)
+    if not isinstance(items, list) or not (0 <= idx < len(items)):
+        return "", [], []
+
+    entry = items[idx]
+    if isinstance(entry, str):
+        return entry.strip(), [], []
+    if not isinstance(entry, dict):
+        return "", [], []
+
+    text = str(
+        entry.get("text")
+        or entry.get("summary")
+        or entry.get("update")
+        or entry.get("title")
+        or entry.get("decision")
+        or entry.get("question")
+        or ""
+    ).strip()
+
+    sids_raw = entry.get("source_stanza_ids") or entry.get("stanza_ids") or entry.get("stanza_id")
+    if isinstance(sids_raw, list):
+        sids = [str(s).strip() for s in sids_raw if str(s or "").strip()]
+    elif sids_raw:
+        sids = [str(sids_raw).strip()]
+    else:
+        sids = []
+
+    refs: list[dict[str, str]] = []
+    raw_refs = entry.get("source_refs") or entry.get("refs") or entry.get("sources") or []
+    if isinstance(raw_refs, list):
+        for r in raw_refs:
+            if not isinstance(r, dict):
+                continue
+            cj = str(r.get("chat_jid") or "").strip()
+            stz = str(r.get("stanza_id") or "").strip()
+            if cj or stz:
+                refs.append({"chat_jid": cj, "stanza_id": stz})
+    if not refs and (entry.get("chat_jid") or entry.get("stanza_id")):
+        cj = str(entry.get("chat_jid") or "").strip()
+        stz = str(entry.get("stanza_id") or "").strip()
+        if cj or stz:
+            refs.append({"chat_jid": cj, "stanza_id": stz})
+    return text, sids, refs
+
+
 def _merge_annotations(
     vault_dir: Path,
     *,
     target_type: str,
     target_key: str,
     chat_jid: str | None,
+    parent_key: str | None = None,
 ) -> list[dict[str, Any]]:
     target_rows = list_user_annotations(
         vault_dir, target_type=target_type, target_key=target_key, limit=50
     )
     seen_ids = {int(a["id"]) for a in target_rows}
     merged = list(target_rows)
+    if parent_key and parent_key != target_key:
+        parent_rows = list_user_annotations(
+            vault_dir, target_type=target_type, target_key=parent_key, limit=50
+        )
+        for a in parent_rows:
+            aid = int(a["id"])
+            if aid not in seen_ids:
+                seen_ids.add(aid)
+                merged.append({**a, "inherited": True})
     if chat_jid and (target_type, target_key) != ("chat", chat_jid):
         chat_rows = list_user_annotations(
             vault_dir, target_type="chat", target_key=chat_jid, limit=50
@@ -559,10 +643,29 @@ def resolve_target_context(
                 source_refs.append({"chat_jid": resolved_chat, "stanza_id": resolved_stanza})
 
     elif tt == "minutes":
-        split_chat, split_wk = _split_composite_key(tk, require_at_prefix=True)
-        if not resolved_chat and split_chat:
-            resolved_chat = split_chat
-        resolved_window = resolved_window or (split_wk if split_chat or resolved_chat else None)
+        sub_section: str | None = None
+        sub_idx = 0
+        parent_annot_key: str | None = None
+        if "|" in tk:
+            parts = [p.strip() for p in tk.split("|")]
+            if parts[0] and "@" in parts[0] and not resolved_chat:
+                resolved_chat = parts[0]
+            if len(parts) > 1 and parts[1] and not resolved_window:
+                resolved_window = parts[1]
+            if len(parts) > 2 and parts[2]:
+                sub_section = parts[2]
+                if parts[0] and len(parts) > 1 and parts[1]:
+                    parent_annot_key = f"{parts[0]}|{parts[1]}"
+            if len(parts) > 3 and parts[3]:
+                try:
+                    sub_idx = int(parts[3])
+                except ValueError:
+                    sub_idx = 0
+        else:
+            split_chat, split_wk = _split_composite_key(tk, require_at_prefix=True)
+            if not resolved_chat and split_chat:
+                resolved_chat = split_chat
+            resolved_window = resolved_window or (split_wk if split_chat or resolved_chat else None)
         req_engine = (engine or "").strip()
         matched = None
         if req_engine and resolved_chat:
@@ -590,26 +693,84 @@ def resolve_target_context(
             )
             matched = entries[0] if entries else None
         if matched is not None:
-            structured_item = matched
             resolved_chat = resolved_chat or str(matched.get("chat_jid") or "") or None
             resolved_window = resolved_window or str(matched.get("window_key") or "") or None
             data = matched.get("data") if isinstance(matched.get("data"), dict) else {}
             mtitle = data.get("title") or resolved_window or tk
-            label = f"Minutes: {mtitle}"
-            context_lines.append(
-                f"Minutes for {matched.get('chat_name')} [{matched.get('window_key')}]: {matched.get('text')}"
-            )
-            if resolved_chat:
-                source_refs.append(
-                    {"chat_jid": resolved_chat, "window_key": resolved_window}
+            sel_text = ""
+            sel_sids: list[str] = []
+            if sub_section in _SECTION_LABELS:
+                sel_text, sel_sids, _ = _extract_subitem(
+                    data, str(matched.get("text") or ""), sub_section, sub_idx
                 )
+            if sel_text and sub_section is not None:
+                sec_label = _SECTION_LABELS[sub_section]
+                label = f"Minutes ({sec_label}): {sel_text[:60]}"
+                structured_item = {
+                    **matched,
+                    "selected_section": sub_section,
+                    "selected_index": sub_idx,
+                    "selected_text": sel_text,
+                    "selected_stanza_ids": sel_sids,
+                }
+                context_lines.append(
+                    f"Selected Minutes ({sec_label}) for {matched.get('chat_name')} [{matched.get('window_key')}]: {sel_text}"
+                )
+                if resolved_chat:
+                    for sid in sel_sids[:3]:
+                        rows, enrich_map = _pull_surrounding_messages(
+                            reader, resolved_chat, sid, radius=2
+                        )
+                        if rows:
+                            context_lines.extend(
+                                _format_messages_lines(
+                                    reader, resolved_chat, rows, enrich_map, target_stanza=sid
+                                )
+                            )
+                        source_refs.append({"chat_jid": resolved_chat, "stanza_id": sid})
+                    if not sel_sids:
+                        source_refs.append(
+                            {"chat_jid": resolved_chat, "window_key": resolved_window}
+                        )
+                parent_summary = str(data.get("summary") or matched.get("text") or "")[:300]
+                context_lines.append(
+                    f"Parent Minutes [{matched.get('window_key')}]: {mtitle} — {parent_summary}"
+                )
+            else:
+                structured_item = matched
+                label = f"Minutes: {mtitle}"
+                context_lines.append(
+                    f"Minutes for {matched.get('chat_name')} [{matched.get('window_key')}]: {matched.get('text')}"
+                )
+                if resolved_chat:
+                    source_refs.append(
+                        {"chat_jid": resolved_chat, "window_key": resolved_window}
+                    )
 
     elif tt in ("topic", "briefing"):
+        sub_section = None
+        sub_idx = 0
+        parent_annot_key = None
         if tt == "briefing":
-            split_tid, split_wk = _split_composite_key(tk, require_at_prefix=False)
-            tid = split_tid or tk
-            if not resolved_window and split_tid:
-                resolved_window = split_wk
+            if "|" in tk:
+                parts = [p.strip() for p in tk.split("|")]
+                tid = parts[0] or tk
+                if len(parts) > 1 and parts[1] and not resolved_window:
+                    resolved_window = parts[1]
+                if len(parts) > 2 and parts[2]:
+                    sub_section = parts[2]
+                    if parts[0] and len(parts) > 1 and parts[1]:
+                        parent_annot_key = f"{parts[0]}|{parts[1]}"
+                if len(parts) > 3 and parts[3]:
+                    try:
+                        sub_idx = int(parts[3])
+                    except ValueError:
+                        sub_idx = 0
+            else:
+                split_tid, split_wk = _split_composite_key(tk, require_at_prefix=False)
+                tid = split_tid or tk
+                if not resolved_window and split_tid:
+                    resolved_window = split_wk
         else:
             tid = tk
         detail = reader.get_topic_detail(tid)
@@ -628,14 +789,54 @@ def resolve_target_context(
                     if tt == "briefing":
                         resolved_window = str(selected_briefing.get("window_key") or "") or None
             structured_item = (
-                selected_briefing if (tt == "briefing" and selected_briefing is not None) else detail
+                dict(selected_briefing) if (tt == "briefing" and selected_briefing is not None) else detail
             )
             tname = topic_obj.get("name") or tid
-            label = (
-                f"Briefing: {tname} ({resolved_window})"
-                if tt == "briefing" and resolved_window
-                else f"{'Briefing' if tt == 'briefing' else 'Topic'}: {tname}"
-            )
+            sel_text = ""
+            sel_refs: list[dict[str, str]] = []
+            if tt == "briefing" and selected_briefing is not None and sub_section in _SECTION_LABELS:
+                b_data = (
+                    selected_briefing.get("data")
+                    if isinstance(selected_briefing.get("data"), dict)
+                    else selected_briefing
+                )
+                sel_text, _, sel_refs = _extract_subitem(
+                    b_data, str(selected_briefing.get("text") or ""), sub_section, sub_idx
+                )
+            if sel_text and sub_section is not None and selected_briefing is not None:
+                sec_label = _SECTION_LABELS[sub_section]
+                label = f"Briefing ({sec_label}): {sel_text[:60]}"
+                structured_item = {
+                    **selected_briefing,
+                    "selected_section": sub_section,
+                    "selected_index": sub_idx,
+                    "selected_text": sel_text,
+                }
+                context_lines.append(
+                    f"Selected Briefing ({sec_label}) [{selected_briefing.get('window_key')}]: {sel_text}"
+                )
+                for ref in sel_refs[:2]:
+                    rcj = ref.get("chat_jid") or ""
+                    rstz = ref.get("stanza_id") or ""
+                    if rcj and rstz:
+                        rows, enrich_map = _pull_surrounding_messages(
+                            reader, rcj, rstz, radius=2
+                        )
+                        if rows:
+                            context_lines.extend(
+                                _format_messages_lines(
+                                    reader, rcj, rows, enrich_map, target_stanza=rstz
+                                )
+                            )
+                        source_refs.append({"chat_jid": rcj, "stanza_id": rstz})
+                    elif rcj:
+                        source_refs.append({"chat_jid": rcj})
+            else:
+                label = (
+                    f"Briefing: {tname} ({resolved_window})"
+                    if tt == "briefing" and resolved_window
+                    else f"{'Briefing' if tt == 'briefing' else 'Topic'}: {tname}"
+                )
             context_lines.append(
                 f"Topic [{topic_obj.get('kind')}]: {tname} — {topic_obj.get('summary')}"
             )
@@ -682,6 +883,7 @@ def resolve_target_context(
         target_type=tt,
         target_key=tk,
         chat_jid=resolved_chat,
+        parent_key=parent_annot_key if tt in ("minutes", "briefing") else None,
     )
     if not context_lines:
         context_lines.append(f"Target ({tt}): {tk} (no indexed records found)")

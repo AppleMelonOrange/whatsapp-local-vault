@@ -1046,6 +1046,131 @@ class TestContextualAIHTTP(unittest.TestCase):
                 )
                 self.assertEqual(min_default["structured_item"]["engine"], "qwen3.6-35b-a3b-4bit")
 
+    def test_minutes_and_briefing_subitem_selection_and_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            chat_dm = "22222@s.whatsapp.net"
+            init_vault_db(vault)
+            conn = connect_vault(vault)
+            try:
+                conn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type) VALUES (?, ?, 'dm')",
+                    (chat_dm, "Sam"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, text) VALUES (?, ?, ?, 0, 0, ?)",
+                    (chat_dm, "STZ-KP1", 1738713600.0, "Confirmed vendor pricing for batch two"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            init_enrich_db(vault)
+            econn = connect_enrich(vault)
+            try:
+                econn.execute(
+                    """
+                    INSERT INTO thread_enrichments (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES (?, '2025-02', 'minutes', 'qwen3.6-35b-a3b-4bit', 'en', 'Full minutes text', ?, 12, '2025-02-06T00:00:00Z')
+                    """,
+                    (
+                        chat_dm,
+                        json.dumps(
+                            {
+                                "title": "Feb Sync",
+                                "summary": "First summary line.\nSecond summary line.",
+                                "key_points": [
+                                    {"text": "Point zero", "stanza_ids": []},
+                                    {"text": "Point one pricing", "stanza_ids": ["STZ-KP1"]},
+                                ],
+                                "decisions": [{"text": "Approve batch two"}],
+                                "open_questions": ["Confirm delivery window?"],
+                            }
+                        ),
+                    ),
+                )
+                econn.execute(
+                    """
+                    INSERT INTO topic_clusters (topic_id, engine, name, kind, summary, entities_json, data_json, elapsed_ms, created_at)
+                    VALUES ('topic-alpha', 'qwen3.6-35b-a3b-4bit', 'Topic Alpha', 'project', 'Alpha summary', '[]', '{}', 10, '2025-02-06T00:00:00Z')
+                    """
+                )
+                econn.execute(
+                    """
+                    INSERT INTO topic_chats (topic_id, engine, chat_jid, role, confidence)
+                    VALUES ('topic-alpha', 'qwen3.6-35b-a3b-4bit', ?, 'primary', 0.9)
+                    """,
+                    (chat_dm,),
+                )
+                econn.execute(
+                    """
+                    INSERT INTO topic_briefings (topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES ('topic-alpha', '2025-02', 'qwen3.6-35b-a3b-4bit', 'en', 'Briefing body', ?, 15, '2025-02-06T00:00:00Z')
+                    """,
+                    (
+                        json.dumps(
+                            {
+                                "title": "Alpha Feb Briefing",
+                                "summary": "Briefing line one.\nBriefing line two.",
+                                "key_updates": [
+                                    {
+                                        "date": "2025-02-05",
+                                        "text": "Vendor confirmed quote",
+                                        "source_refs": [{"chat_jid": chat_dm, "stanza_id": "STZ-KP1"}],
+                                    }
+                                ],
+                                "decisions": [{"text": "Proceed with quote"}],
+                            }
+                        ),
+                    ),
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            create_user_annotation(
+                vault,
+                target_type="minutes",
+                target_key=f"{chat_dm}|2025-02",
+                chat_jid=chat_dm,
+                kind="context",
+                note_text="Parent minutes context note",
+            )
+            create_user_annotation(
+                vault,
+                target_type="briefing",
+                target_key="topic-alpha|2025-02",
+                kind="context",
+                note_text="Parent briefing context note",
+            )
+
+            with LayeredVaultReader(vault, None) as reader:
+                s0 = resolve_target_context(reader, vault, target_type="minutes", target_key=f"{chat_dm}|2025-02|summary|0", chat_jid=chat_dm, window_key="2025-02")
+                s1 = resolve_target_context(reader, vault, target_type="minutes", target_key=f"{chat_dm}|2025-02|summary|1", chat_jid=chat_dm, window_key="2025-02")
+                kp1 = resolve_target_context(reader, vault, target_type="minutes", target_key=f"{chat_dm}|2025-02|key_points|1", chat_jid=chat_dm, window_key="2025-02")
+                dec0 = resolve_target_context(reader, vault, target_type="minutes", target_key=f"{chat_dm}|2025-02|decisions|0", chat_jid=chat_dm, window_key="2025-02")
+                oq0 = resolve_target_context(reader, vault, target_type="minutes", target_key=f"{chat_dm}|2025-02|open_questions|0", chat_jid=chat_dm, window_key="2025-02")
+
+                self.assertEqual(s0["structured_item"]["selected_text"], "First summary line.")
+                self.assertEqual(s1["structured_item"]["selected_text"], "Second summary line.")
+                self.assertEqual(kp1["structured_item"]["selected_text"], "Point one pricing")
+                self.assertTrue(kp1["context_text"].startswith("Selected Minutes (Key Point)"))
+                self.assertIn("Confirmed vendor pricing for batch two", kp1["context_text"])
+                self.assertTrue(any(a["note_text"] == "Parent minutes context note" and a.get("inherited") for a in kp1["annotations"]))
+                self.assertEqual(dec0["structured_item"]["selected_text"], "Approve batch two")
+                self.assertEqual(oq0["structured_item"]["selected_text"], "Confirm delivery window?")
+
+                bs0 = resolve_target_context(reader, vault, target_type="briefing", target_key="topic-alpha|2025-02|summary|0", window_key="2025-02")
+                bu0 = resolve_target_context(reader, vault, target_type="briefing", target_key="topic-alpha|2025-02|key_updates|0", window_key="2025-02")
+                bd0 = resolve_target_context(reader, vault, target_type="briefing", target_key="topic-alpha|2025-02|decisions|0", window_key="2025-02")
+
+                self.assertEqual(bs0["structured_item"]["selected_text"], "Briefing line one.")
+                self.assertEqual(bu0["structured_item"]["selected_text"], "Vendor confirmed quote")
+                self.assertTrue(bu0["context_text"].startswith("Selected Briefing (Key Update)"))
+                self.assertIn("Confirmed vendor pricing for batch two", bu0["context_text"])
+                self.assertTrue(any(a["note_text"] == "Parent briefing context note" and a.get("inherited") for a in bu0["annotations"]))
+                self.assertEqual(bd0["structured_item"]["selected_text"], "Proceed with quote")
+
 
 if __name__ == "__main__":
     unittest.main()

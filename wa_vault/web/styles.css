@@ -3202,6 +3202,39 @@ code {
   color: var(--text-main);
   word-break: break-word;
 }
+.minutes-selectable-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.minutes-selectable-item:hover {
+  background: var(--bg-input);
+  border-color: var(--border);
+}
+.minutes-selectable-item .card-ai-btn {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.minutes-item-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.minutes-bullets:has(.minutes-selectable-item) {
+  list-style: none;
+  padding-left: 0;
+}
+.minutes-summary-item {
+  margin-bottom: 4px;
+}
+.minutes-summary-item:last-child {
+  margin-bottom: 0;
+}
 .minutes-source-chips {
   display: inline-flex;
   flex-wrap: wrap;

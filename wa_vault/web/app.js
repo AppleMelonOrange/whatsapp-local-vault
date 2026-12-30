@@ -2282,26 +2282,45 @@
     return windows;
   }
 
-  function renderSourceChipsHtml(stanzaIds) {
+  function renderSourceChipsHtml(stanzaIds, chatJid = null) {
     const ids = Array.isArray(stanzaIds)
       ? stanzaIds.filter(Boolean)
       : (stanzaIds ? [stanzaIds] : []);
     if (!ids.length) return "";
-    return `<span class="minutes-source-chips">${ids.map((sid, idx) =>
-      `<button type="button" class="source-chip-btn" data-jump-stanza="${escapeHtml(sid)}" title="Jump to source message">↗ ${ids.length > 1 ? `#${idx + 1}` : "Msg"}</button>`
-    ).join("")}</span>`;
+    const cname = chatJid ? (state.activeChat?.display_name || chatJid) : "";
+    return `<span class="minutes-source-chips">${ids.map((sid, idx) => {
+      const chipAiAttr = chatJid
+        ? aiTargetAttr({
+            target_type: "message",
+            target_key: `${chatJid}:${sid}`,
+            label: `Message in ${cname}`,
+            chat_jid: chatJid,
+            stanza_id: sid,
+          })
+        : "";
+      return `<button type="button" class="source-chip-btn" data-jump-stanza="${escapeHtml(sid)}" title="Jump to source message" ${chipAiAttr}>↗ ${ids.length > 1 ? `#${idx + 1}` : "Msg"}</button>`;
+    }).join("")}</span>`;
   }
 
-  function renderMinutesBulletListHtml(title, items) {
+  function renderMinutesBulletListHtml(title, items, opts = {}) {
     if (!Array.isArray(items) || !items.length) return "";
-    const liHtml = items.map((it) => {
+    const buildItemTarget = typeof opts.buildItemTarget === "function" ? opts.buildItemTarget : null;
+    const chatJid = opts.chatJid || null;
+    const liHtml = items.map((it, idx) => {
+      let txt = "";
+      let sids = null;
       if (typeof it === "string") {
-        return `<li class="minutes-bullet-item">${escapeHtml(it)}</li>`;
+        txt = it.trim();
+      } else if (it && typeof it === "object") {
+        txt = String(it.text || it.summary || it.title || it.question || it.decision || "").trim();
+        sids = it.source_stanza_ids || it.stanza_ids || it.stanza_id;
       }
-      if (!it || typeof it !== "object") return "";
-      const txt = it.text || it.summary || it.title || it.question || it.decision || "";
-      const sids = it.source_stanza_ids || it.stanza_ids || it.stanza_id;
-      return `<li class="minutes-bullet-item">${escapeHtml(txt)}${renderSourceChipsHtml(sids)}</li>`;
+      if (!txt) return "";
+      const itemTarget = buildItemTarget ? buildItemTarget(txt, sids, idx) : null;
+      const itemAiAttr = aiTargetAttr(itemTarget);
+      const aiBtn = itemAiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : "";
+      const chips = sids ? renderSourceChipsHtml(sids, chatJid) : "";
+      return `<li class="minutes-bullet-item minutes-selectable-item" ${itemAiAttr}><span class="minutes-item-text">${escapeHtml(txt)}${chips}</span>${aiBtn}</li>`;
     }).filter(Boolean).join("");
     if (!liHtml) return "";
     return `<div class="minutes-subhead">${escapeHtml(title)}</div><ul class="minutes-bullets">${liHtml}</ul>`;
@@ -2395,14 +2414,41 @@
     const minPick = pickEntry("minutes");
     if (minPick.entry) {
       const d = minPick.entry;
+      const sectionLabelByKey = {
+        summary: "Summary",
+        key_points: "Key Point",
+        decisions: "Decision",
+        open_questions: "Open Question",
+      };
+      const buildMinutesSubTarget = (sectionKey, idx, snippet, firstSid = null) => ({
+        target_type: "minutes",
+        target_key: `${reqJid}|${activeWinKey}|${sectionKey}|${idx}`,
+        label: `${sectionLabelByKey[sectionKey] || sectionKey}: ${String(snippet || "").slice(0, 60)}`,
+        chat_jid: reqJid,
+        window_key: activeWinKey,
+        stanza_id: firstSid || null,
+        engine: minPick.engine || null,
+      });
       const title = d.title ? `<div class="minutes-title">${escapeHtml(d.title)}</div>` : "";
-      const summary = (d.summary || (!d.title && !d.key_points && d.text))
-        ? `<div class="minutes-summary">${escapeHtml(d.summary || d.text || "")}</div>`
+      const rawSummary = d.summary || (!d.title && !d.key_points && d.text ? d.text : "");
+      const summaryLines = String(rawSummary || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const summary = summaryLines.length
+        ? `<div class="minutes-summary">${summaryLines.map((line, idx) =>
+            `<div class="minutes-summary-item minutes-selectable-item" ${aiTargetAttr(buildMinutesSubTarget("summary", idx, line))}><span class="minutes-item-text">${escapeHtml(line)}</span><button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button></div>`
+          ).join("")}</div>`
         : "";
+      const makeBulletOpts = (sectionKey) => ({
+        sectionKey,
+        chatJid: reqJid,
+        buildItemTarget: (txt, sids, idx) => {
+          const firstSid = Array.isArray(sids) ? sids.find(Boolean) : sids;
+          return buildMinutesSubTarget(sectionKey, idx, txt, firstSid || null);
+        },
+      });
       const bullets = [
-        renderMinutesBulletListHtml("Key Points", d.key_points),
-        renderMinutesBulletListHtml("Decisions", d.decisions),
-        renderMinutesBulletListHtml("Open Questions", d.open_questions),
+        renderMinutesBulletListHtml("Key Points", d.key_points, makeBulletOpts("key_points")),
+        renderMinutesBulletListHtml("Decisions", d.decisions, makeBulletOpts("decisions")),
+        renderMinutesBulletListHtml("Open Questions", d.open_questions, makeBulletOpts("open_questions")),
       ].join("");
       sectionsHtml.push(`
         <section class="minutes-section" ${aiTargetAttr(buildMinutesTarget(minPick.engine))}>
@@ -2414,7 +2460,7 @@
             </div>
           </div>
           ${title}${summary}${bullets}
-          ${renderSourceChipsHtml(d.source_stanza_ids || d.stanza_ids || d.stanza_id)}
+          ${renderSourceChipsHtml(d.source_stanza_ids || d.stanza_ids || d.stanza_id, reqJid)}
         </section>
       `);
     }
@@ -5481,18 +5527,22 @@
     }).join("")}</span>`;
   }
 
-  function renderBriefingTextListHtml(title, items, chatNameByJid) {
+  function renderBriefingTextListHtml(title, items, chatNameByJid, opts = {}) {
     if (!Array.isArray(items) || !items.length) return "";
-    const rowsHtml = items.map((it) => {
+    const buildItemTarget = typeof opts.buildItemTarget === "function" ? opts.buildItemTarget : null;
+    const rowsHtml = items.map((it, idx) => {
+      let txt = "";
+      let refs = [];
       if (typeof it === "string") {
-        const txt = it.trim();
-        return txt ? `<li class="minutes-bullet-item">${escapeHtml(txt)}</li>` : "";
+        txt = it.trim();
+      } else if (it && typeof it === "object") {
+        txt = String(it.text || it.summary || it.decision || it.question || it.title || "").trim();
+        refs = extractBriefingSourceRefs(it, chatNameByJid);
       }
-      if (!it || typeof it !== "object") return "";
-      const txt = String(it.text || it.summary || it.decision || it.question || it.title || "").trim();
       if (!txt) return "";
-      const refs = extractBriefingSourceRefs(it, chatNameByJid);
-      return `<li class="minutes-bullet-item">${escapeHtml(txt)}${renderBriefingRefChipsHtml(refs)}</li>`;
+      const itemAiAttr = aiTargetAttr(buildItemTarget ? buildItemTarget(txt, refs, idx) : null);
+      const aiBtn = itemAiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : "";
+      return `<li class="minutes-bullet-item minutes-selectable-item" ${itemAiAttr}><span class="minutes-item-text">${escapeHtml(txt)}${renderBriefingRefChipsHtml(refs)}</span>${aiBtn}</li>`;
     }).filter(Boolean).join("");
     if (!rowsHtml) return "";
     return `<div class="minutes-subhead">${escapeHtml(title)}</div><ul class="minutes-bullets">${rowsHtml}</ul>`;
@@ -5536,7 +5586,31 @@
         ).join("")}</select>`
       : (active._windowKey ? `<span class="badge-chat">Window: ${escapeHtml(active._windowKey)}</span>` : "");
 
+    const briefingLabelByKey = {
+      summary: "Summary",
+      key_updates: "Key Update",
+      decisions: "Decision",
+      open_questions: "Open Question",
+    };
+    const buildBriefingSubTarget = (sectionKey, idx, snippet) => {
+      const tid = String(topicId || "").trim();
+      if (!tid) return null;
+      return {
+        target_type: "briefing",
+        target_key: `${tid}|${active._windowKey}|${sectionKey}|${idx}`,
+        label: `${briefingLabelByKey[sectionKey] || sectionKey}: ${String(snippet || "").slice(0, 60)}`,
+        window_key: active._windowKey || null,
+      };
+    };
+
     const summaryText = String(active.summary || active.executive_summary || active.text || "").trim();
+    const summaryLines = summaryText ? summaryText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+    const summaryHtml = summaryLines.length
+      ? `<div class="topic-briefing-summary">${summaryLines.map((line, idx) => {
+          const sAttr = aiTargetAttr(buildBriefingSubTarget("summary", idx, line));
+          return `<div class="minutes-summary-item minutes-selectable-item" ${sAttr}><span class="minutes-item-text">${escapeHtml(line)}</span>${sAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}</div>`;
+        }).join("")}</div>`
+      : "";
     const rawUpdates = Array.isArray(active.key_updates) ? active.key_updates : [];
     const sortedUpdates = rawUpdates
       .map((u, idx) => ({ u, idx, date: String((typeof u === "object" && u ? (u.date || u.when || u.day) : "") || "").trim() }))
@@ -5556,19 +5630,21 @@
       ? `
         <div class="minutes-subhead">Key Updates</div>
         <div class="briefing-updates-list">
-          ${sortedUpdates.map(({ u, date }) => {
+          ${sortedUpdates.map(({ u, idx: origIdx, date }) => {
             const text = typeof u === "string"
               ? u.trim()
               : String(u?.text || u?.summary || u?.update || "").trim();
             if (!text && !date) return "";
             const refs = typeof u === "object" && u ? extractBriefingSourceRefs(u, chatNameByJid) : [];
+            const uAttr = aiTargetAttr(buildBriefingSubTarget("key_updates", origIdx, text || date));
             return `
-              <div class="briefing-update-item">
+              <div class="briefing-update-item minutes-selectable-item" ${uAttr}>
                 ${date ? `<span class="briefing-update-date">${escapeHtml(date)}</span>` : ""}
-                <div class="briefing-update-body">
+                <div class="briefing-update-body minutes-item-text">
                   <span>${escapeHtml(text)}</span>
                   ${renderBriefingRefChipsHtml(refs)}
                 </div>
+                ${uAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
               </div>
             `;
           }).filter(Boolean).join("")}
@@ -5576,9 +5652,13 @@
       `
       : "";
 
-    const decisionsHtml = renderBriefingTextListHtml("Decisions", active.decisions, chatNameByJid);
-    const questionsHtml = renderBriefingTextListHtml("Open Questions", active.open_questions, chatNameByJid);
-    const hasContent = Boolean(active.title || summaryText || updatesHtml || decisionsHtml || questionsHtml);
+    const decisionsHtml = renderBriefingTextListHtml("Decisions", active.decisions, chatNameByJid, {
+      buildItemTarget: (txt, _refs, idx) => buildBriefingSubTarget("decisions", idx, txt),
+    });
+    const questionsHtml = renderBriefingTextListHtml("Open Questions", active.open_questions, chatNameByJid, {
+      buildItemTarget: (txt, _refs, idx) => buildBriefingSubTarget("open_questions", idx, txt),
+    });
+    const hasContent = Boolean(active.title || summaryHtml || updatesHtml || decisionsHtml || questionsHtml);
 
     const briefingAiAttr = aiTargetAttr(buildBriefingAiTarget(topicId, title, active._windowKey));
     return `
@@ -5591,7 +5671,7 @@
           </div>
         </div>
         ${active.title ? `<div class="minutes-title">${escapeHtml(active.title)}</div>` : ""}
-        ${summaryText ? `<div class="topic-briefing-summary">${escapeHtml(summaryText)}</div>` : ""}
+        ${summaryHtml}
         ${updatesHtml}
         ${decisionsHtml}
         ${questionsHtml}
@@ -5983,6 +6063,7 @@
   if (window.ContextualAI) {
     window.ContextualAI.configure({
       getVaultParam: () => vaultQueryParam("&"),
+      getMediaUrl: mediaUrlFor,
       onJumpToMessage: (chatJid, stanzaId) => {
         if (!chatJid) return;
         if (state.view !== "chats") switchView("chats");

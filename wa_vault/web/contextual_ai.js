@@ -96,6 +96,7 @@
 
   const cfg = {
     getVaultParam: () => "",
+    getMediaUrl: null,
     onJumpToMessage: null,
     showToast: (msg) => console.log(msg),
   };
@@ -298,11 +299,24 @@
     return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
   }
 
-  function _mediaThumbUrl(sha) {
+  const SECTION_LABEL_MAP = {
+    summary: "Summary",
+    key_points: "Key Point",
+    decisions: "Decision",
+    open_questions: "Open Question",
+    key_updates: "Key Update",
+  };
+
+  function _mediaThumbUrl(sha, extraParams = "") {
     if (!sha) return "";
-    const vp = (cfg.getVaultParam && cfg.getVaultParam()) || "";
-    const qs = vp.replace(/^[?&]+/, "");
-    return `/api/media/${encodeURIComponent(sha)}${qs ? `?${qs}` : ""}`;
+    if (typeof cfg.getMediaUrl === "function") {
+      return cfg.getMediaUrl(sha, extraParams);
+    }
+    const parts = [];
+    if (extraParams) parts.push(extraParams);
+    const vp = ((cfg.getVaultParam && cfg.getVaultParam()) || "").replace(/^[?&]+/, "");
+    if (vp) parts.push(vp);
+    return `/media/${encodeURIComponent(sha)}${parts.length ? `?${parts.join("&")}` : ""}`;
   }
 
   function _firstMatchingLine(text, pred) {
@@ -334,14 +348,14 @@
       }
       if (it.window_key) meta = it.window_key;
     } else if (tt === "media") {
-      const fn = it.media_filename || it.filename || "";
-      const mime = it.media_mime || it.mime || "";
+      const fn = it.media_filename || it.filename || it.messages?.[0]?.media_filename || "";
+      const mime = it.media_mime || it.mime || it.blob?.mime || it.messages?.[0]?.media_mime || "";
       meta = mime;
       const parts = [];
       if (fn) parts.push(fn);
       const enrichLine = _firstMatchingLine(
         contextText,
-        (l) => /^(OCR|Scene|Action|Transcript|Description):/i.test(l)
+        (l) => /^(OCR|Scene|Action|Transcript|Description):/i.test(l) || /^Enrichment \[/i.test(l)
       );
       if (enrichLine) parts.push(enrichLine);
       text = parts.join(" · ") || ctxLines.slice(0, 2).join(" · ");
@@ -369,17 +383,29 @@
       text = details.join(" · ") || ctxLines[0] || "";
     } else if (tt === "minutes") {
       const d = it.data && typeof it.data === "object" ? it.data : it;
-      meta = it.window_key || target?.window_key || "";
-      text = [d.title || "", d.summary || it.text || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+      if (it.selected_text) {
+        const secLabel = SECTION_LABEL_MAP[it.selected_section] || it.selected_section || "";
+        meta = [it.window_key || target?.window_key, secLabel].filter(Boolean).join(" · ");
+        text = it.selected_text;
+      } else {
+        meta = it.window_key || target?.window_key || "";
+        text = [d.title || "", d.summary || it.text || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+      }
     } else if (tt === "topic") {
       const topicObj = it.topic && typeof it.topic === "object" ? it.topic : it;
       const chats = Array.isArray(topicObj.chats) ? topicObj.chats : (Array.isArray(it.chats) ? it.chats : []);
       meta = [topicObj.kind, chats.length ? `${chats.length} chat${chats.length === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
       text = [topicObj.name || "", topicObj.summary || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
     } else if (tt === "briefing") {
-      meta = it.window_key || target?.window_key || "";
-      const d = it.data && typeof it.data === "object" ? it.data : it;
-      text = [d.title || "", d.summary || it.text || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+      if (it.selected_text) {
+        const secLabel = SECTION_LABEL_MAP[it.selected_section] || it.selected_section || "";
+        meta = [it.window_key || target?.window_key, secLabel].filter(Boolean).join(" · ");
+        text = it.selected_text;
+      } else {
+        meta = it.window_key || target?.window_key || "";
+        const d = it.data && typeof it.data === "object" ? it.data : it;
+        text = [d.title || "", d.summary || it.text || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+      }
     } else if (tt === "profile") {
       meta = [it.relevance, it.category].filter(Boolean).join(" · ");
       text = [it.chat_name || it.display_name || "", it.summary || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
@@ -393,13 +419,20 @@
     }
 
     if (!text) text = String(target?.label || target?.target_key || "");
-    const mime = String(it.media_mime || it.mime || "").toLowerCase();
-    const thumbSha = target?.sha256 || it.media_sha256 || "";
-    const showThumb = Boolean(thumbSha && mime.startsWith("image/"));
+    const mime = String(
+      it.media_mime || it.mime || it.blob?.mime || it.messages?.[0]?.media_mime || ""
+    ).toLowerCase();
+    const thumbSha = target?.sha256 || it.media_sha256 || it.sha256 || "";
+    let thumbUrl = "";
+    if (thumbSha && mime.startsWith("image/")) {
+      thumbUrl = _mediaThumbUrl(thumbSha);
+    } else if (thumbSha && mime.startsWith("video/")) {
+      thumbUrl = _mediaThumbUrl(thumbSha, "thumb=1");
+    }
     return {
       meta,
       text: _clipText(text, 240),
-      thumbUrl: showThumb ? _mediaThumbUrl(thumbSha) : "",
+      thumbUrl,
     };
   }
 
@@ -439,6 +472,10 @@
         ${rawHtml}
       </div>
     `;
+    const thumbImg = box.querySelector(".ctx-ai-context-thumb");
+    if (thumbImg) {
+      thumbImg.addEventListener("error", () => thumbImg.remove());
+    }
   }
 
   function renderHeader() {
@@ -1459,6 +1496,7 @@
 
   function configure(options = {}) {
     if (typeof options.getVaultParam === "function") cfg.getVaultParam = options.getVaultParam;
+    if (typeof options.getMediaUrl === "function") cfg.getMediaUrl = options.getMediaUrl;
     if (typeof options.onJumpToMessage === "function") cfg.onJumpToMessage = options.onJumpToMessage;
     if (typeof options.showToast === "function") cfg.showToast = options.showToast;
     bindGlobalTriggers();
