@@ -3787,9 +3787,6 @@ code {
   padding: 20px;
   z-index: 940;
 }
-#ctx-ai-settings-overlay {
-  z-index: 960;
-}
 .ctx-ai-sheet {
   width: min(620px, 100%);
   max-height: 86vh;
@@ -4183,11 +4180,22 @@ code {
   justify-content: flex-end;
 }
 
+.ai-settings-panel-card {
+  width: 100%;
+}
+.ai-settings-panel-head {
+  margin-bottom: 12px;
+}
+.ai-settings-panel-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
 .ctx-ai-settings-body {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  overflow-y: auto;
 }
 .ctx-ai-cloud-box {
   padding: 8px 10px;
@@ -4215,23 +4223,6 @@ code {
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg-header);
-}
-.ctx-enrich-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.ctx-enrich-status {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-.ctx-enrich-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 .ctx-enrich-grid {
   display: grid;

@@ -154,6 +154,17 @@ class WebUiEnrichAssetsTests(unittest.TestCase):
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="enrich-pending-badge"', html)
         self.assertIn('id="ai-settings-btn"', html)
+        self.assertRegex(html, r'<button[^>]*id="ai-settings-btn"[^>]*data-view="ai"')
+        self.assertIn('<section id="view-ai" class="view">', html)
+        self.assertNotIn('id="enrich-open-settings-btn"', html)
+
+        view_ai_match = re.search(
+            r'<section id="view-ai" class="view">(.*?)</section>\s*<!-- RECEIPTS VIEW -->',
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(view_ai_match)
+        view_ai_html = view_ai_match.group(1)
         for card_id in (
             "enrich-status-card",
             "enrich-card-badge",
@@ -161,12 +172,31 @@ class WebUiEnrichAssetsTests(unittest.TestCase):
             "enrich-run-deep-btn",
             "enrich-cancel-btn",
             "enrich-auto-toggle",
-            "enrich-open-settings-btn",
+            "ai-settings-mount",
         ):
-            self.assertIn(f'id="{card_id}"', html)
+            self.assertIn(f'id="{card_id}"', view_ai_html)
+
+        view_sources_match = re.search(
+            r'<section id="view-sources" class="view">(.*?)</section>\s*<!-- STORAGE LOCATIONS VIEW -->',
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(view_sources_match)
+        self.assertNotIn('id="enrich-status-card"', view_sources_match.group(1))
 
     def test_contextual_ai_js_has_enrich_controls_and_routes(self) -> None:
         js = (WEB_DIR / "contextual_ai.js").read_text(encoding="utf-8")
+        for removed in (
+            "ctx-ai-settings-overlay",
+            "ctx-enrich-status-text",
+            "ctx-enrich-run-deep",
+            "ctx-enrich-cancel",
+            "enrichPollTimer",
+            "/api/enrich/status",
+            "/api/enrich/run",
+            "/api/enrich/cancel",
+        ):
+            self.assertNotIn(removed, js)
         for key in (
             "enrich_auto_fast",
             "enrich_auto_deep",
@@ -179,9 +209,8 @@ class WebUiEnrichAssetsTests(unittest.TestCase):
             "enrich_vlm_backfill_enabled",
         ):
             self.assertIn(key, js)
-        for route in ("/api/enrich/status", "/api/enrich/run", "/api/enrich/cancel"):
-            self.assertIn(route, js)
-        self.assertIn("clearInterval(enrichPollTimer)", js)
+        for symbol in ("mountSettings", "loadSettings", "onOpenSettings", "onSettingsSaved"):
+            self.assertIn(symbol, js)
 
     def test_app_js_defines_tier_pill_and_uses_across_all_5_surfaces(self) -> None:
         js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
@@ -197,10 +226,16 @@ class WebUiEnrichAssetsTests(unittest.TestCase):
             body = _extract_js_function(js, fn_name)
             self.assertIn("renderTierPillHtml(", body, f"Missing renderTierPillHtml in {fn_name}")
 
-        # Verify Sources enrichment card wiring and switchView("sources") refresh.
+        # Verify AI tab enrichment card wiring and switchView("ai") vs switchView("sources").
         self.assertIn("enrich-card-badge", _extract_js_function(js, "applyEnrichStatusBadge"))
         switch_body = _extract_js_function(js, "switchView")
-        self.assertIn("loadEnrichStatus()", switch_body)
+        ai_block = re.search(r'if \(viewName === "ai"\)\s*\{(.*?)\n    \}', switch_body, re.DOTALL)
+        sources_block = re.search(r'if \(viewName === "sources"\)\s*\{(.*?)\n    \}', switch_body, re.DOTALL)
+        self.assertIsNotNone(ai_block)
+        self.assertIsNotNone(sources_block)
+        self.assertIn("loadEnrichStatus()", ai_block.group(1))
+        self.assertIn("loadSettings()", ai_block.group(1))
+        self.assertNotIn("loadEnrichStatus()", sources_block.group(1))
 
         # Also verify every $("#id") in app.js still exists in index.html.
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
@@ -224,7 +259,7 @@ class WebUiEnrichAssetsTests(unittest.TestCase):
                 for asset_path, needle in (
                     ("/", "enrich-pending-badge"),
                     ("/app.js", "renderTierPillHtml"),
-                    ("/contextual_ai.js", "/api/enrich/status"),
+                    ("/contextual_ai.js", "mountSettings"),
                     ("/styles.css", ".badge-fast-pending"),
                 ):
                     code, body = _http_get(f"{base}{asset_path}")

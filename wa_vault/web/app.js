@@ -445,10 +445,13 @@
         checkBackups();
       }
       loadDesktopSyncStatus();
-      loadEnrichStatus();
     }
     if (viewName === "locations") {
       refreshLocations();
+    }
+    if (viewName === "ai") {
+      loadEnrichStatus();
+      if (window.ContextualAI) window.ContextualAI.loadSettings();
     }
   }
 
@@ -458,6 +461,10 @@
     if (state.view === "actions") loadActionsView();
     if (state.view === "storage") loadStorageTable();
     if (state.view === "sources") loadSources();
+    if (state.view === "ai") {
+      loadEnrichStatus();
+      if (window.ContextualAI) window.ContextualAI.loadSettings();
+    }
   }
 
   $$(".rail-btn[data-view]").forEach((btn) => {
@@ -3886,23 +3893,23 @@
       if (!hasValid) {
         badge.classList.add("hidden");
         badge.classList.remove("is-running");
-        btn.title = "AI Provider Settings";
+        btn.title = "AI & Enrichment";
       } else if (isRunning) {
         const label = activeTier === "deep" ? "Deep" : (activeTier === "fast" ? "Fast" : "");
         badge.textContent = "…";
         badge.classList.remove("hidden");
         badge.classList.add("is-running");
         btn.title = label
-          ? `AI Provider Settings · Running ${label} enrichment…`
-          : "AI Provider Settings · Enrichment running…";
+          ? `AI & Enrichment · Running ${label} enrichment…`
+          : "AI & Enrichment · Enrichment running…";
       } else if (deepTotal > 0) {
         badge.textContent = deepTotal > 99 ? "99+" : String(deepTotal);
         badge.classList.remove("hidden", "is-running");
-        btn.title = `AI Provider Settings · ${deepTotal} Deep pending`;
+        btn.title = `AI & Enrichment · ${deepTotal} Deep pending`;
       } else {
         badge.classList.add("hidden");
         badge.classList.remove("is-running");
-        btn.title = "AI Provider Settings · Enrichment up to date";
+        btn.title = "AI & Enrichment · Enrichment up to date";
       }
     }
 
@@ -4040,9 +4047,6 @@
       await loadEnrichStatus();
     }
   });
-  $("#enrich-open-settings-btn")?.addEventListener("click", () => {
-    if (window.ContextualAI) window.ContextualAI.openSettings();
-  });
   $("#enrich-auto-toggle")?.addEventListener("change", async (ev) => {
     const enabled = Boolean(ev.target.checked);
     const toggle = $("#enrich-auto-toggle");
@@ -4060,6 +4064,9 @@
       showToast(err.message || "Failed to update auto-enrich setting");
     } finally {
       await loadEnrichStatus();
+      if (state.view === "ai" && window.ContextualAI) {
+        window.ContextualAI.loadSettings();
+      }
     }
   });
 
@@ -6304,7 +6311,7 @@
     });
   });
 
-  // Contextual AI wiring (unified sheet + AI settings)
+  // Contextual AI wiring (unified sheet + AI settings panel)
   if (window.ContextualAI) {
     window.ContextualAI.configure({
       getVaultParam: () => vaultQueryParam("&"),
@@ -6318,17 +6325,15 @@
           openChat(chatJid, stanzaId ? { aroundStanzaId: stanzaId } : {});
         }
       },
-      onEnrichStatus: applyEnrichStatusBadge,
+      onOpenSettings: () => switchView("ai"),
+      onSettingsSaved: () => loadEnrichStatus(),
       showToast,
     });
+    window.ContextualAI.mountSettings($("#ai-settings-mount"));
 
     $("#conv-ai-btn").addEventListener("click", () => {
       const target = buildChatAiTarget(state.activeChatJid);
       if (target) window.ContextualAI.open(target);
-    });
-
-    $("#ai-settings-btn").addEventListener("click", () => {
-      window.ContextualAI.openSettings();
     });
   }
 

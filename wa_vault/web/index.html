@@ -80,8 +80,7 @@
         </svg>
         <span class="rail-label">Locations</span>
       </button>
-      <div class="rail-spacer"></div>
-      <button id="ai-settings-btn" class="rail-btn" type="button" title="AI Provider Settings">
+      <button id="ai-settings-btn" class="rail-btn" data-view="ai" type="button" title="AI &amp; Enrichment">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 3l1.9 4.5L18.5 9l-4.6 1.5L12 15l-1.9-4.5L5.5 9l4.6-1.5z"/>
           <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/>
@@ -89,6 +88,7 @@
         <span class="rail-label">AI</span>
         <span class="rail-badge hidden" id="enrich-pending-badge" aria-label="Deep enrichment pending">0</span>
       </button>
+      <div class="rail-spacer"></div>
       <button id="theme-toggle" class="rail-btn" title="Toggle light/dark theme">
         <svg id="theme-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
           <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
@@ -389,30 +389,6 @@
             <div id="desktop-sync-error" class="error-box hidden" style="margin-top:8px"></div>
           </div>
 
-          <div id="enrich-status-card" class="card desktop-sync-card">
-            <div class="row-between" style="margin-bottom:6px">
-              <div class="row-gap">
-                <h2 style="margin:0">Incremental AI Enrichment</h2>
-                <span id="enrich-card-badge" class="badge badge-text_only">Checking…</span>
-              </div>
-              <div class="header-actions">
-                <button id="enrich-run-fast-btn" type="button" class="btn btn-sm">Run Fast</button>
-                <button id="enrich-run-deep-btn" type="button" class="btn btn-sm btn-primary">Run Deep Now</button>
-                <button id="enrich-cancel-btn" type="button" class="btn btn-sm hidden">Cancel</button>
-                <button id="enrich-open-settings-btn" type="button" class="btn btn-sm">Settings</button>
-              </div>
-            </div>
-            <div id="enrich-card-meta" class="muted small">Checking local enrichment status…</div>
-            <div id="enrich-card-breakdown" class="muted small" style="margin-top:4px"></div>
-            <div id="enrich-card-gates" class="muted small" style="margin-top:4px"></div>
-            <div class="desktop-sync-controls">
-              <label class="inline-check checkbox-line" style="margin-top:0">
-                <input type="checkbox" id="enrich-auto-toggle">
-                Auto-enrich (Fast on changes, Deep on idle + AC power)
-              </label>
-            </div>
-          </div>
-
           <div class="card">
             <div class="row-between" style="margin-bottom:8px">
               <h2 style="margin:0">Detected &amp; Watched Backups</h2>
@@ -554,6 +530,43 @@
             </div>
             <div id="network-urls-list" class="network-urls-list"></div>
           </section>
+        </div>
+      </section>
+
+      <!-- AI & ENRICHMENT VIEW -->
+      <section id="view-ai" class="view">
+        <div class="panel-page">
+          <header class="panel-header">
+            <div>
+              <h1>AI &amp; Enrichment</h1>
+              <p class="muted">Local-first staged enrichment (Fast Apple on-device + Deep MLX on idle &amp; AC power) and Contextual AI provider settings.</p>
+            </div>
+          </header>
+
+          <div id="enrich-status-card" class="card desktop-sync-card">
+            <div class="row-between" style="margin-bottom:6px">
+              <div class="row-gap">
+                <h2 style="margin:0">Incremental AI Enrichment</h2>
+                <span id="enrich-card-badge" class="badge badge-text_only">Checking…</span>
+              </div>
+              <div class="header-actions">
+                <button id="enrich-run-fast-btn" type="button" class="btn btn-sm">Run Fast</button>
+                <button id="enrich-run-deep-btn" type="button" class="btn btn-sm btn-primary">Run Deep Now</button>
+                <button id="enrich-cancel-btn" type="button" class="btn btn-sm hidden">Cancel</button>
+              </div>
+            </div>
+            <div id="enrich-card-meta" class="muted small">Checking local enrichment status…</div>
+            <div id="enrich-card-breakdown" class="muted small" style="margin-top:4px"></div>
+            <div id="enrich-card-gates" class="muted small" style="margin-top:4px"></div>
+            <div class="desktop-sync-controls">
+              <label class="inline-check checkbox-line" style="margin-top:0">
+                <input type="checkbox" id="enrich-auto-toggle">
+                Auto-enrich (Fast on changes, Deep on idle + AC power)
+              </label>
+            </div>
+          </div>
+
+          <div id="ai-settings-mount" class="card ai-settings-panel-card"></div>
         </div>
       </section>
 
