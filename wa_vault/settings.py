@@ -183,6 +183,7 @@ class AppSettings:
         self.reminders_shortcut_name: str = DEFAULT_REMINDERS_SHORTCUT
         self.enrich_auto_fast: bool = True
         self.enrich_auto_deep: str = "idle_ac"
+        self.enrich_active_days: int = 60
         self.enrich_idle_seconds: int = 300
         self.enrich_coalesce_seconds: int = 900
         self.enrich_fast_vlm_enabled: bool = True
@@ -232,6 +233,7 @@ class AppSettings:
         if isinstance(raw.get("enrich_auto_deep"), str) and raw["enrich_auto_deep"] in ENRICH_AUTO_DEEP_MODES:
             self.enrich_auto_deep = raw["enrich_auto_deep"]
         for field_name, lo, hi in (
+            ("enrich_active_days", 0, 3650),
             ("enrich_idle_seconds", 60, 3600),
             ("enrich_coalesce_seconds", 60, 7200),
             ("enrich_fast_vlm_lookback_days", 1, 30),
@@ -284,6 +286,7 @@ class AppSettings:
                 "reminders_shortcut_name": self.reminders_shortcut_name,
                 "enrich_auto_fast": self.enrich_auto_fast,
                 "enrich_auto_deep": self.enrich_auto_deep,
+                "enrich_active_days": self.enrich_active_days,
                 "enrich_idle_seconds": self.enrich_idle_seconds,
                 "enrich_coalesce_seconds": self.enrich_coalesce_seconds,
                 "enrich_fast_vlm_enabled": self.enrich_fast_vlm_enabled,
@@ -316,6 +319,7 @@ class AppSettings:
         reminders_shortcut_name: str | None = None,
         enrich_auto_fast: bool | None = None,
         enrich_auto_deep: str | None = None,
+        enrich_active_days: int | None = None,
         enrich_idle_seconds: int | None = None,
         enrich_coalesce_seconds: int | None = None,
         enrich_fast_vlm_enabled: bool | None = None,
@@ -381,6 +385,11 @@ class AppSettings:
                 if enrich_auto_deep is not None
                 else self.enrich_auto_deep
             )
+            new_enrich_active_days = (
+                _clamp_int("enrich_active_days", enrich_active_days, 0, 3650)
+                if enrich_active_days is not None
+                else self.enrich_active_days
+            )
             new_enrich_idle_seconds = (
                 _clamp_int("enrich_idle_seconds", enrich_idle_seconds, 60, 3600)
                 if enrich_idle_seconds is not None
@@ -425,6 +434,7 @@ class AppSettings:
             self.reminders_shortcut_name = new_shortcut
             self.enrich_auto_fast = new_enrich_auto_fast
             self.enrich_auto_deep = new_enrich_auto_deep
+            self.enrich_active_days = new_enrich_active_days
             self.enrich_idle_seconds = new_enrich_idle_seconds
             self.enrich_coalesce_seconds = new_enrich_coalesce_seconds
             self.enrich_fast_vlm_enabled = new_enrich_fast_vlm_enabled

@@ -154,12 +154,23 @@ class WebUiEnrichAssetsTests(unittest.TestCase):
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="enrich-pending-badge"', html)
         self.assertIn('id="ai-settings-btn"', html)
+        for card_id in (
+            "enrich-status-card",
+            "enrich-card-badge",
+            "enrich-run-fast-btn",
+            "enrich-run-deep-btn",
+            "enrich-cancel-btn",
+            "enrich-auto-toggle",
+            "enrich-open-settings-btn",
+        ):
+            self.assertIn(f'id="{card_id}"', html)
 
     def test_contextual_ai_js_has_enrich_controls_and_routes(self) -> None:
         js = (WEB_DIR / "contextual_ai.js").read_text(encoding="utf-8")
         for key in (
             "enrich_auto_fast",
             "enrich_auto_deep",
+            "enrich_active_days",
             "enrich_idle_seconds",
             "enrich_coalesce_seconds",
             "enrich_fast_vlm_enabled",
@@ -185,6 +196,11 @@ class WebUiEnrichAssetsTests(unittest.TestCase):
         ):
             body = _extract_js_function(js, fn_name)
             self.assertIn("renderTierPillHtml(", body, f"Missing renderTierPillHtml in {fn_name}")
+
+        # Verify Sources enrichment card wiring and switchView("sources") refresh.
+        self.assertIn("enrich-card-badge", _extract_js_function(js, "applyEnrichStatusBadge"))
+        switch_body = _extract_js_function(js, "switchView")
+        self.assertIn("loadEnrichStatus()", switch_body)
 
         # Also verify every $("#id") in app.js still exists in index.html.
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")

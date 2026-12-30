@@ -2766,6 +2766,7 @@ def _make_handler(app: VaultApp):
                 "reminders_shortcut_name",
                 "enrich_auto_fast",
                 "enrich_auto_deep",
+                "enrich_active_days",
                 "enrich_idle_seconds",
                 "enrich_coalesce_seconds",
                 "enrich_fast_vlm_enabled",
@@ -2784,17 +2785,28 @@ def _make_handler(app: VaultApp):
                 app.settings.update(**updates)
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
-            if (
-                app._start_auto_enrich
-                and ("enrich_auto_fast" in updates or "enrich_auto_deep" in updates)
-                and (app.settings.enrich_auto_fast or app.settings.enrich_auto_deep == "idle_ac")
-            ):
+            if any(k.startswith("enrich_") for k in updates):
                 try:
                     active_vdir = app.resolve_vault_dir(None)
                 except LookupError:
                     active_vdir = None
                 if active_vdir is not None:
-                    app._notify_vault_changed(active_vdir, "settings")
+                    mgr = app.get_enrich_manager(active_vdir)
+                    if mgr is not None:
+                        mgr.invalidate_counts()
+                    if (
+                        app._start_auto_enrich
+                        and (
+                            "enrich_auto_fast" in updates
+                            or "enrich_auto_deep" in updates
+                            or "enrich_active_days" in updates
+                        )
+                        and (
+                            app.settings.enrich_auto_fast
+                            or app.settings.enrich_auto_deep == "idle_ac"
+                        )
+                    ):
+                        app._notify_vault_changed(active_vdir, "settings")
             self._send_json(app.settings.to_public_dict())
 
         def _handle_annotations_list(self, qs: dict[str, list[str]]) -> None:

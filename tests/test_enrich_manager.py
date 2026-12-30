@@ -394,6 +394,7 @@ class TestEnrichSettings(unittest.TestCase):
             s = AppSettings(path)
             self.assertTrue(s.enrich_auto_fast)
             self.assertEqual(s.enrich_auto_deep, "idle_ac")
+            self.assertEqual(s.enrich_active_days, 60)
             self.assertEqual(s.enrich_idle_seconds, 300)
             self.assertEqual(s.enrich_coalesce_seconds, 900)
             self.assertTrue(s.enrich_fast_vlm_enabled)
@@ -414,6 +415,8 @@ class TestEnrichSettings(unittest.TestCase):
 
             for bad_int in (True, False, "100", 12.5):
                 with self.assertRaises(ValueError):
+                    s.update(enrich_active_days=bad_int)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
                     s.update(enrich_idle_seconds=bad_int)  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
                     s.update(enrich_coalesce_seconds=bad_int)  # type: ignore[arg-type]
@@ -426,6 +429,7 @@ class TestEnrichSettings(unittest.TestCase):
             s.update(
                 enrich_auto_fast=False,
                 enrich_auto_deep="manual",
+                enrich_active_days=-5,
                 enrich_idle_seconds=10,
                 enrich_coalesce_seconds=5,
                 enrich_fast_vlm_enabled=False,
@@ -433,6 +437,7 @@ class TestEnrichSettings(unittest.TestCase):
                 enrich_fast_vlm_max_blobs=0,
                 enrich_vlm_backfill_enabled=True,
             )
+            self.assertEqual(s.enrich_active_days, 0)
             self.assertEqual(s.enrich_idle_seconds, 60)
             self.assertEqual(s.enrich_coalesce_seconds, 60)
             self.assertEqual(s.enrich_fast_vlm_lookback_days, 1)
@@ -442,6 +447,7 @@ class TestEnrichSettings(unittest.TestCase):
             # Clamp high & reload round-trip
             s.update(
                 enrich_auto_deep="off",
+                enrich_active_days=99999,
                 enrich_idle_seconds=99999,
                 enrich_coalesce_seconds=99999,
                 enrich_fast_vlm_lookback_days=999,
@@ -450,6 +456,7 @@ class TestEnrichSettings(unittest.TestCase):
             reloaded = AppSettings(path)
             self.assertFalse(reloaded.enrich_auto_fast)
             self.assertEqual(reloaded.enrich_auto_deep, "off")
+            self.assertEqual(reloaded.enrich_active_days, 3650)
             self.assertEqual(reloaded.enrich_idle_seconds, 3600)
             self.assertEqual(reloaded.enrich_coalesce_seconds, 7200)
             self.assertFalse(reloaded.enrich_fast_vlm_enabled)
@@ -1203,6 +1210,185 @@ class TestEnrichmentManager(unittest.TestCase):
             mgr.pending_counts()
             self.assertEqual(calls["n"], 4)
 
+    def test_active_days_scope_and_invalidate_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / "vault"
+            # Recent chat around base_ts = 1_760_000_000.0
+            base_ts = 1_760_000_000.0
+            info = _make_synthetic_vault(vdir, msg_count=4, base_ts=base_ts, with_media=True)
+            recent_cj = info["chat_jid"]
+            latest_ts = float(info["latest_ts"])
+
+            # Add an ancient chat (> 100 days older), an ancient unassigned profile, and ancient audio/image blobs.
+            old_ts = latest_ts - (120.0 * 86400.0)
+            old_cj = "3000003@s.whatsapp.net"
+            old_img_sha = "d" * 64
+            old_aud_sha = "e" * 64
+            (vdir / "media" / "dd").mkdir(parents=True, exist_ok=True)
+            (vdir / "media" / "ee").mkdir(parents=True, exist_ok=True)
+            (vdir / "media" / "dd" / f"{old_img_sha}.jpg").write_bytes(b"oldimg")
+            (vdir / "media" / "ee" / f"{old_aud_sha}.ogg").write_bytes(b"oldaud")
+
+            conn = connect_vault(vdir)
+            try:
+                conn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, message_count, last_post_ts) VALUES (?, 'Ancient', 'dm', 1, ?)",
+                    (old_cj, old_ts),
+                )
+                conn.execute(
+                    "INSERT INTO media_blobs (sha256, mime, ext, size, rel_disk_path) VALUES (?, 'image/jpeg', 'jpg', 6, ?)",
+                    (old_img_sha, f"dd/{old_img_sha}.jpg"),
+                )
+                conn.execute(
+                    "INSERT INTO media_blobs (sha256, mime, ext, size, rel_disk_path) VALUES (?, 'audio/ogg', 'ogg', 6, ?)",
+                    (old_aud_sha, f"ee/{old_aud_sha}.ogg"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, sender_jid, is_from_me, msg_type, text, media_sha256, media_mime) VALUES (?, 'OLD-IMG', ?, ?, 0, 1, 'old photo', ?, 'image/jpeg')",
+                    (old_cj, old_ts - 10, old_cj, old_img_sha),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, sender_jid, is_from_me, msg_type, text, media_sha256, media_mime) VALUES (?, 'OLD-AUD', ?, ?, 0, 2, 'old audio', ?, 'audio/ogg')",
+                    (old_cj, old_ts, old_cj, old_aud_sha),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            init_enrich_db(vdir)
+            econn = connect_enrich(vdir)
+            try:
+                # Seed a topic cluster + ancient profile for old_cj (outside 60d) and recent profile for recent_cj.
+                econn.execute(
+                    "INSERT INTO topic_clusters (topic_id, engine, name, kind, summary, entities_json, created_at) VALUES ('t1', ?, 'Work', 'work', 'Work', '[]', '2026-01-01T00:00:00Z')",
+                    (DEFAULT_LLM_ENGINE,),
+                )
+                self.assertTrue(
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": old_cj,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "summary": "Ancient chat",
+                            "entities": [],
+                            "data_json": {"structural_stats": {"total_messages": 2}, "annot_updated_at": ""},
+                            "source_max_ts": old_ts,
+                            "source_sig": chat_profile_source_sig(2, old_ts, 0, ""),
+                        },
+                    )
+                )
+                self.assertTrue(
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": recent_cj,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "summary": "Recent chat",
+                            "entities": [],
+                            "data_json": {"structural_stats": {"total_messages": 4}, "annot_updated_at": ""},
+                            "source_max_ts": latest_ts,
+                            "source_sig": chat_profile_source_sig(4, latest_ts, 0, ""),
+                        },
+                    )
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            c_60 = count_pending_enrichment(vdir, active_days=60)
+            self.assertEqual(c_60["active_days"], 60)
+            # old_img_sha (120d old) and old_aud_sha (120d old) excluded from 60d window.
+            self.assertEqual(c_60["fast"]["vision"], 2)
+            self.assertEqual(c_60["fast"]["dictation"], 0)
+            self.assertEqual(c_60["deep"]["whisper"], 0)
+            # Only recent_cj needs fast profile; deep profile for recent_cj is done; old_cj excluded.
+            self.assertEqual(c_60["fast"]["profiles"], 1)
+            self.assertEqual(c_60["deep"]["profiles"], 0)
+            # Only recent_cj counts toward pending assign_topics (old_cj outside 60d excluded).
+            self.assertEqual(c_60["fast"]["assign_topics"], 1)
+            self.assertEqual(c_60["deep"]["assign_topics"], 1)
+            # Only recent_cj windows count toward threads (old_cj month window excluded).
+            recent_wkeys = {
+                window_key_for_ts(base_ts - 10 * 86400.0, window="month"),
+                window_key_for_ts(latest_ts, window="month"),
+            }
+            self.assertEqual(c_60["fast"]["threads"], len(recent_wkeys) * len(THREAD_TASKS))
+            self.assertEqual(c_60["deep"]["threads"], len(recent_wkeys) * len(THREAD_TASKS))
+
+            c_all = count_pending_enrichment(vdir, active_days=0)
+            self.assertEqual(c_all["active_days"], 0)
+            self.assertEqual(c_all["fast"]["vision"], 3)
+            self.assertEqual(c_all["fast"]["dictation"], 1)
+            self.assertEqual(c_all["deep"]["whisper"], 1)
+            self.assertEqual(c_all["fast"]["profiles"], 2)
+            self.assertEqual(c_all["fast"]["assign_topics"], 2)
+            self.assertEqual(c_all["deep"]["assign_topics"], 2)
+            self.assertGreater(c_all["deep"]["threads"], c_60["deep"]["threads"])
+
+            # Verify run_tier passes active_days and cutoff min_ts, and invalidate_counts() clears cache without waking.
+            recorded: list[tuple[str, dict[str, Any]]] = []
+
+            def rec(name: str):
+                def fn(*args, **kwargs):
+                    recorded.append((name, dict(kwargs)))
+                    return {"ok": True}
+
+                return fn
+
+            settings = AppSettings(None)
+            settings.update(enrich_active_days=60, enrich_vlm_backfill_enabled=True)
+            mgr = EnrichmentManager(
+                vdir,
+                settings=settings,
+                mlx_lock=MlxResourceLock(root / "mlx.lock"),
+                probe=self._healthy_probe(),
+                counts_ttl_s=60.0,
+                enrich_fns={
+                    "count_pending_enrichment": count_pending_enrichment,
+                    "run_enrich": rec("run_enrich"),
+                    "run_profile_chats": rec("run_profile_chats"),
+                    "run_assign_topics": rec("run_assign_topics"),
+                    "run_topic_clustering": rec("run_topic_clustering"),
+                    "run_thread_enrich": rec("run_thread_enrich"),
+                    "run_topic_briefings": rec("run_topic_briefings"),
+                },
+                scheduler_enabled=False,
+            )
+            st1 = mgr.status()
+            self.assertEqual(st1["active_days"], 60)
+            self.assertTrue(st1["auto_fast"])
+            self.assertEqual(st1["auto_deep"], "idle_ac")
+            self.assertEqual(st1["pending"]["fast"]["vision"], 2)
+
+            settings.update(enrich_active_days=0)
+            mgr.invalidate_counts()
+            self.assertIsNone(mgr.status()["last_wake_ts"])
+            st2 = mgr.status()
+            self.assertEqual(st2["active_days"], 0)
+            self.assertEqual(st2["pending"]["fast"]["vision"], 3)
+
+            settings.update(enrich_active_days=60)
+            mgr.invalidate_counts()
+            mgr.run_tier("fast")
+            mgr.run_tier("deep", bypass_gates=True)
+            expected_cutoff = latest_ts - 60.0 * 86400.0
+            fast_stage0 = [kw for n, kw in recorded if n == "run_enrich" and kw.get("engines") == ["apple-vision-26", "apple-dictation:zh_HK"]]
+            self.assertAlmostEqual(fast_stage0[0]["min_ts"], expected_cutoff, places=3)
+            whisper_calls = [kw for n, kw in recorded if n == "run_enrich" and kw.get("engines") == ["whisper-v3-turbo:auto"]]
+            self.assertEqual(len(whisper_calls), 2)
+            for wc in whisper_calls:
+                self.assertAlmostEqual(wc["min_ts"], expected_cutoff, places=3)
+            for n in ("run_profile_chats", "run_thread_enrich"):
+                calls_n = [kw for name, kw in recorded if name == n]
+                self.assertEqual(len(calls_n), 2)
+                for c in calls_n:
+                    self.assertEqual(c["active_days"], 60)
+
 
 class TestHooksHttpAndCli(unittest.TestCase):
     def test_http_enrich_routes_annotations_wake_and_settings(self) -> None:
@@ -1224,21 +1410,29 @@ class TestHooksHttpAndCli(unittest.TestCase):
             t.start()
             base = f"http://127.0.0.1:{port}"
             try:
-                # Settings round-trip via HTTP
+                # Settings round-trip via HTTP (including enrich_active_days cache invalidation)
+                st, status0 = _http_json(f"{base}/api/enrich/status")
+                self.assertEqual(st, 200)
+                self.assertEqual(status0["active_days"], 60)
+
                 st, pub = _http_json(
                     f"{base}/api/settings",
                     method="POST",
-                    body={"enrich_auto_deep": "manual", "enrich_idle_seconds": 600},
+                    body={"enrich_auto_deep": "manual", "enrich_idle_seconds": 600, "enrich_active_days": 0},
                 )
                 self.assertEqual(st, 200)
                 self.assertEqual(pub["enrich_auto_deep"], "manual")
                 self.assertEqual(pub["enrich_idle_seconds"], 600)
+                self.assertEqual(pub["enrich_active_days"], 0)
 
-                # Status endpoint
+                # Status endpoint reflects invalidated counts & updated scope even with start_auto_enrich=False
                 st, status = _http_json(f"{base}/api/enrich/status")
                 self.assertEqual(st, 200)
                 self.assertIn("pending", status)
                 self.assertIn("deep_gates", status)
+                self.assertEqual(status["active_days"], 0)
+                self.assertEqual(status["pending"]["active_days"], 0)
+                self.assertEqual(status["auto_deep"], "manual")
                 self.assertFalse(status["running"])
 
                 # Invalid tier & non-bool rejected

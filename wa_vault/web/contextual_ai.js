@@ -1240,6 +1240,10 @@
             </label>
             <div class="ctx-enrich-grid">
               <label class="field">
+                <span class="field-label">Active window (days, 0 = full archive)</span>
+                <input id="ctx-set-enrich-active-days" type="number" min="0" max="3650" class="compact-input">
+              </label>
+              <label class="field">
                 <span class="field-label">Idle wait (sec)</span>
                 <input id="ctx-set-enrich-idle-seconds" type="number" min="60" max="3600" class="compact-input">
               </label>
@@ -1350,6 +1354,7 @@
         reminders_shortcut_name: el.querySelector("#ctx-set-shortcut").value.trim() || "Add WhatsApp Reminder",
         enrich_auto_fast: el.querySelector("#ctx-set-enrich-auto-fast").checked,
         enrich_auto_deep: el.querySelector("#ctx-set-enrich-auto-deep").value || "idle_ac",
+        enrich_active_days: intField("#ctx-set-enrich-active-days", 60),
         enrich_idle_seconds: intField("#ctx-set-enrich-idle-seconds", 300),
         enrich_coalesce_seconds: intField("#ctx-set-enrich-coalesce-seconds", 900),
         enrich_fast_vlm_enabled: el.querySelector("#ctx-set-enrich-fast-vlm").checked,
@@ -1369,6 +1374,7 @@
         applyKeyStatus(Boolean(updated.ai_api_key_set));
         closeSettings();
         cfg.showToast("AI settings saved");
+        refreshEnrichStatus();
         if (sheetState.open) {
           loadTargetContext();
         }
@@ -1394,18 +1400,20 @@
 
   function formatEnrichStatusLabel(st) {
     if (!st || typeof st !== "object") return "Status unavailable";
+    const activeDays = Number(st.active_days ?? st?.pending?.active_days ?? 60) || 0;
+    const scopeTag = activeDays > 0 ? `${activeDays}d` : "all";
     if (st.running) {
       const tier = String(st.running_tier || st.active_tier || "").toLowerCase();
-      if (tier === "deep") return "Running Deep…";
-      if (tier === "fast") return "Running Fast…";
-      return "Running…";
+      if (tier === "deep") return `Running Deep (${scopeTag})…`;
+      if (tier === "fast") return `Running Fast (${scopeTag})…`;
+      return `Running (${scopeTag})…`;
     }
     const deepTotal = Number(st?.pending?.deep_total ?? st?.pending?.deep?.total ?? 0) || 0;
     const fastTotal = Number(st?.pending?.fast_total ?? st?.pending?.fast?.total ?? 0) || 0;
-    if (fastTotal > 0 && deepTotal > 0) return `${fastTotal} Fast · ${deepTotal} Deep pending`;
-    if (deepTotal > 0) return `${deepTotal} Deep pending`;
-    if (fastTotal > 0) return `${fastTotal} Fast pending`;
-    return "Up to date";
+    if (fastTotal > 0 && deepTotal > 0) return `${fastTotal} Fast · ${deepTotal} Deep pending (${scopeTag})`;
+    if (deepTotal > 0) return `${deepTotal} Deep pending (${scopeTag})`;
+    if (fastTotal > 0) return `${fastTotal} Fast pending (${scopeTag})`;
+    return `Up to date (${scopeTag})`;
   }
 
   async function refreshEnrichStatus() {
@@ -1460,6 +1468,7 @@
       settingsOverlay.querySelector("#ctx-set-shortcut").value = s.reminders_shortcut_name || "Add WhatsApp Reminder";
       settingsOverlay.querySelector("#ctx-set-enrich-auto-fast").checked = Boolean(s.enrich_auto_fast ?? true);
       settingsOverlay.querySelector("#ctx-set-enrich-auto-deep").value = s.enrich_auto_deep || "idle_ac";
+      settingsOverlay.querySelector("#ctx-set-enrich-active-days").value = String(s.enrich_active_days ?? 60);
       settingsOverlay.querySelector("#ctx-set-enrich-idle-seconds").value = String(s.enrich_idle_seconds ?? 300);
       settingsOverlay.querySelector("#ctx-set-enrich-coalesce-seconds").value = String(s.enrich_coalesce_seconds ?? 900);
       settingsOverlay.querySelector("#ctx-set-enrich-fast-vlm").checked = Boolean(s.enrich_fast_vlm_enabled ?? true);

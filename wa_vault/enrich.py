@@ -1965,6 +1965,24 @@ def _vault_max_message_ts(reader: LayeredVaultReader) -> float | None:
     return vault_max_ts
 
 
+def vault_active_cutoff_ts(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    active_days: int | None = None,
+) -> float | None:
+    """Return vault_max_ts - active_days * 86400 when active_days > 0 and messages exist."""
+    if active_days is None or int(active_days) <= 0:
+        return None
+    if not has_any_layer(vault_dir, overlay_dir):
+        return None
+    with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
+        vault_max_ts = _vault_max_message_ts(reader)
+    if vault_max_ts is None:
+        return None
+    return vault_max_ts - (float(active_days) * 86400.0)
+
+
 def _should_gate_thread_chat(
     profile: dict[str, Any] | None,
     *,
@@ -2039,10 +2057,11 @@ def pending_thread_windows(
 
         chat_profiles = _load_best_chat_profiles(reader.enrich_conn)
         topics_by_chat = _load_topics_by_chat(reader.enrich_conn, preferred_engine=engine)
-        vault_max_ts = _vault_max_message_ts(reader) if active_days is not None else None
+        eff_active_days = int(active_days) if active_days is not None and int(active_days) > 0 else None
+        vault_max_ts = _vault_max_message_ts(reader) if eff_active_days is not None else None
         cutoff_ts = (
-            vault_max_ts - (float(active_days) * 86400.0)
-            if active_days is not None and vault_max_ts is not None
+            vault_max_ts - (float(eff_active_days) * 86400.0)
+            if eff_active_days is not None and vault_max_ts is not None
             else None
         )
 
@@ -3784,7 +3803,8 @@ def pending_profile_chats(
             existing_by_chat = {str(r["chat_jid"]): r for r in rows}
 
         # Deterministic cutoff relative to the latest non-system message across the entire vault.
-        vault_max_ts = _vault_max_message_ts(reader) if active_days is not None else None
+        eff_active_days = int(active_days) if active_days is not None and int(active_days) > 0 else None
+        vault_max_ts = _vault_max_message_ts(reader) if eff_active_days is not None else None
 
         lid_map = _load_merged_lid_map(reader)
         chat_names: dict[str, str] = {}
@@ -3856,8 +3876,8 @@ def pending_profile_chats(
         for r in deduped.values():
             by_chat.setdefault(str(r["chat_jid"]), []).append(r)
 
-        if active_days is not None and vault_max_ts is not None:
-            cutoff_ts = vault_max_ts - (float(active_days) * 86400.0)
+        if eff_active_days is not None and vault_max_ts is not None:
+            cutoff_ts = vault_max_ts - (float(eff_active_days) * 86400.0)
             by_chat = {
                 cj: rows
                 for cj, rows in by_chat.items()
@@ -5896,8 +5916,9 @@ _COUNT_MEDIA_ENGINES: tuple[str, ...] = (
 )
 
 
-def _empty_pending_counts() -> dict[str, Any]:
+def _empty_pending_counts(active_days: int = 0) -> dict[str, Any]:
     return {
+        "active_days": int(active_days) if active_days and active_days > 0 else 0,
         "fast": {
             "vision": 0,
             "dictation": 0,
@@ -5933,6 +5954,7 @@ def _collect_pending_media_counts(
     fast_vlm_min_ts: float | None,
     fast_vlm_max_blobs: int | None,
     vlm_backfill_enabled: bool,
+    media_min_ts: float | None = None,
 ) -> tuple[int, int, int, int, int]:
     """Count pending media blobs via SQLite set diff without opening or decoding files."""
     blobs: dict[str, tuple[str, float]] = {}
@@ -5995,13 +6017,14 @@ def _collect_pending_media_counts(
     vlm_backfill = 0
 
     for sha, (mime, latest_ts) in blobs.items():
+        in_active_window = media_min_ts is None or (latest_ts or 0.0) >= media_min_ts
         if mime.startswith(IMAGE_MIMES):
-            if any((sha, t, "apple-vision-26") not in done_media for t in vision_tasks):
+            if in_active_window and any((sha, t, "apple-vision-26") not in done_media for t in vision_tasks):
                 fast_vision += 1
         elif mime.startswith(AUDIO_MIMES):
-            if any((sha, t, "apple-dictation:zh_HK") not in done_media for t in dictation_tasks):
+            if in_active_window and any((sha, t, "apple-dictation:zh_HK") not in done_media for t in dictation_tasks):
                 fast_dictation += 1
-            if any((sha, t, "whisper-v3-turbo:auto") not in done_media for t in whisper_tasks):
+            if in_active_window and any((sha, t, "whisper-v3-turbo:auto") not in done_media for t in whisper_tasks):
                 whisper_pending += 1
         if mime.startswith(vlm_mimes):
             if any((sha, t, "qwen2.5-vl-3b-1024") not in done_media for t in vlm_tasks):
@@ -6267,6 +6290,9 @@ def _count_pending_topics(
     enrich_conn: sqlite3.Connection | None,
     profiles_by_engine: dict[str, dict[str, sqlite3.Row]],
     best_profiles: dict[str, dict[str, Any]],
+    *,
+    chat_stats: dict[str, tuple[int, float]] | None = None,
+    cutoff_ts: float | None = None,
 ) -> tuple[int, int, int]:
     """Count (fast_assign, deep_assign, deep_cluster_pending) from topic tables only."""
     if enrich_conn is None or not has_chat_profiles_table(enrich_conn):
@@ -6307,6 +6333,11 @@ def _count_pending_topics(
         for cj, prof in best_profiles.items():
             if prof["relevance"] == "noise":
                 continue
+            if cutoff_ts is not None:
+                prof_ts = float(prof.get("source_max_ts") or 0.0)
+                chat_ts = float((chat_stats or {}).get(cj, (0, 0.0))[1])
+                if prof_ts < cutoff_ts and chat_ts < cutoff_ts:
+                    continue
             target_sig = assign_topics_source_sig(prof["source_sig"], all_topic_ids)
             tc_rows = existing_tc_by_chat.get(cj, [])
             if tc_rows:
@@ -6324,6 +6355,10 @@ def _count_pending_topics(
             continue
         prof_sig = str(r["source_sig"] or "")
         prof_ts = _parse_source_max_ts(r["source_max_ts"])
+        if cutoff_ts is not None:
+            chat_ts = float((chat_stats or {}).get(cj, (0, 0.0))[1])
+            if prof_ts < cutoff_ts and chat_ts < cutoff_ts:
+                continue
         target_sig = assign_topics_source_sig(prof_sig, all_topic_ids)
         tc_rows = existing_tc_by_chat.get(cj, [])
         if tc_rows:
@@ -6478,6 +6513,7 @@ def count_pending_enrichment(
     vault_dir: Path,
     *,
     overlay_dir: Path | None = None,
+    active_days: int | None = None,
     fast_vlm_enabled: bool = True,
     fast_vlm_min_ts: float | None = None,
     fast_vlm_max_blobs: int | None = 10,
@@ -6486,11 +6522,19 @@ def count_pending_enrichment(
 ) -> dict[str, Any]:
     """Count pending Fast/Deep enrichment work via lightweight SQLite watermarks (no transcript packing)."""
     del tz  # window_key_for_ts is canonically UTC across threads and briefings
+    eff_active_days = int(active_days) if active_days is not None and int(active_days) > 0 else 0
     if not has_any_layer(vault_dir, overlay_dir):
-        return _empty_pending_counts()
+        return _empty_pending_counts(eff_active_days)
 
     odir = resolve_overlay_dir(vault_dir, overlay_dir)
     with LayeredVaultReader(vault_dir, overlay_dir=odir) as reader:
+        window_stats, chat_stats = _aggregate_message_windows(reader)
+        vault_max_ts = max((ts for _, ts in chat_stats.values()), default=None) if chat_stats else None
+        cutoff_ts = (
+            vault_max_ts - (float(eff_active_days) * 86400.0)
+            if eff_active_days > 0 and vault_max_ts is not None
+            else None
+        )
         fast_vision, fast_dictation, whisper_pending, vlm_recent_pending, vlm_backfill_pending = (
             _collect_pending_media_counts(
                 reader,
@@ -6500,29 +6544,43 @@ def count_pending_enrichment(
                 fast_vlm_min_ts=fast_vlm_min_ts,
                 fast_vlm_max_blobs=fast_vlm_max_blobs,
                 vlm_backfill_enabled=bool(vlm_backfill_enabled),
+                media_min_ts=cutoff_ts,
             )
         )
-        window_stats, chat_stats = _aggregate_message_windows(reader)
+        active_chat_stats = (
+            {cj: stat for cj, stat in chat_stats.items() if stat[1] >= cutoff_ts}
+            if cutoff_ts is not None
+            else chat_stats
+        )
+        active_window_stats = (
+            {kw: stat for kw, stat in window_stats.items() if stat[1] >= cutoff_ts}
+            if cutoff_ts is not None
+            else window_stats
+        )
         chat_annot_sig, topic_annot_sig, chat_annot_latest_at, win_annot_latest_at = (
             _load_annotation_sigs_and_times(reader.enrich_conn)
         )
         profiles_by_engine, best_profiles = _load_profile_maps(reader.enrich_conn)
 
         fast_profiles, _ = _count_pending_profiles(
-            chat_stats,
+            active_chat_stats,
             profiles_by_engine.get(THREAD_ENGINE_ID, {}),
             chat_annot_sig,
             engine=THREAD_ENGINE_ID,
         )
         deep_profiles, stale_deep_messages = _count_pending_profiles(
-            chat_stats,
+            active_chat_stats,
             profiles_by_engine.get(DEFAULT_LLM_ENGINE, {}),
             chat_annot_sig,
             engine=DEFAULT_LLM_ENGINE,
         )
 
         fast_assign, deep_assign, deep_cluster_pending = _count_pending_topics(
-            reader.enrich_conn, profiles_by_engine, best_profiles
+            reader.enrich_conn,
+            profiles_by_engine,
+            best_profiles,
+            chat_stats=chat_stats,
+            cutoff_ts=cutoff_ts,
         )
 
         existing_threads: dict[tuple[str, str, str, str], sqlite3.Row] = {}
@@ -6541,7 +6599,7 @@ def count_pending_enrichment(
                 ] = r
 
         fast_threads = _count_pending_threads(
-            window_stats,
+            active_window_stats,
             existing_threads,
             best_profiles,
             chat_annot_latest_at,
@@ -6549,7 +6607,7 @@ def count_pending_enrichment(
             engine=THREAD_ENGINE_ID,
         )
         deep_threads = _count_pending_threads(
-            window_stats,
+            active_window_stats,
             existing_threads,
             best_profiles,
             chat_annot_latest_at,
@@ -6580,6 +6638,7 @@ def count_pending_enrichment(
         + deep_briefings
     )
     return {
+        "active_days": eff_active_days,
         "fast": {
             "vision": fast_vision,
             "dictation": fast_dictation,

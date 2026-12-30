@@ -25,6 +25,7 @@ from wa_vault.enrich import (
     run_thread_enrich,
     run_topic_briefings,
     run_topic_clustering,
+    vault_active_cutoff_ts,
 )
 from wa_vault.layered import resolve_overlay_dir
 from wa_vault.mlx_lock import MlxResourceLock, get_mlx_lock
@@ -219,6 +220,24 @@ class EnrichmentManager:
         self._cached_counts_ts = None
         self._cached_counts_cfg = None
 
+    def invalidate_counts(self) -> None:
+        """Clear cached pending counts without waking the background scheduler."""
+        with self._state_lock:
+            self._invalidate_counts_cache_locked()
+
+    def _active_days(self) -> int | None:
+        d = int(self.settings.enrich_active_days or 0)
+        return d if d > 0 else None
+
+    def _active_cutoff_ts(self, active_days: int | None) -> float | None:
+        if active_days is None or active_days <= 0:
+            return None
+        return vault_active_cutoff_ts(
+            self.vault_dir,
+            overlay_dir=self.overlay_dir,
+            active_days=active_days,
+        )
+
     def _is_running(self) -> bool:
         with self._state_lock:
             return self._running
@@ -270,7 +289,14 @@ class EnrichmentManager:
         lookback_days = int(self.settings.enrich_fast_vlm_lookback_days)
         fast_vlm_max_blobs = int(self.settings.enrich_fast_vlm_max_blobs)
         vlm_backfill_enabled = bool(self.settings.enrich_vlm_backfill_enabled)
-        cfg = (fast_vlm_enabled, lookback_days, fast_vlm_max_blobs, vlm_backfill_enabled)
+        active_days = self._active_days()
+        cfg = (
+            fast_vlm_enabled,
+            lookback_days,
+            fast_vlm_max_blobs,
+            vlm_backfill_enabled,
+            active_days,
+        )
         with self._state_lock:
             if (
                 self.counts_ttl_s > 0.0
@@ -286,6 +312,7 @@ class EnrichmentManager:
         counts = self._enrich_fns["count_pending_enrichment"](
             self.vault_dir,
             overlay_dir=self.overlay_dir,
+            active_days=active_days,
             fast_vlm_enabled=fast_vlm_enabled,
             fast_vlm_min_ts=fast_vlm_min_ts,
             fast_vlm_max_blobs=fast_vlm_max_blobs,
@@ -439,6 +466,8 @@ class EnrichmentManager:
     def _run_fast_impl(self, *, refresh: bool, source: str) -> dict[str, Any]:
         t0 = time.monotonic()
         odir = self.overlay_dir
+        active_days = self._active_days()
+        cutoff_ts = self._active_cutoff_ts(active_days)
         stages: dict[str, Any] = {}
         mlx_deferred = False
         mlx_yielded = False
@@ -468,6 +497,7 @@ class EnrichmentManager:
                 engines=["apple-vision-26", "apple-dictation:zh_HK"],
                 overlay_dir=odir,
                 newest_first=True,
+                min_ts=cutoff_ts,
                 should_stop=fast_stop,
             )
 
@@ -484,6 +514,7 @@ class EnrichmentManager:
                             engines=["whisper-v3-turbo:auto"],
                             overlay_dir=odir,
                             newest_first=True,
+                            min_ts=cutoff_ts,
                             should_stop=mlx_stop,
                         )
                     if not mlx_stop():
@@ -508,6 +539,7 @@ class EnrichmentManager:
                 self.vault_dir,
                 overlay_dir=odir,
                 engine=THREAD_ENGINE_ID,
+                active_days=active_days,
                 refresh=refresh,
                 should_stop=fast_stop,
             )
@@ -525,6 +557,7 @@ class EnrichmentManager:
                 overlay_dir=odir,
                 engines=[THREAD_ENGINE_ID],
                 tasks=list(THREAD_TASKS),
+                active_days=active_days,
                 refresh=refresh,
                 should_stop=fast_stop,
             )
@@ -602,6 +635,8 @@ class EnrichmentManager:
                 return True
             return False
 
+        active_days = self._active_days()
+        cutoff_ts = self._active_cutoff_ts(active_days)
         with lease:
             if not deep_stop():
                 stages["whisper"] = self._enrich_fns["run_enrich"](
@@ -609,6 +644,7 @@ class EnrichmentManager:
                     engines=["whisper-v3-turbo:auto"],
                     overlay_dir=odir,
                     newest_first=True,
+                    min_ts=cutoff_ts,
                     should_stop=deep_stop,
                 )
             if not deep_stop():
@@ -637,6 +673,7 @@ class EnrichmentManager:
                     self.vault_dir,
                     overlay_dir=odir,
                     engine=DEFAULT_LLM_ENGINE,
+                    active_days=active_days,
                     refresh=refresh,
                     should_stop=deep_stop,
                 )
@@ -654,6 +691,7 @@ class EnrichmentManager:
                     overlay_dir=odir,
                     engines=[DEFAULT_LLM_ENGINE],
                     tasks=list(THREAD_TASKS),
+                    active_days=active_days,
                     refresh=refresh,
                     should_stop=deep_stop,
                 )
@@ -884,6 +922,9 @@ class EnrichmentManager:
                 "vault_dir": str(self.vault_dir),
                 "running": self._running,
                 "active_tier": self._active_tier,
+                "active_days": int(self.settings.enrich_active_days or 0),
+                "auto_fast": bool(self.settings.enrich_auto_fast),
+                "auto_deep": str(self.settings.enrich_auto_deep),
                 "last_wake_ts": self._last_wake_ts,
                 "last_wake_reason": self._last_wake_reason,
                 "burst_pending": self._burst_pending,

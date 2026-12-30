@@ -65,6 +65,7 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
                     "reminders_shortcut_name": "Add WhatsApp Reminder",
                     "enrich_auto_fast": True,
                     "enrich_auto_deep": "idle_ac",
+                    "enrich_active_days": 60,
                     "enrich_idle_seconds": 300,
                     "enrich_coalesce_seconds": 900,
                     "enrich_fast_vlm_enabled": True,

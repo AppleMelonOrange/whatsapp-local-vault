@@ -445,6 +445,7 @@
         checkBackups();
       }
       loadDesktopSyncStatus();
+      loadEnrichStatus();
     }
     if (viewName === "locations") {
       refreshLocations();
@@ -3862,33 +3863,205 @@
   function applyEnrichStatusBadge(st) {
     const badge = $("#enrich-pending-badge");
     const btn = $("#ai-settings-btn");
-    if (!badge || !btn) return;
-    if (!st || typeof st !== "object") {
-      badge.classList.add("hidden");
-      badge.classList.remove("is-running");
-      btn.title = "AI Provider Settings";
+    const cardBadge = $("#enrich-card-badge");
+    const cardMeta = $("#enrich-card-meta");
+    const cardBreakdown = $("#enrich-card-breakdown");
+    const cardGates = $("#enrich-card-gates");
+    const runFastBtn = $("#enrich-run-fast-btn");
+    const runDeepBtn = $("#enrich-run-deep-btn");
+    const cancelBtn = $("#enrich-cancel-btn");
+    const autoToggle = $("#enrich-auto-toggle");
+
+    const hasValid = Boolean(st && typeof st === "object");
+    const deepTotal = hasValid
+      ? (Number(st?.pending?.deep_total ?? st?.pending?.deep?.total ?? 0) || 0)
+      : 0;
+    const fastTotal = hasValid
+      ? (Number(st?.pending?.fast_total ?? st?.pending?.fast?.total ?? 0) || 0)
+      : 0;
+    const isRunning = hasValid && Boolean(st.running);
+    const activeTier = hasValid ? String(st.running_tier || st.active_tier || "").toLowerCase() : "";
+
+    if (badge && btn) {
+      if (!hasValid) {
+        badge.classList.add("hidden");
+        badge.classList.remove("is-running");
+        btn.title = "AI Provider Settings";
+      } else if (isRunning) {
+        const label = activeTier === "deep" ? "Deep" : (activeTier === "fast" ? "Fast" : "");
+        badge.textContent = "…";
+        badge.classList.remove("hidden");
+        badge.classList.add("is-running");
+        btn.title = label
+          ? `AI Provider Settings · Running ${label} enrichment…`
+          : "AI Provider Settings · Enrichment running…";
+      } else if (deepTotal > 0) {
+        badge.textContent = deepTotal > 99 ? "99+" : String(deepTotal);
+        badge.classList.remove("hidden", "is-running");
+        btn.title = `AI Provider Settings · ${deepTotal} Deep pending`;
+      } else {
+        badge.classList.add("hidden");
+        badge.classList.remove("is-running");
+        btn.title = "AI Provider Settings · Enrichment up to date";
+      }
+    }
+
+    if (!cardBadge || !cardMeta || !cardBreakdown || !cardGates || !runFastBtn || !runDeepBtn || !cancelBtn || !autoToggle) {
       return;
     }
-    const deepTotal = Number(st?.pending?.deep_total ?? st?.pending?.deep?.total ?? 0) || 0;
-    if (st.running) {
-      const tier = String(st.running_tier || st.active_tier || "").toLowerCase();
-      const label = tier === "deep" ? "Deep" : (tier === "fast" ? "Fast" : "");
-      badge.textContent = "…";
-      badge.classList.remove("hidden");
-      badge.classList.add("is-running");
-      btn.title = label
-        ? `AI Provider Settings · Running ${label} enrichment…`
-        : "AI Provider Settings · Enrichment running…";
-    } else if (deepTotal > 0) {
-      badge.textContent = deepTotal > 99 ? "99+" : String(deepTotal);
-      badge.classList.remove("hidden", "is-running");
-      btn.title = `AI Provider Settings · ${deepTotal} Deep pending`;
+
+    if (!hasValid) {
+      cardBadge.textContent = "Inactive";
+      cardBadge.className = "badge badge-text_only";
+      cardMeta.textContent = "Local enrichment unavailable for the current vault.";
+      cardBreakdown.textContent = "";
+      cardGates.textContent = "";
+      runFastBtn.disabled = true;
+      runDeepBtn.disabled = true;
+      cancelBtn.classList.add("hidden");
+      cancelBtn.disabled = true;
+      autoToggle.checked = false;
+      autoToggle.disabled = true;
+      return;
+    }
+
+    const pending = st.pending || {};
+    const fast = pending.fast || {};
+    const deep = pending.deep || {};
+    const activeDays = Number(st.active_days ?? pending.active_days ?? 60) || 0;
+    const scopeLabel = activeDays > 0 ? `Last ${activeDays} days` : "Full archive";
+    const autoFast = Boolean(st.auto_fast);
+    const autoDeep = String(st.auto_deep || "idle_ac");
+    const autoOn = autoFast || autoDeep === "idle_ac";
+
+    if (isRunning) {
+      cardBadge.textContent = activeTier === "deep"
+        ? "Running Deep…"
+        : (activeTier === "fast" ? "Running Fast…" : "Running…");
+      cardBadge.className = "badge badge-needs_import";
+    } else if (deepTotal > 0 || fastTotal > 0) {
+      cardBadge.textContent = deepTotal > 0
+        ? `${deepTotal.toLocaleString()} Deep pending`
+        : `${fastTotal.toLocaleString()} Fast pending`;
+      cardBadge.className = "badge badge-fast-pending";
     } else {
-      badge.classList.add("hidden");
-      badge.classList.remove("is-running");
-      btn.title = "AI Provider Settings · Enrichment up to date";
+      cardBadge.textContent = autoOn ? "Up to date" : "Paused";
+      cardBadge.className = autoOn ? "badge badge-loc-online" : "badge badge-text_only";
+    }
+
+    const autoDeepLabel = autoDeep === "idle_ac"
+      ? "Idle + AC"
+      : (autoDeep === "manual" ? "Manual" : "Off");
+    const metaParts = [
+      `Scope: ${scopeLabel}`,
+      `Auto: Fast ${autoFast ? "on" : "off"} · Deep ${autoDeepLabel}`,
+    ];
+    if (st.last_run && typeof st.last_run === "object") {
+      const lr = st.last_run;
+      const outcome = lr.ok
+        ? "ok"
+        : (lr.reason || (lr.yielded ? "yielded" : (lr.cancelled ? "cancelled" : "skipped")));
+      metaParts.push(`Last run: ${lr.tier || "—"} (${outcome}, ${Number(lr.elapsed_s || 0).toFixed(1)}s)`);
+    } else if (st.last_wake_reason) {
+      metaParts.push(`Wake: ${st.last_wake_reason}`);
+    }
+    cardMeta.textContent = metaParts.join(" · ");
+
+    const fastMedia = (Number(fast.vision || 0) || 0)
+      + (Number(fast.dictation || 0) || 0)
+      + (Number(fast.whisper || 0) || 0)
+      + (Number(fast.vlm || 0) || 0);
+    const deepFixed = (Number(deep.profiles || 0) || 0)
+      + (Number(deep.assign_topics || 0) || 0)
+      + (Number(deep.cluster_pending || 0) || 0)
+      + (Number(deep.threads || 0) || 0)
+      + (Number(deep.briefings || 0) || 0);
+    const deepMedia = Math.max(0, deepTotal - deepFixed);
+    cardBreakdown.textContent =
+      `Fast (${fastTotal}): ${Number(fast.profiles || 0)} profiles, ${Number(fast.assign_topics || 0)} assign_topics, ` +
+      `${Number(fast.threads || 0)} threads, ${fastMedia} media · ` +
+      `Deep (${deepTotal}): ${Number(deep.profiles || 0)} profiles, ${Number(deep.assign_topics || 0)} assign_topics, ` +
+      `${Number(deep.cluster_pending || 0)} cluster_pending, ${Number(deep.threads || 0)} threads, ` +
+      `${Number(deep.briefings || 0)} briefings, ${deepMedia} media`;
+
+    const dg = st.deep_gates || {};
+    const gates = dg.gates || {};
+    const gateLabel = (val, okText, waitText) => (
+      val === true ? okText : (val === false ? waitText : "deferred")
+    );
+    const gateSummary = dg.allowed
+      ? "ready"
+      : (Array.isArray(dg.blocking) && dg.blocking.length ? `blocked by ${dg.blocking.join(", ")}` : "checking");
+    cardGates.textContent =
+      `Mode 1 gates (${gateSummary}): ` +
+      `AC power: ${gateLabel(gates.ac_power, "ok", "battery")} · ` +
+      `Idle & health: ${gateLabel(gates.user_idle_and_health, "ok", "active/warm")} · ` +
+      `App idle: ${gateLabel(gates.app_idle, "ok", "busy")} · ` +
+      `Coalesce/burst: ${gateLabel(gates.coalesce_or_burst, "ready", "waiting")}`;
+
+    runFastBtn.disabled = isRunning;
+    runDeepBtn.disabled = isRunning;
+    cancelBtn.classList.toggle("hidden", !isRunning);
+    cancelBtn.disabled = !isRunning;
+    autoToggle.disabled = false;
+    autoToggle.checked = autoOn;
+  }
+
+  async function triggerEnrichTierRun(tier, opts = {}) {
+    const body = { tier, ...(opts.bypassGates ? { bypass_gates: true } : {}) };
+    try {
+      await api("/api/enrich/run" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      showToast(tier === "deep" ? "Deep enrichment started" : "Fast enrichment started");
+    } catch (err) {
+      if (err && err.status === 409) {
+        showToast(err.data?.reason === "already_running" ? "Enrichment already running" : (err.message || "Enrichment busy"));
+      } else {
+        showToast(err.message || `Failed to start ${tier} enrichment`);
+      }
+    } finally {
+      await loadEnrichStatus();
     }
   }
+
+  $("#enrich-run-fast-btn")?.addEventListener("click", () => triggerEnrichTierRun("fast"));
+  $("#enrich-run-deep-btn")?.addEventListener("click", () => triggerEnrichTierRun("deep", { bypassGates: true }));
+  $("#enrich-cancel-btn")?.addEventListener("click", async () => {
+    const btn = $("#enrich-cancel-btn");
+    if (btn) btn.disabled = true;
+    try {
+      await api("/api/enrich/cancel" + vaultQueryParam("?"), { method: "POST" });
+      showToast("Enrichment cancellation requested");
+    } catch (err) {
+      showToast(err.message || "Failed to cancel enrichment");
+    } finally {
+      await loadEnrichStatus();
+    }
+  });
+  $("#enrich-open-settings-btn")?.addEventListener("click", () => {
+    if (window.ContextualAI) window.ContextualAI.openSettings();
+  });
+  $("#enrich-auto-toggle")?.addEventListener("change", async (ev) => {
+    const enabled = Boolean(ev.target.checked);
+    const toggle = $("#enrich-auto-toggle");
+    if (toggle) toggle.disabled = true;
+    try {
+      await api("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          enrich_auto_fast: enabled,
+          enrich_auto_deep: enabled ? "idle_ac" : "manual",
+        }),
+      });
+      showToast(enabled ? "Auto-enrich enabled" : "Auto-enrich paused");
+    } catch (err) {
+      showToast(err.message || "Failed to update auto-enrich setting");
+    } finally {
+      await loadEnrichStatus();
+    }
+  });
 
   async function loadEnrichStatus() {
     clearEnrichStatusPoll();

@@ -389,6 +389,30 @@
             <div id="desktop-sync-error" class="error-box hidden" style="margin-top:8px"></div>
           </div>
 
+          <div id="enrich-status-card" class="card desktop-sync-card">
+            <div class="row-between" style="margin-bottom:6px">
+              <div class="row-gap">
+                <h2 style="margin:0">Incremental AI Enrichment</h2>
+                <span id="enrich-card-badge" class="badge badge-text_only">Checking…</span>
+              </div>
+              <div class="header-actions">
+                <button id="enrich-run-fast-btn" type="button" class="btn btn-sm">Run Fast</button>
+                <button id="enrich-run-deep-btn" type="button" class="btn btn-sm btn-primary">Run Deep Now</button>
+                <button id="enrich-cancel-btn" type="button" class="btn btn-sm hidden">Cancel</button>
+                <button id="enrich-open-settings-btn" type="button" class="btn btn-sm">Settings</button>
+              </div>
+            </div>
+            <div id="enrich-card-meta" class="muted small">Checking local enrichment status…</div>
+            <div id="enrich-card-breakdown" class="muted small" style="margin-top:4px"></div>
+            <div id="enrich-card-gates" class="muted small" style="margin-top:4px"></div>
+            <div class="desktop-sync-controls">
+              <label class="inline-check checkbox-line" style="margin-top:0">
+                <input type="checkbox" id="enrich-auto-toggle">
+                Auto-enrich (Fast on changes, Deep on idle + AC power)
+              </label>
+            </div>
+          </div>
+
           <div class="card">
             <div class="row-between" style="margin-bottom:8px">
               <h2 style="margin:0">Detected &amp; Watched Backups</h2>
