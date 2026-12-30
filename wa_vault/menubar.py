@@ -67,6 +67,7 @@ class DesktopServerController:
                     port=port,
                     registry_path=self.registry_path,
                     settings=self.settings,
+                    start_auto_enrich=True,
                 )
             except OSError as exc:
                 if exc.errno != errno.EADDRINUSE or port == 0:
@@ -80,6 +81,7 @@ class DesktopServerController:
                             port=fallback_port,
                             registry_path=self.registry_path,
                             settings=self.settings,
+                            start_auto_enrich=True,
                         )
                         break
                     except OSError as fb_exc:
@@ -92,6 +94,7 @@ class DesktopServerController:
                         port=0,
                         registry_path=self.registry_path,
                         settings=self.settings,
+                        start_auto_enrich=True,
                     )
             if self.settings.desktop_auto_sync:
                 vault_app = getattr(server, "vault_app", None)

@@ -28,6 +28,7 @@ from wa_vault.enrich import (
     run_jsonl_adapter,
 )
 from wa_vault.layered import LayeredVaultReader
+from wa_vault.mlx_lock import MlxResourceLock, get_mlx_lock
 from wa_vault.settings import AppSettings, is_loopback_url
 
 CONTEXTUAL_ACTIONS: tuple[str, ...] = (
@@ -1182,6 +1183,7 @@ def run_contextual_action(
     sha256: str | None = None,
     engine: str | None = None,
     provider_fn: Callable[..., Any] | None = None,
+    mlx_lock: MlxResourceLock | None = None,
 ) -> dict[str, Any]:
     """Run one contextual AI action against read-only vault data and user annotations."""
     act = str(action or "").strip()
@@ -1264,22 +1266,24 @@ def run_contextual_action(
             raise RuntimeError(f"Offline mlx_lm runtime or cached model not found for {engine}.")
         py_exe, model_dir = rt
         used_model = engine
-        results, errors = run_jsonl_adapter(
-            [py_exe, str(_llm_adapter_script()), "--engine-id", engine, "--model-path", model_dir],
-            [
-                {
-                    "task": "contextual_qa",
-                    "action": act,
-                    "system_prompt": sys_prompt,
-                    "user_prompt": usr_prompt,
-                }
-            ],
-            extra_env={
-                "HF_HUB_OFFLINE": "1",
-                "TRANSFORMERS_OFFLINE": "1",
-                "KMP_DUPLICATE_LIB_OK": "TRUE",
-            },
-        )
+        lock = mlx_lock if mlx_lock is not None else get_mlx_lock()
+        with lock.acquire("interactive"):
+            results, errors = run_jsonl_adapter(
+                [py_exe, str(_llm_adapter_script()), "--engine-id", engine, "--model-path", model_dir],
+                [
+                    {
+                        "task": "contextual_qa",
+                        "action": act,
+                        "system_prompt": sys_prompt,
+                        "user_prompt": usr_prompt,
+                    }
+                ],
+                extra_env={
+                    "HF_HUB_OFFLINE": "1",
+                    "TRANSFORMERS_OFFLINE": "1",
+                    "KMP_DUPLICATE_LIB_OK": "TRUE",
+                },
+            )
         if errors or not results:
             err_msg = (errors[0].get("error") if errors else None) or "Local MLX LLM failed."
             raise RuntimeError(str(err_msg))

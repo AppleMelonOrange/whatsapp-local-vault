@@ -63,6 +63,14 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
                     "ai_allow_cloud": False,
                     "ai_api_key": "",
                     "reminders_shortcut_name": "Add WhatsApp Reminder",
+                    "enrich_auto_fast": True,
+                    "enrich_auto_deep": "idle_ac",
+                    "enrich_idle_seconds": 300,
+                    "enrich_coalesce_seconds": 900,
+                    "enrich_fast_vlm_enabled": True,
+                    "enrich_fast_vlm_lookback_days": 3,
+                    "enrich_fast_vlm_max_blobs": 10,
+                    "enrich_vlm_backfill_enabled": False,
                 },
             )
             self.assertEqual(s1.host(), "0.0.0.0")

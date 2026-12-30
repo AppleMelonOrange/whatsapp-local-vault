@@ -2316,6 +2316,7 @@ def pending_blobs(
     chat_jid: str | None = None,
     overlay_dir: Path | None = None,
     newest_first: bool = True,
+    min_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Derive pending blobs by LEFT JOIN logic: missing at least one requested (task, engine)."""
     odir = resolve_overlay_dir(vault_dir, overlay_dir)
@@ -2346,6 +2347,8 @@ def pending_blobs(
     wanted = set(tasks)
     items: list[dict[str, Any]] = []
     for sha, info in merged.items():
+        if min_ts is not None and (info["latest_ts"] or 0.0) < min_ts:
+            continue
         missing = [t for t in tasks if t not in done_by_sha.get(sha, set())]
         if not missing:
             continue
@@ -2795,15 +2798,60 @@ def filter_vlm_candidates(
     return kept, skip_reasons
 
 
+def _terminate_adapter_proc(proc: subprocess.Popen[str], grace_s: float = 2.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _invoke_adapter(
+    exec_runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]],
+    cmd: list[str],
+    requests: list[dict[str, Any]],
+    *,
+    extra_env: dict[str, str] | None = None,
+    on_result: Callable[[dict[str, Any]], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Forward should_stop only to default run_jsonl_adapter so legacy mock runners stay valid."""
+    if exec_runner is run_jsonl_adapter and should_stop is not None:
+        if on_result is not None:
+            return run_jsonl_adapter(
+                cmd, requests, extra_env=extra_env, on_result=on_result, should_stop=should_stop
+            )
+        return run_jsonl_adapter(cmd, requests, extra_env=extra_env, should_stop=should_stop)
+    if on_result is not None:
+        return exec_runner(cmd, requests, extra_env=extra_env, on_result=on_result)
+    return exec_runner(cmd, requests, extra_env=extra_env)
+
+
 def run_jsonl_adapter(
     cmd: list[str],
     requests: list[dict[str, Any]],
     *,
     extra_env: dict[str, str] | None = None,
     on_result: Callable[[dict[str, Any]], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Spawn a stateless JSONL adapter, stream requests on stdin, collect results/errors."""
     if not requests:
+        return [], []
+    if should_stop is not None and should_stop():
         return [], []
     env = os.environ.copy()
     if extra_env:
@@ -2825,21 +2873,41 @@ def run_jsonl_adapter(
     errors: list[dict[str, Any]] = []
     stderr_tail: deque[str] = deque(maxlen=40)
     stdin_errors: list[dict[str, Any]] = []
+    done_evt = threading.Event()
+    stop_triggered = threading.Event()
+
+    def _check_stop() -> bool:
+        if stop_triggered.is_set():
+            return True
+        if should_stop is not None and should_stop():
+            stop_triggered.set()
+            return True
+        return False
+
+    def _watchdog() -> None:
+        while not done_evt.wait(timeout=0.1):
+            if _check_stop():
+                _terminate_adapter_proc(proc, grace_s=2.0)
+                return
 
     def _feed_stdin() -> None:
         try:
             for req in requests:
+                if _check_stop():
+                    break
                 proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
-        except BrokenPipeError:
-            # Adapter exited early; exit status / stderr will be captured below.
+            if not _check_stop():
+                proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            # Adapter exited or stopped early; status / stderr handled below.
             pass
         except OSError as exc:
-            stdin_errors.append({"error": f"Failed writing stdin to adapter: {exc}"})
+            if not _check_stop():
+                stdin_errors.append({"error": f"Failed writing stdin to adapter: {exc}"})
         finally:
             try:
                 proc.stdin.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     def _drain_stderr() -> None:
@@ -2851,8 +2919,12 @@ def run_jsonl_adapter(
 
     writer_thread = threading.Thread(target=_feed_stdin, daemon=True)
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    watchdog_thread: threading.Thread | None = None
     writer_thread.start()
     stderr_thread.start()
+    if should_stop is not None:
+        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+        watchdog_thread.start()
 
     try:
         for line in proc.stdout:
@@ -2870,14 +2942,27 @@ def run_jsonl_adapter(
                 results.append(obj)
                 if on_result is not None:
                     on_result(obj)
+            if _check_stop():
+                break
+        # Stop watchdog before terminating or reaping proc so it never touches a reaped PID.
+        done_evt.set()
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=3.0)
+        if _check_stop():
+            _terminate_adapter_proc(proc, grace_s=2.0)
         rc = proc.wait()
         writer_thread.join(timeout=5)
         stderr_thread.join(timeout=5)
-        errors.extend(stdin_errors)
-        if rc != 0:
-            err_text = "".join(stderr_tail).strip()[-500:]
-            errors.append({"error": f"Adapter exited with code {rc}", "stderr": err_text})
+        was_stopped = stop_triggered.is_set()
+        if not was_stopped:
+            errors.extend(stdin_errors)
+            if rc != 0:
+                err_text = "".join(stderr_tail).strip()[-500:]
+                errors.append({"error": f"Adapter exited with code {rc}", "stderr": err_text})
     finally:
+        done_evt.set()
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=3.0)
         if proc.poll() is None:
             proc.kill()
             proc.wait()
@@ -2904,6 +2989,8 @@ def run_enrich(
     newest_first: bool = True,
     include_screenshots: bool = False,
     batch_commit: int = 25,
+    min_ts: float | None = None,
+    should_stop: Callable[[], bool] | None = None,
     adapter_runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -2912,6 +2999,7 @@ def run_enrich(
     init_enrich_db(vault_dir)
     selected_engines = engines if engines else list(DEFAULT_ENGINE_ORDER)
     runner = adapter_runner or run_jsonl_adapter
+    stopped_early = False
 
     summary: dict[str, Any] = {
         "vault_dir": str(vault_dir),
@@ -2923,6 +3011,9 @@ def run_enrich(
     econn = connect_enrich(vault_dir, readonly=False)
     try:
         for engine in selected_engines:
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
             eff_tasks = _filter_tasks_for_engine(engine, tasks)
             if not eff_tasks:
                 continue
@@ -2954,6 +3045,7 @@ def run_enrich(
                     chat_jid=chat_jid,
                     overlay_dir=overlay_dir,
                     newest_first=newest_first,
+                    min_ts=min_ts,
                 )
                 todo, skip_reasons = filter_vlm_candidates(
                     vault_dir,
@@ -2972,6 +3064,7 @@ def run_enrich(
                     chat_jid=chat_jid,
                     overlay_dir=overlay_dir,
                     newest_first=newest_first,
+                    min_ts=min_ts,
                 )
             skipped_count = sum(skip_reasons.values())
             if progress_cb:
@@ -3001,7 +3094,9 @@ def run_enrich(
                 }
                 for item in todo
             ]
-            _, errs = runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+            _, errs = _invoke_adapter(
+                runner, cmd, reqs, extra_env=extra_env, on_result=_save, should_stop=should_stop
+            )
             if pending_commit > 0:
                 econn.commit()
 
@@ -3017,9 +3112,14 @@ def run_enrich(
             }
             summary["total_written"] += written
             summary["total_errors"] += err_count
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
     finally:
         econn.close()
 
+    if stopped_early:
+        summary["stopped_early"] = True
     summary["elapsed_s"] = round(time.monotonic() - t0, 2)
     return summary
 
@@ -3109,12 +3209,14 @@ def run_thread_enrich(
     runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
     batch_commit: int = 10,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run local-only thread-window enrichment (minutes/actions/receipt) into enrich.sqlite."""
     t0 = time.monotonic()
     db_path = init_enrich_db(vault_dir)
     selected_engines = engines if engines else list(DEFAULT_THREAD_ENGINE_ORDER)
     exec_runner = runner or run_jsonl_adapter
+    stopped_early = False
 
     summary: dict[str, Any] = {
         "vault_dir": str(vault_dir),
@@ -3128,6 +3230,9 @@ def run_thread_enrich(
     econn = connect_enrich(vault_dir, readonly=False)
     try:
         for engine in selected_engines:
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
             eff_tasks = _filter_thread_tasks_for_engine(engine, tasks)
             if not eff_tasks:
                 continue
@@ -3163,6 +3268,12 @@ def run_thread_enrich(
             pending_commit = 0
 
             for task in eff_tasks:
+                if should_stop is not None and should_stop():
+                    if pending_commit > 0:
+                        econn.commit()
+                        pending_commit = 0
+                    stopped_early = True
+                    break
                 reqs = pending_thread_windows(
                     vault_dir,
                     overlay_dir=overlay_dir,
@@ -3224,6 +3335,12 @@ def run_thread_enrich(
                     pending_commit = 0
                 if not llm_reqs:
                     continue
+                if should_stop is not None and should_stop():
+                    if pending_commit > 0:
+                        econn.commit()
+                        pending_commit = 0
+                    stopped_early = True
+                    break
 
                 meta_by_key = {
                     (r["chat_jid"], r["window_key"], r["task"]): r
@@ -3273,11 +3390,21 @@ def run_thread_enrich(
                             econn.commit()
                             pending_commit = 0
 
-                _, errs = exec_runner(cmd, llm_reqs, extra_env=extra_env, on_result=_save)
+                _, errs = _invoke_adapter(
+                    exec_runner,
+                    cmd,
+                    llm_reqs,
+                    extra_env=extra_env,
+                    on_result=_save,
+                    should_stop=should_stop,
+                )
                 if pending_commit > 0:
                     econn.commit()
                     pending_commit = 0
                 eng_errors.extend(errs)
+                if should_stop is not None and should_stop():
+                    stopped_early = True
+                    break
 
             err_count = len(eng_errors)
             summary["engines"][engine] = {
@@ -3290,11 +3417,15 @@ def run_thread_enrich(
             }
             summary["total_written"] += eng_written
             summary["total_errors"] += err_count
+            if stopped_early:
+                break
     finally:
         econn.close()
         if db_path.is_file():
             chmod_private(db_path)
 
+    if stopped_early:
+        summary["stopped_early"] = True
     summary["elapsed_s"] = round(time.monotonic() - t0, 2)
     return summary
 
@@ -3776,6 +3907,7 @@ def pending_profile_chats(
                 msg_count, latest_ts, media_text_count, max_annot_updated_at
             )
 
+            delta_msgs: int | None = None
             existing = existing_by_chat.get(cj) if not refresh else None
             if existing is not None:
                 if not is_enrichment_stale(existing, latest_ts, source_sig):
@@ -3884,6 +4016,7 @@ def pending_profile_chats(
                 "_source_sig": source_sig,
                 "_annot_updated_at": max_annot_updated_at,
                 "_media_text_count": media_text_count,
+                "_delta_msgs": delta_msgs,
             }
             if user_notes:
                 payload["user_notes"] = user_notes
@@ -3909,10 +4042,25 @@ def run_profile_chats(
     runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
     batch_commit: int = 5,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 LLM chat profiling into enrich.sqlite (chat_profiles)."""
     t0 = time.monotonic()
     db_path = init_enrich_db(vault_dir)
+    if should_stop is not None and should_stop():
+        if db_path.is_file():
+            chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "profile",
+            "engine": engine,
+            "pending": 0,
+            "written": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "stopped_early": True,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
     reqs = pending_profile_chats(
         vault_dir,
         overlay_dir=overlay_dir,
@@ -4005,7 +4153,9 @@ def run_profile_chats(
                     econn.commit()
                     pending_commit = 0
 
-        _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+        _, errs = _invoke_adapter(
+            exec_runner, cmd, reqs, extra_env=extra_env, on_result=_save, should_stop=should_stop
+        )
         if pending_commit > 0:
             econn.commit()
     finally:
@@ -4013,7 +4163,7 @@ def run_profile_chats(
         if db_path.is_file():
             chmod_private(db_path)
 
-    return {
+    out: dict[str, Any] = {
         "vault_dir": str(vault_dir),
         "scope": "profile",
         "engine": engine,
@@ -4023,6 +4173,9 @@ def run_profile_chats(
         "sample_errors": errs[:3] if errs else [],
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+    if should_stop is not None and should_stop():
+        out["stopped_early"] = True
+    return out
 
 
 def _extract_topic_name_tokens(name: str) -> set[str]:
@@ -4527,10 +4680,26 @@ def run_assign_topics(
     runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
     batch_commit: int = 5,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run incremental Stage 2 assign_topics into enrich.sqlite (topic_chats)."""
     t0 = time.monotonic()
     db_path = init_enrich_db(vault_dir)
+    if should_stop is not None and should_stop():
+        if db_path.is_file():
+            chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "assign_topics",
+            "engine": engine,
+            "pending": 0,
+            "assigned": 0,
+            "chats_updated": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "stopped_early": True,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
     reqs = pending_assign_topics(
         vault_dir,
         overlay_dir=overlay_dir,
@@ -4650,7 +4819,9 @@ def run_assign_topics(
                 econn.commit()
                 pending_commit = 0
 
-        _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+        _, errs = _invoke_adapter(
+            exec_runner, cmd, reqs, extra_env=extra_env, on_result=_save, should_stop=should_stop
+        )
         if pending_commit > 0:
             econn.commit()
     finally:
@@ -4658,7 +4829,7 @@ def run_assign_topics(
         if db_path.is_file():
             chmod_private(db_path)
 
-    return {
+    out: dict[str, Any] = {
         "vault_dir": str(vault_dir),
         "scope": "assign_topics",
         "engine": engine,
@@ -4669,6 +4840,9 @@ def run_assign_topics(
         "sample_errors": errs[:3] if errs else [],
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+    if should_stop is not None and should_stop():
+        out["stopped_early"] = True
+    return out
 
 
 def should_full_recluster(
@@ -4731,10 +4905,26 @@ def run_topic_clustering(
     runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     assign_runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 2 cross-chat topic clustering (or incremental assign_topics when incremental=True)."""
     t0 = time.monotonic()
     db_path = init_enrich_db(vault_dir)
+    if should_stop is not None and should_stop():
+        if db_path.is_file():
+            chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "topics",
+            "mode": "incremental" if (incremental and not force_recluster) else "full",
+            "reason": "stopped_early",
+            "engine": engine,
+            "topics_written": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "stopped_early": True,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
     mode_reason = "forced" if force_recluster else "full"
     if incremental and not force_recluster:
         econn_ro = connect_enrich(vault_dir, readonly=True)
@@ -4751,6 +4941,7 @@ def run_topic_clustering(
                 engine=engine,
                 runner=assign_runner or runner,
                 progress_cb=progress_cb,
+                should_stop=should_stop,
             )
             return {
                 **assign_res,
@@ -4825,7 +5016,9 @@ def run_topic_clustering(
         "chats": chats_list,
         "candidate_edges": edges_list,
     }
-    results, errs = exec_runner(cmd, [req], extra_env=extra_env)
+    results, errs = _invoke_adapter(
+        exec_runner, cmd, [req], extra_env=extra_env, should_stop=should_stop
+    )
 
     topics_written = 0
     if results:
@@ -4930,7 +5123,7 @@ def run_topic_clustering(
     elif db_path.is_file():
         chmod_private(db_path)
 
-    return {
+    out: dict[str, Any] = {
         "vault_dir": str(vault_dir),
         "scope": "topics",
         "mode": "full",
@@ -4943,6 +5136,9 @@ def run_topic_clustering(
         "sample_errors": errs[:3] if errs else [],
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+    if should_stop is not None and should_stop():
+        out["stopped_early"] = True
+    return out
 
 
 def _fallback_briefing_text(data_obj: Any) -> str:
@@ -5476,10 +5672,25 @@ def run_topic_briefings(
     runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
     batch_commit: int = 5,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run cross-chat topic briefings into enrich.sqlite (topic_briefings)."""
     t0 = time.monotonic()
     db_path = init_enrich_db(vault_dir)
+    if should_stop is not None and should_stop():
+        if db_path.is_file():
+            chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "briefings",
+            "engine": engine,
+            "pending": 0,
+            "written": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "stopped_early": True,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
     reqs = pending_topic_briefings(
         vault_dir,
         overlay_dir=overlay_dir,
@@ -5565,7 +5776,9 @@ def run_topic_briefings(
                     econn.commit()
                     pending_commit = 0
 
-        _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+        _, errs = _invoke_adapter(
+            exec_runner, cmd, reqs, extra_env=extra_env, on_result=_save, should_stop=should_stop
+        )
         if pending_commit > 0:
             econn.commit()
     finally:
@@ -5573,7 +5786,7 @@ def run_topic_briefings(
         if db_path.is_file():
             chmod_private(db_path)
 
-    return {
+    out: dict[str, Any] = {
         "vault_dir": str(vault_dir),
         "scope": "briefings",
         "engine": engine,
@@ -5583,6 +5796,9 @@ def run_topic_briefings(
         "sample_errors": errs[:3] if errs else [],
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+    if should_stop is not None and should_stop():
+        out["stopped_early"] = True
+    return out
 
 
 def enrich_status(vault_dir: Path, overlay_dir: Path | None = None) -> dict[str, Any]:

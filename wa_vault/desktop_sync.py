@@ -345,6 +345,7 @@ class DesktopSyncManager:
         overlay_dir: Path | None = None,
         interval_s: int = DEFAULT_SYNC_INTERVAL_S,
         is_busy_fn: Callable[[], bool] | None = None,
+        on_vault_changed: Callable[[str], None] | None = None,
     ) -> None:
         self.vault_dir = vault_dir
         self.overlay_dir = resolve_overlay_dir(vault_dir, overlay_dir)
@@ -352,6 +353,7 @@ class DesktopSyncManager:
             container_dir if container_dir is not None else default_desktop_container_dir()
         )
         self._is_busy_fn = is_busy_fn
+        self._on_vault_changed = on_vault_changed
         self._lock = threading.RLock()
         self._sync_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -429,12 +431,15 @@ class DesktopSyncManager:
         try:
             fp = desktop_fingerprint(self.container_dir)
             with self._lock:
+                prev_fp = self._last_fp
                 if not force and fp is not None and self._last_fp == fp:
                     return {"ok": True, "skipped": "unchanged"}
                 if not force and fp is None:
                     return {"ok": False, "skipped": "unavailable"}
                 self._syncing = True
 
+            changed_fp = False
+            sync_response: dict[str, Any] | None = None
             try:
                 result = ingest_from_desktop(
                     self.vault_dir,
@@ -462,16 +467,21 @@ class DesktopSyncManager:
                     self._last_error_code = "error"
                 raise
             else:
+                changed_fp = fp != prev_fp
                 with self._lock:
                     self._last_fp = fp
                     self._last_sync_at = result["synced_at"]
                     self._last_result = result
                     self._last_error = None
                     self._last_error_code = None
-                return {"ok": True, **result}
+                sync_response = {"ok": True, **result}
             finally:
                 with self._lock:
                     self._syncing = False
+            if changed_fp and self._on_vault_changed is not None:
+                self._on_vault_changed("desktop_sync")
+            assert sync_response is not None
+            return sync_response
         finally:
             self._sync_lock.release()
 

@@ -24,6 +24,7 @@ _BIND_MODE_TO_HOST = {
 }
 AI_PROVIDERS: tuple[str, ...] = ("apple-fm-26", "mlx-local", "openai-compatible")
 DEFAULT_REMINDERS_SHORTCUT = "Add WhatsApp Reminder"
+ENRICH_AUTO_DEEP_MODES: tuple[str, ...] = ("idle_ac", "manual", "off")
 
 
 def default_settings_path() -> Path:
@@ -149,6 +150,20 @@ def _validate_shortcut_name(value: Any) -> str:
     return value.strip()
 
 
+def _validate_enrich_auto_deep(value: Any) -> str:
+    if not isinstance(value, str) or value not in ENRICH_AUTO_DEEP_MODES:
+        raise ValueError(
+            f"enrich_auto_deep must be one of {ENRICH_AUTO_DEEP_MODES}; got {value!r}"
+        )
+    return value
+
+
+def _clamp_int(name: str, value: Any, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer; got {value!r}")
+    return max(lo, min(hi, value))
+
+
 class AppSettings:
     """Thread-safe persistent desktop settings (bind mode, port, launch, sync, maintenance, AI)."""
 
@@ -166,6 +181,14 @@ class AppSettings:
         self.ai_allow_cloud: bool = False
         self.ai_api_key: str = ""
         self.reminders_shortcut_name: str = DEFAULT_REMINDERS_SHORTCUT
+        self.enrich_auto_fast: bool = True
+        self.enrich_auto_deep: str = "idle_ac"
+        self.enrich_idle_seconds: int = 300
+        self.enrich_coalesce_seconds: int = 900
+        self.enrich_fast_vlm_enabled: bool = True
+        self.enrich_fast_vlm_lookback_days: int = 3
+        self.enrich_fast_vlm_max_blobs: int = 10
+        self.enrich_vlm_backfill_enabled: bool = False
         self._load()
 
     def _load(self) -> None:
@@ -204,6 +227,23 @@ class AppSettings:
             self.ai_api_key = raw["ai_api_key"].strip()
         if isinstance(raw.get("reminders_shortcut_name"), str) and raw["reminders_shortcut_name"].strip():
             self.reminders_shortcut_name = raw["reminders_shortcut_name"].strip()
+        if isinstance(raw.get("enrich_auto_fast"), bool):
+            self.enrich_auto_fast = raw["enrich_auto_fast"]
+        if isinstance(raw.get("enrich_auto_deep"), str) and raw["enrich_auto_deep"] in ENRICH_AUTO_DEEP_MODES:
+            self.enrich_auto_deep = raw["enrich_auto_deep"]
+        for field_name, lo, hi in (
+            ("enrich_idle_seconds", 60, 3600),
+            ("enrich_coalesce_seconds", 60, 7200),
+            ("enrich_fast_vlm_lookback_days", 1, 30),
+            ("enrich_fast_vlm_max_blobs", 1, 50),
+        ):
+            raw_val = raw.get(field_name)
+            if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+                setattr(self, field_name, max(lo, min(hi, raw_val)))
+        if isinstance(raw.get("enrich_fast_vlm_enabled"), bool):
+            self.enrich_fast_vlm_enabled = raw["enrich_fast_vlm_enabled"]
+        if isinstance(raw.get("enrich_vlm_backfill_enabled"), bool):
+            self.enrich_vlm_backfill_enabled = raw["enrich_vlm_backfill_enabled"]
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -242,6 +282,14 @@ class AppSettings:
                 "ai_allow_cloud": self.ai_allow_cloud,
                 "ai_api_key": self.ai_api_key,
                 "reminders_shortcut_name": self.reminders_shortcut_name,
+                "enrich_auto_fast": self.enrich_auto_fast,
+                "enrich_auto_deep": self.enrich_auto_deep,
+                "enrich_idle_seconds": self.enrich_idle_seconds,
+                "enrich_coalesce_seconds": self.enrich_coalesce_seconds,
+                "enrich_fast_vlm_enabled": self.enrich_fast_vlm_enabled,
+                "enrich_fast_vlm_lookback_days": self.enrich_fast_vlm_lookback_days,
+                "enrich_fast_vlm_max_blobs": self.enrich_fast_vlm_max_blobs,
+                "enrich_vlm_backfill_enabled": self.enrich_vlm_backfill_enabled,
             }
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -266,6 +314,14 @@ class AppSettings:
         ai_allow_cloud: bool | None = None,
         ai_api_key: str | None = None,
         reminders_shortcut_name: str | None = None,
+        enrich_auto_fast: bool | None = None,
+        enrich_auto_deep: str | None = None,
+        enrich_idle_seconds: int | None = None,
+        enrich_coalesce_seconds: int | None = None,
+        enrich_fast_vlm_enabled: bool | None = None,
+        enrich_fast_vlm_lookback_days: int | None = None,
+        enrich_fast_vlm_max_blobs: int | None = None,
+        enrich_vlm_backfill_enabled: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             new_bind_mode = (
@@ -315,6 +371,46 @@ class AppSettings:
                 if reminders_shortcut_name is not None
                 else self.reminders_shortcut_name
             )
+            new_enrich_auto_fast = (
+                _validate_bool("enrich_auto_fast", enrich_auto_fast)
+                if enrich_auto_fast is not None
+                else self.enrich_auto_fast
+            )
+            new_enrich_auto_deep = (
+                _validate_enrich_auto_deep(enrich_auto_deep)
+                if enrich_auto_deep is not None
+                else self.enrich_auto_deep
+            )
+            new_enrich_idle_seconds = (
+                _clamp_int("enrich_idle_seconds", enrich_idle_seconds, 60, 3600)
+                if enrich_idle_seconds is not None
+                else self.enrich_idle_seconds
+            )
+            new_enrich_coalesce_seconds = (
+                _clamp_int("enrich_coalesce_seconds", enrich_coalesce_seconds, 60, 7200)
+                if enrich_coalesce_seconds is not None
+                else self.enrich_coalesce_seconds
+            )
+            new_enrich_fast_vlm_enabled = (
+                _validate_bool("enrich_fast_vlm_enabled", enrich_fast_vlm_enabled)
+                if enrich_fast_vlm_enabled is not None
+                else self.enrich_fast_vlm_enabled
+            )
+            new_enrich_fast_vlm_lookback_days = (
+                _clamp_int("enrich_fast_vlm_lookback_days", enrich_fast_vlm_lookback_days, 1, 30)
+                if enrich_fast_vlm_lookback_days is not None
+                else self.enrich_fast_vlm_lookback_days
+            )
+            new_enrich_fast_vlm_max_blobs = (
+                _clamp_int("enrich_fast_vlm_max_blobs", enrich_fast_vlm_max_blobs, 1, 50)
+                if enrich_fast_vlm_max_blobs is not None
+                else self.enrich_fast_vlm_max_blobs
+            )
+            new_enrich_vlm_backfill_enabled = (
+                _validate_bool("enrich_vlm_backfill_enabled", enrich_vlm_backfill_enabled)
+                if enrich_vlm_backfill_enabled is not None
+                else self.enrich_vlm_backfill_enabled
+            )
 
             self.bind_mode = new_bind_mode
             self.port = new_port
@@ -327,5 +423,13 @@ class AppSettings:
             self.ai_allow_cloud = new_allow_cloud
             self.ai_api_key = new_api_key
             self.reminders_shortcut_name = new_shortcut
+            self.enrich_auto_fast = new_enrich_auto_fast
+            self.enrich_auto_deep = new_enrich_auto_deep
+            self.enrich_idle_seconds = new_enrich_idle_seconds
+            self.enrich_coalesce_seconds = new_enrich_coalesce_seconds
+            self.enrich_fast_vlm_enabled = new_enrich_fast_vlm_enabled
+            self.enrich_fast_vlm_lookback_days = new_enrich_fast_vlm_lookback_days
+            self.enrich_fast_vlm_max_blobs = new_enrich_fast_vlm_max_blobs
+            self.enrich_vlm_backfill_enabled = new_enrich_vlm_backfill_enabled
             self._save()
             return self.to_dict()

@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 from urllib.parse import quote, unquote, urlparse
 
 from wa_vault.crypto import (
@@ -3909,9 +3909,16 @@ class ImportManager:
     single import job, and those keys are cleared in the worker's finally block.
     """
 
-    def __init__(self, vault_dir: Path, *, overlay_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        vault_dir: Path,
+        *,
+        overlay_dir: Path | None = None,
+        on_vault_changed: Callable[[str], None] | None = None,
+    ) -> None:
         self.vault_dir = vault_dir
         self.overlay_dir = overlay_dir
+        self._on_vault_changed = on_vault_changed
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -4190,6 +4197,7 @@ class ImportManager:
         last_commit_t = start_t
         since_commit_files = 0
         since_commit_bytes = 0
+        fatal_error = False
 
         try:
             with open_transport(uri) as transport:
@@ -4328,13 +4336,15 @@ class ImportManager:
             except Exception as exc:
                 errors.append(f"overlay trim: {exc}")
         except Exception as exc:
+            fatal_error = True
             errors.append(str(exc))
         finally:
             if class_keys is not None:
                 class_keys.clear()
+            cancelled = self._cancel_event.is_set()
             status_msg = (
                 "Cancelled"
-                if self._cancel_event.is_set()
+                if cancelled
                 else f"Done: {done_files:,} imported"
                 + (f", {len(errors)} error(s)" if errors else "")
             )
@@ -4343,6 +4353,8 @@ class ImportManager:
                 self._state["current_file"] = None
                 self._state["errors"] = errors[-20:]
                 self._state["message"] = status_msg
+            if not fatal_error and not cancelled and self._on_vault_changed is not None:
+                self._on_vault_changed("import")
 
 
 def _normalize_watch_uri(uri: str) -> str:

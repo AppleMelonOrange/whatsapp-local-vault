@@ -41,6 +41,8 @@ from wa_vault.enrich import (
     list_user_annotations,
     update_user_annotation,
 )
+from wa_vault.enrich_manager import ENRICH_TIERS, EnrichmentManager
+from wa_vault.mlx_lock import get_mlx_lock
 from wa_vault.identity import (
     IdentityResolver,
     clean_person_field,
@@ -384,10 +386,13 @@ class VaultApp:
         registry_path: Path | None = None,
         settings: AppSettings | None = None,
         overlay_dir: Path | None = None,
+        start_auto_enrich: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self.settings = settings if settings is not None else AppSettings(None)
         self.overlay_dir = overlay_dir.expanduser().resolve() if overlay_dir is not None else None
+        self._start_auto_enrich = bool(start_auto_enrich)
+        self.mlx_lock = get_mlx_lock()
         self.registry = LocationRegistry(
             registry_path=registry_path,
             initial_locations=[vault_dir] if vault_dir is not None else None,
@@ -395,6 +400,7 @@ class VaultApp:
         )
         self._importers: dict[str, ImportManager] = {}
         self._desktop_syncs: dict[str, DesktopSyncManager] = {}
+        self._enrich_managers: dict[str, EnrichmentManager] = {}
         self.mover = VaultMoveManager()
         self._transcode_lock = threading.Lock()
         self._thumb_sem = threading.Semaphore(2)
@@ -419,6 +425,37 @@ class VaultApp:
     def vault_dir(self) -> Path | None:
         return self.registry.active_path()
 
+    def _notify_vault_changed(self, target: Path, reason: str) -> None:
+        mgr = self.get_enrich_manager(target)
+        if mgr is not None:
+            mgr.notify_vault_changed(reason)
+
+    def get_enrich_manager(self, vault_dir: Path | None = None) -> EnrichmentManager | None:
+        target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target is None:
+            return None
+        key = str(target)
+        with self._lock:
+            mgr = self._enrich_managers.get(key)
+            if mgr is None:
+                def _is_enrich_app_busy() -> bool:
+                    if self.mover.is_busy(target):
+                        return True
+                    with self._lock:
+                        imp = self._importers.get(key)
+                    return bool(imp is not None and imp.status().get("running"))
+
+                mgr = EnrichmentManager(
+                    target,
+                    settings=self.settings,
+                    overlay_dir=self.overlay_dir_for(target),
+                    mlx_lock=self.mlx_lock,
+                    is_app_busy_fn=_is_enrich_app_busy,
+                    scheduler_enabled=self._start_auto_enrich,
+                )
+                self._enrich_managers[key] = mgr
+            return mgr
+
     def get_importer(self, vault_dir: Path | None = None) -> ImportManager | None:
         target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
         if target is None:
@@ -427,7 +464,11 @@ class VaultApp:
         with self._lock:
             imp = self._importers.get(key)
             if imp is None:
-                imp = ImportManager(target, overlay_dir=self.overlay_dir_for(target))
+                imp = ImportManager(
+                    target,
+                    overlay_dir=self.overlay_dir_for(target),
+                    on_vault_changed=lambda reason, t=target: self._notify_vault_changed(t, reason),
+                )
                 self._importers[key] = imp
             return imp
 
@@ -449,6 +490,7 @@ class VaultApp:
                     overlay_dir=self.overlay_dir_for(target),
                     interval_s=DEFAULT_SYNC_INTERVAL_S,
                     is_busy_fn=_is_busy,
+                    on_vault_changed=lambda reason, t=target: self._notify_vault_changed(t, reason),
                 )
                 self._desktop_syncs[key] = mgr
             return mgr
@@ -483,8 +525,11 @@ class VaultApp:
     def cancel_all(self) -> None:
         self.mover.cancel()
         with self._lock:
+            enrich_managers = list(self._enrich_managers.values())
             importers = list(self._importers.values())
             desktop_syncs = list(self._desktop_syncs.values())
+        for em in enrich_managers:
+            em.stop()
         for ds in desktop_syncs:
             ds.stop()
         for imp in importers:
@@ -772,6 +817,8 @@ def _make_handler(app: VaultApp):
             if path.startswith("/api/chats/") and path.endswith("/thread-enrichments"):
                 jid = unquote(path[len("/api/chats/") : -len("/thread-enrichments")])
                 return self._handle_chat_thread_enrichments(jid, qs)
+            if path == "/api/enrich/status":
+                return self._handle_enrich_status(qs)
             if path == "/api/enrichments/receipts":
                 return self._handle_enrichments_receipts(qs)
             if path == "/api/enrichments/actions":
@@ -855,6 +902,10 @@ def _make_handler(app: VaultApp):
                 return self._handle_annotations_create(qs)
             if path == "/api/contextual-ai/run":
                 return self._handle_contextual_ai_run(qs)
+            if path == "/api/enrich/run":
+                return self._handle_enrich_run(qs)
+            if path == "/api/enrich/cancel":
+                return self._handle_enrich_cancel(qs)
             return self._send_json({"error": "Not found"}, 404)
 
         def do_PUT(self) -> None:
@@ -2713,6 +2764,14 @@ def _make_handler(app: VaultApp):
                 "ai_model",
                 "ai_allow_cloud",
                 "reminders_shortcut_name",
+                "enrich_auto_fast",
+                "enrich_auto_deep",
+                "enrich_idle_seconds",
+                "enrich_coalesce_seconds",
+                "enrich_fast_vlm_enabled",
+                "enrich_fast_vlm_lookback_days",
+                "enrich_fast_vlm_max_blobs",
+                "enrich_vlm_backfill_enabled",
             )
             updates: dict[str, Any] = {}
             for key in allowed_fields:
@@ -2725,6 +2784,17 @@ def _make_handler(app: VaultApp):
                 app.settings.update(**updates)
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
+            if (
+                app._start_auto_enrich
+                and ("enrich_auto_fast" in updates or "enrich_auto_deep" in updates)
+                and (app.settings.enrich_auto_fast or app.settings.enrich_auto_deep == "idle_ac")
+            ):
+                try:
+                    active_vdir = app.resolve_vault_dir(None)
+                except LookupError:
+                    active_vdir = None
+                if active_vdir is not None:
+                    app._notify_vault_changed(active_vdir, "settings")
             self._send_json(app.settings.to_public_dict())
 
         def _handle_annotations_list(self, qs: dict[str, list[str]]) -> None:
@@ -2775,6 +2845,7 @@ def _make_handler(app: VaultApp):
                 )
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
+            app._notify_vault_changed(vdir, "annotation")
             self._send_json(created, status=201)
 
         def _handle_annotations_update(self, raw_id: str, qs: dict[str, list[str]]) -> None:
@@ -2805,6 +2876,7 @@ def _make_handler(app: VaultApp):
                 return self._send_json({"error": str(exc)}, 400)
             if updated is None:
                 return self._send_json({"error": "Annotation not found."}, 404)
+            app._notify_vault_changed(vdir, "annotation")
             self._send_json(updated, status=200)
 
         def _handle_annotations_delete(self, raw_id: str, qs: dict[str, list[str]]) -> None:
@@ -2820,6 +2892,7 @@ def _make_handler(app: VaultApp):
             deleted = delete_user_annotation(vdir, annot_id)
             if not deleted:
                 return self._send_json({"error": "Annotation not found."}, 404)
+            app._notify_vault_changed(vdir, "annotation")
             self._send_json({"ok": True, "deleted": True, "id": annot_id}, status=200)
 
         def _handle_contextual_ai_context(self, qs: dict[str, list[str]]) -> None:
@@ -2910,6 +2983,60 @@ def _make_handler(app: VaultApp):
                 return self._send_json({"error": msg}, 502)
             self._send_json(res)
 
+        def _handle_enrich_status(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            mgr = app.get_enrich_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            self._send_json(mgr.status())
+
+        def _handle_enrich_run(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+            raw_tier = body.get("tier", "fast")
+            if not isinstance(raw_tier, str) or raw_tier.strip() not in ENRICH_TIERS:
+                return self._send_json(
+                    {"error": f"tier must be one of {ENRICH_TIERS}; got {raw_tier!r}"},
+                    400,
+                )
+            tier = raw_tier.strip()
+            bypass_gates = body.get("bypass_gates", False)
+            refresh = body.get("refresh", False)
+            if not isinstance(bypass_gates, bool):
+                return self._send_json({"error": "bypass_gates must be a boolean."}, 400)
+            if not isinstance(refresh, bool):
+                return self._send_json({"error": "refresh must be a boolean."}, 400)
+            mgr = app.get_enrich_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            res = mgr.start_run(tier=tier, bypass_gates=bypass_gates, refresh=refresh, source="api")
+            status_code = 202 if res.get("started") else 409
+            self._send_json(res, status=status_code)
+
+        def _handle_enrich_cancel(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            mgr = app.get_enrich_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            self._send_json(mgr.cancel())
+
         def _handle_calendar_event_ics(self, qs: dict[str, list[str]]) -> None:
             title = (qs.get("title", [""])[0] or "").strip()
             start = (qs.get("start", [""])[0] or "").strip() or None
@@ -2950,6 +3077,7 @@ def create_server(
     registry_path: Path | None = None,
     settings: AppSettings | None = None,
     overlay_dir: Path | None = None,
+    start_auto_enrich: bool = False,
 ) -> ThreadingHTTPServer:
     """Create the local HTTP server bound strictly to host:port."""
     app = VaultApp(
@@ -2957,10 +3085,20 @@ def create_server(
         registry_path=registry_path,
         settings=settings,
         overlay_dir=overlay_dir,
+        start_auto_enrich=start_auto_enrich,
     )
     handler = _make_handler(app)
     server = ThreadingHTTPServer((host, port), handler)
     server.vault_app = app  # type: ignore[attr-defined]
+    if start_auto_enrich:
+        try:
+            active_vdir = app.resolve_vault_dir(None)
+        except LookupError:
+            active_vdir = None
+        if active_vdir is not None:
+            mgr = app.get_enrich_manager(active_vdir)
+            if mgr is not None:
+                mgr.notify_vault_changed("startup")
     return server
 
 
@@ -2972,6 +3110,7 @@ def serve(
     registry_path: Path | None = None,
     settings: AppSettings | None = None,
     overlay_dir: Path | None = None,
+    start_auto_enrich: bool = False,
 ) -> None:
     server = create_server(
         vault_dir,
@@ -2980,6 +3119,7 @@ def serve(
         registry_path=registry_path,
         settings=settings,
         overlay_dir=overlay_dir,
+        start_auto_enrich=start_auto_enrich,
     )
     active = server.vault_app.vault_dir  # type: ignore[attr-defined]
     print(f"WhatsApp Vault Alpha serving at http://{host}:{port} (vault: {active})", flush=True)

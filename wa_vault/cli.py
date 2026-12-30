@@ -24,6 +24,7 @@ from wa_vault.enrich import (
     run_topic_briefings,
     run_topic_clustering,
 )
+from wa_vault.enrich_manager import ENRICH_TIERS, EnrichmentManager
 from wa_vault.ingest import (
     check_watched_backups,
     ingest_from_decrypted_files,
@@ -32,6 +33,7 @@ from wa_vault.ingest import (
 )
 from wa_vault.locations import default_registry_path
 from wa_vault.menubar import DesktopServerController, run_macos_menubar
+from wa_vault.mlx_lock import get_mlx_lock
 from wa_vault.server import serve
 from wa_vault.settings import AppSettings, default_settings_path
 from wa_vault.snapshots import snapshot_storage_summary
@@ -82,6 +84,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         port=args.port,
         registry_path=registry_path,
         overlay_dir=overlay_dir,
+        start_auto_enrich=True,
     )
 
 
@@ -142,6 +145,22 @@ def cmd_enrich(args: argparse.Namespace) -> None:
     overlay_dir = Path(args.overlay_dir).expanduser().resolve() if args.overlay_dir else None
     if args.status:
         print(json.dumps(enrich_status(vault_dir, overlay_dir=overlay_dir), indent=2, ensure_ascii=False))
+        return
+    if args.tier:
+        mgr = EnrichmentManager(
+            vault_dir,
+            settings=AppSettings(default_settings_path()),
+            overlay_dir=overlay_dir,
+            mlx_lock=get_mlx_lock(),
+            scheduler_enabled=False,
+        )
+        res = mgr.run_tier(
+            args.tier,
+            bypass_gates=True,
+            refresh=bool(args.refresh),
+            source="cli",
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
         return
     if args.scope == "profile":
         selected = args.engine or [DEFAULT_LLM_ENGINE]
@@ -325,6 +344,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("media", "profile", "topics", "thread", "briefings"),
         default="media",
         help="Enrichment scope: media blobs (default), profile, topics, thread windows, or cross-chat briefings.",
+    )
+    p_enr.add_argument(
+        "--tier",
+        choices=ENRICH_TIERS,
+        default=None,
+        help="Run incremental staged enrichment tier: fast, deep, or all (acquires mlx.lock).",
     )
     p_enr.add_argument(
         "--window",
