@@ -163,6 +163,9 @@
     target: null,
     activeAction: "ask",
     contextLoadSeq: 0,
+    contextLoading: false,
+    contextText: "",
+    contextItem: null,
     runSeq: 0,
     running: false,
     provider: null,
@@ -203,6 +206,7 @@
         </header>
 
         <div class="ctx-ai-body">
+          <div id="ctx-ai-context" class="ctx-ai-context"></div>
           <div id="ctx-ai-actions" class="ctx-ai-actions" role="tablist" aria-label="AI actions"></div>
 
           <form id="ctx-ai-prompt-form" class="ctx-ai-prompt-row">
@@ -286,6 +290,155 @@
     const meta = ACTIONS.find((a) => a.id === valid) || ACTIONS[0];
     const inp = sheetOverlay.querySelector("#ctx-ai-prompt-input");
     if (inp) inp.placeholder = meta.placeholder;
+  }
+
+  function _clipText(raw, maxLen = 220) {
+    const s = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+  }
+
+  function _mediaThumbUrl(sha) {
+    if (!sha) return "";
+    const vp = (cfg.getVaultParam && cfg.getVaultParam()) || "";
+    const qs = vp.replace(/^[?&]+/, "");
+    return `/api/media/${encodeURIComponent(sha)}${qs ? `?${qs}` : ""}`;
+  }
+
+  function _firstMatchingLine(text, pred) {
+    const lines = String(text || "").split(/\r?\n/);
+    for (const ln of lines) {
+      const t = ln.trim();
+      if (t && pred(t)) return t;
+    }
+    return "";
+  }
+
+  function formatContextSummary(target, item, contextText) {
+    const tt = String(target?.target_type || "").trim();
+    const it = item && typeof item === "object" ? item : {};
+    const ctxLines = String(contextText || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let meta = "";
+    let text = "";
+
+    if (tt === "message") {
+      const sender = it.is_from_me ? "You" : (it.sender_name || "");
+      const body = it.text || it.caption || it.media_filename || "";
+      if (body) {
+        text = sender ? `${sender}: ${body}` : body;
+      } else {
+        text = _firstMatchingLine(contextText, (l) => l.startsWith(">>>")) || ctxLines[0] || "";
+      }
+      if (it.window_key) meta = it.window_key;
+    } else if (tt === "media") {
+      const fn = it.media_filename || it.filename || "";
+      const mime = it.media_mime || it.mime || "";
+      meta = mime;
+      const parts = [];
+      if (fn) parts.push(fn);
+      const enrichLine = _firstMatchingLine(
+        contextText,
+        (l) => /^(OCR|Scene|Action|Transcript|Description):/i.test(l)
+      );
+      if (enrichLine) parts.push(enrichLine);
+      text = parts.join(" · ") || ctxLines.slice(0, 2).join(" · ");
+    } else if (tt === "receipt") {
+      const amt = it.total ?? it.amount;
+      const amtStr = amt !== undefined && amt !== null && amt !== ""
+        ? `${it.currency ? `${it.currency} ` : ""}${amt}`
+        : "";
+      meta = [it.date || it.window_key, amtStr].filter(Boolean).join(" · ");
+      const details = [
+        it.merchant || it.title || "",
+        it.payer ? `Payer: ${it.payer}` : "",
+        it.category || "",
+        it.summary || it.notes || "",
+      ].filter(Boolean);
+      text = details.join(" · ") || ctxLines[0] || "";
+    } else if (tt === "action") {
+      meta = [it.kind, it.due_or_start || it.start].filter(Boolean).join(" · ");
+      const details = [
+        it.title || it.summary || "",
+        it.owner ? `Owner: ${it.owner}` : "",
+        it.location ? `Loc: ${it.location}` : "",
+        it.notes || "",
+      ].filter(Boolean);
+      text = details.join(" · ") || ctxLines[0] || "";
+    } else if (tt === "minutes") {
+      const d = it.data && typeof it.data === "object" ? it.data : it;
+      meta = it.window_key || target?.window_key || "";
+      text = [d.title || "", d.summary || it.text || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+    } else if (tt === "topic") {
+      const topicObj = it.topic && typeof it.topic === "object" ? it.topic : it;
+      const chats = Array.isArray(topicObj.chats) ? topicObj.chats : (Array.isArray(it.chats) ? it.chats : []);
+      meta = [topicObj.kind, chats.length ? `${chats.length} chat${chats.length === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+      text = [topicObj.name || "", topicObj.summary || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+    } else if (tt === "briefing") {
+      meta = it.window_key || target?.window_key || "";
+      const d = it.data && typeof it.data === "object" ? it.data : it;
+      text = [d.title || "", d.summary || it.text || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+    } else if (tt === "profile") {
+      meta = [it.relevance, it.category].filter(Boolean).join(" · ");
+      text = [it.chat_name || it.display_name || "", it.summary || ""].filter(Boolean).join(" — ") || ctxLines[0] || "";
+    } else if (tt === "chat") {
+      const prof = it.profile && typeof it.profile === "object" ? it.profile : null;
+      const cnt = Number(it.recent_message_count || 0);
+      meta = cnt > 0 ? `${cnt} recent msgs` : "";
+      text = prof?.summary || it.chat?.display_name || ctxLines.slice(0, 2).join(" · ");
+    } else {
+      text = ctxLines.slice(0, 2).join(" · ");
+    }
+
+    if (!text) text = String(target?.label || target?.target_key || "");
+    const mime = String(it.media_mime || it.mime || "").toLowerCase();
+    const thumbSha = target?.sha256 || it.media_sha256 || "";
+    const showThumb = Boolean(thumbSha && mime.startsWith("image/"));
+    return {
+      meta,
+      text: _clipText(text, 240),
+      thumbUrl: showThumb ? _mediaThumbUrl(thumbSha) : "",
+    };
+  }
+
+  function renderContextCard() {
+    if (!sheetOverlay) return;
+    const box = sheetOverlay.querySelector("#ctx-ai-context");
+    if (!box) return;
+    const t = sheetState.target;
+    if (!t) {
+      box.innerHTML = "";
+      return;
+    }
+
+    const rawText = String(sheetState.contextText || "");
+    const lineCount = rawText ? rawText.split(/\r?\n/).length : 0;
+    const info = formatContextSummary(t, sheetState.contextItem || t.structured_item, rawText);
+    const metaHtml = info.meta
+      ? `<span class="ctx-ai-context-meta">${esc(info.meta)}</span>`
+      : (sheetState.contextLoading && !rawText ? `<span class="ctx-ai-context-meta">Loading context…</span>` : "");
+    const thumbHtml = info.thumbUrl
+      ? `<img class="ctx-ai-context-thumb" src="${esc(info.thumbUrl)}" alt="">`
+      : "";
+    const rawHtml = rawText
+      ? `<details class="ctx-ai-context-raw"><summary>Full query context (${lineCount} line${lineCount === 1 ? "" : "s"})</summary><pre class="ctx-ai-context-pre">${esc(rawText)}</pre></details>`
+      : "";
+
+    box.innerHTML = `
+      <div class="ctx-ai-context-card">
+        <div class="ctx-ai-context-head">
+          <span class="ctx-ai-context-label">Query Context</span>
+          ${metaHtml}
+        </div>
+        <div class="ctx-ai-context-row">
+          ${thumbHtml}
+          <div class="ctx-ai-context-text">${esc(info.text)}</div>
+        </div>
+        ${rawHtml}
+      </div>
+    `;
   }
 
   function renderHeader() {
@@ -781,16 +934,22 @@
       if (seq !== sheetState.contextLoadSeq || !sheetState.open) return;
       sheetState.provider = data.provider || null;
       sheetState.annotations = Array.isArray(data.annotations) ? data.annotations : [];
+      sheetState.contextLoading = false;
+      sheetState.contextText = String(data.context_text || "");
+      sheetState.contextItem = data.structured_item || t.structured_item || null;
       if (!t.label && data.label) t.label = data.label;
       if (!t.chat_jid && data.chat_jid) t.chat_jid = data.chat_jid;
       if (!t.stanza_id && data.stanza_id) t.stanza_id = data.stanza_id;
       if (!t.window_key && data.window_key) t.window_key = data.window_key;
       if (!t.sha256 && data.sha256) t.sha256 = data.sha256;
       renderHeader();
+      renderContextCard();
       renderAnnotations();
       if (sheetState.taskDraft) renderPreview();
     } catch (err) {
       if (seq !== sheetState.contextLoadSeq || !sheetState.open) return;
+      sheetState.contextLoading = false;
+      renderContextCard();
       if (sheetOverlay) {
         const badge = sheetOverlay.querySelector("#ctx-ai-provider-badge");
         badge.textContent = "Provider unknown";
@@ -912,6 +1071,9 @@
     };
     sheetState.running = false;
     sheetState.runSeq += 1;
+    sheetState.contextLoading = true;
+    sheetState.contextText = "";
+    sheetState.contextItem = sheetState.target.structured_item || null;
     sheetState.provider = null;
     sheetState.annotations = [];
     sheetState.editingAnnotId = null;
@@ -953,6 +1115,7 @@
 
     setActiveAction(initialAction);
     renderHeader();
+    renderContextCard();
     renderResult();
     renderPreview();
     renderAnnotations();
