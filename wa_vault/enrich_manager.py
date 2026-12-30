@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import subprocess
 import threading
@@ -14,29 +15,16 @@ from pathlib import Path
 from typing import Any
 
 from wa_vault.enrich import (
-    AUDIO_MIMES,
     DEFAULT_LLM_ENGINE,
-    IMAGE_MIMES,
-    TASKS_BY_ENGINE,
     THREAD_ENGINE_ID,
     THREAD_TASKS,
-    VIDEO_MIMES,
-    connect_enrich,
-    filter_vlm_candidates,
-    has_chat_profiles_table,
-    has_enrich_db,
-    pending_assign_topics,
-    pending_blobs,
-    pending_profile_chats,
-    pending_thread_windows,
-    pending_topic_briefings,
+    count_pending_enrichment,
     run_assign_topics,
     run_enrich,
     run_profile_chats,
     run_thread_enrich,
     run_topic_briefings,
     run_topic_clustering,
-    should_full_recluster,
 )
 from wa_vault.layered import resolve_overlay_dir
 from wa_vault.mlx_lock import MlxResourceLock, get_mlx_lock
@@ -158,6 +146,7 @@ class SystemHealthProbe:
 
 def _default_enrich_fns() -> dict[str, Callable[..., Any]]:
     return {
+        "count_pending_enrichment": count_pending_enrichment,
         "run_enrich": run_enrich,
         "run_profile_chats": run_profile_chats,
         "run_assign_topics": run_assign_topics,
@@ -165,20 +154,6 @@ def _default_enrich_fns() -> dict[str, Callable[..., Any]]:
         "run_thread_enrich": run_thread_enrich,
         "run_topic_briefings": run_topic_briefings,
     }
-
-
-def _stale_message_count_for_profiles(profile_reqs: list[dict[str, Any]]) -> int:
-    total = 0
-    for req in profile_reqs:
-        delta = req.get("_delta_msgs")
-        if isinstance(delta, int) and not isinstance(delta, bool):
-            total += max(0, delta)
-        else:
-            stats = req.get("structural_stats")
-            raw_total = stats.get("total_messages") if isinstance(stats, dict) else 0
-            if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-                total += max(0, raw_total)
-    return total
 
 
 class EnrichmentManager:
@@ -195,6 +170,7 @@ class EnrichmentManager:
         is_app_busy_fn: Callable[[], bool] | None = None,
         fast_debounce_s: float = FAST_DEBOUNCE_SECONDS,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        counts_ttl_s: float = 10.0,
         clock: Callable[[], float] | None = None,
         enrich_fns: dict[str, Callable[..., Any]] | None = None,
         scheduler_enabled: bool = True,
@@ -207,6 +183,7 @@ class EnrichmentManager:
         self._is_app_busy_fn = is_app_busy_fn
         self.fast_debounce_s = max(0.0, float(fast_debounce_s))
         self.poll_interval_s = max(0.05, float(poll_interval_s))
+        self.counts_ttl_s = max(0.0, float(counts_ttl_s))
         self.clock = clock or time.time
         fns = _default_enrich_fns()
         if enrich_fns:
@@ -231,6 +208,16 @@ class EnrichmentManager:
         self._last_fast_result: dict[str, Any] | None = None
         self._last_deep_result: dict[str, Any] | None = None
         self._last_run: dict[str, Any] | None = None
+        self._cached_counts: dict[str, Any] | None = None
+        self._cached_counts_ts: float | None = None
+        self._cached_counts_cfg: tuple[Any, ...] | None = None
+        self._counts_cache_gen: int = 0
+
+    def _invalidate_counts_cache_locked(self) -> None:
+        self._counts_cache_gen += 1
+        self._cached_counts = None
+        self._cached_counts_ts = None
+        self._cached_counts_cfg = None
 
     def _is_running(self) -> bool:
         with self._state_lock:
@@ -249,6 +236,7 @@ class EnrichmentManager:
         now = self.clock()
         start_scheduler = False
         with self._state_lock:
+            self._invalidate_counts_cache_locked()
             self._last_wake_ts = now
             self._last_wake_reason = str(reason or "manual")
             if reason == "import":
@@ -277,165 +265,39 @@ class EnrichmentManager:
 
     def pending_counts(self) -> dict[str, Any]:
         """Derive pending Fast and Deep work counts straight from SQLite watermark queries."""
-        odir = self.overlay_dir
-        fast_vision = len(
-            pending_blobs(
-                self.vault_dir,
-                tasks=TASKS_BY_ENGINE["apple-vision-26"],
-                engine="apple-vision-26",
-                mime_prefixes=IMAGE_MIMES,
-                overlay_dir=odir,
-            )
-        )
-        fast_dictation = len(
-            pending_blobs(
-                self.vault_dir,
-                tasks=TASKS_BY_ENGINE["apple-dictation:zh_HK"],
-                engine="apple-dictation:zh_HK",
-                mime_prefixes=AUDIO_MIMES,
-                overlay_dir=odir,
-            )
-        )
-        whisper_pending = len(
-            pending_blobs(
-                self.vault_dir,
-                tasks=TASKS_BY_ENGINE["whisper-v3-turbo:auto"],
-                engine="whisper-v3-turbo:auto",
-                mime_prefixes=AUDIO_MIMES,
-                overlay_dir=odir,
-            )
-        )
-        vlm_recent_pending = 0
-        if self.settings.enrich_fast_vlm_enabled:
-            raw_recent_vlm = pending_blobs(
-                self.vault_dir,
-                tasks=TASKS_BY_ENGINE["qwen2.5-vl-3b-1024"],
-                engine="qwen2.5-vl-3b-1024",
-                mime_prefixes=IMAGE_MIMES + VIDEO_MIMES,
-                min_ts=self._vlm_recent_min_ts(),
-                overlay_dir=odir,
-            )
-            kept_recent, _ = filter_vlm_candidates(self.vault_dir, raw_recent_vlm)
-            vlm_recent_pending = len(kept_recent)
+        now = self.clock()
+        fast_vlm_enabled = bool(self.settings.enrich_fast_vlm_enabled)
+        lookback_days = int(self.settings.enrich_fast_vlm_lookback_days)
+        fast_vlm_max_blobs = int(self.settings.enrich_fast_vlm_max_blobs)
+        vlm_backfill_enabled = bool(self.settings.enrich_vlm_backfill_enabled)
+        cfg = (fast_vlm_enabled, lookback_days, fast_vlm_max_blobs, vlm_backfill_enabled)
+        with self._state_lock:
+            if (
+                self.counts_ttl_s > 0.0
+                and self._cached_counts is not None
+                and self._cached_counts_ts is not None
+                and self._cached_counts_cfg == cfg
+                and 0.0 <= (now - self._cached_counts_ts) < self.counts_ttl_s
+            ):
+                return copy.deepcopy(self._cached_counts)
+            start_gen = self._counts_cache_gen
 
-        vlm_backfill_pending = 0
-        if self.settings.enrich_vlm_backfill_enabled:
-            raw_all_vlm = pending_blobs(
-                self.vault_dir,
-                tasks=TASKS_BY_ENGINE["qwen2.5-vl-3b-1024"],
-                engine="qwen2.5-vl-3b-1024",
-                mime_prefixes=IMAGE_MIMES + VIDEO_MIMES,
-                min_ts=None,
-                overlay_dir=odir,
-            )
-            kept_all, _ = filter_vlm_candidates(self.vault_dir, raw_all_vlm)
-            vlm_backfill_pending = len(kept_all)
-
-        fast_profiles = len(
-            pending_profile_chats(self.vault_dir, overlay_dir=odir, engine=THREAD_ENGINE_ID)
+        fast_vlm_min_ts = now - (float(lookback_days) * 86400.0)
+        counts = self._enrich_fns["count_pending_enrichment"](
+            self.vault_dir,
+            overlay_dir=self.overlay_dir,
+            fast_vlm_enabled=fast_vlm_enabled,
+            fast_vlm_min_ts=fast_vlm_min_ts,
+            fast_vlm_max_blobs=fast_vlm_max_blobs,
+            vlm_backfill_enabled=vlm_backfill_enabled,
         )
-        fast_assign = len(
-            pending_assign_topics(self.vault_dir, overlay_dir=odir, engine=THREAD_ENGINE_ID)
-        )
-        fast_threads = sum(
-            len(
-                pending_thread_windows(
-                    self.vault_dir,
-                    overlay_dir=odir,
-                    task=task,
-                    engine=THREAD_ENGINE_ID,
-                )
-            )
-            for task in THREAD_TASKS
-        )
-
-        deep_profile_reqs = pending_profile_chats(
-            self.vault_dir, overlay_dir=odir, engine=DEFAULT_LLM_ENGINE
-        )
-        deep_profiles = len(deep_profile_reqs)
-        stale_deep_messages = _stale_message_count_for_profiles(deep_profile_reqs)
-        deep_assign = len(
-            pending_assign_topics(self.vault_dir, overlay_dir=odir, engine=DEFAULT_LLM_ENGINE)
-        )
-        deep_threads = sum(
-            len(
-                pending_thread_windows(
-                    self.vault_dir,
-                    overlay_dir=odir,
-                    task=task,
-                    engine=DEFAULT_LLM_ENGINE,
-                )
-            )
-            for task in THREAD_TASKS
-        )
-        deep_briefings = len(
-            pending_topic_briefings(self.vault_dir, overlay_dir=odir, engine=DEFAULT_LLM_ENGINE)
-        )
-
-        deep_cluster_pending = 0
-        if has_enrich_db(self.vault_dir):
-            econn = connect_enrich(self.vault_dir, readonly=True)
-            try:
-                has_non_noise = False
-                if has_chat_profiles_table(econn):
-                    row = econn.execute(
-                        "SELECT 1 FROM chat_profiles WHERE engine = ? AND relevance != 'noise' LIMIT 1",
-                        (DEFAULT_LLM_ENGINE,),
-                    ).fetchone()
-                    has_non_noise = row is not None
-                if has_non_noise or deep_profiles > 0:
-                    do_full, _ = should_full_recluster(econn, engine=DEFAULT_LLM_ENGINE)
-                    if do_full and has_non_noise:
-                        deep_cluster_pending = 1
-            finally:
-                econn.close()
-
-        fast_total = (
-            fast_vision
-            + fast_dictation
-            + whisper_pending
-            + vlm_recent_pending
-            + fast_profiles
-            + fast_assign
-            + fast_threads
-        )
-        deep_vlm_effective = (
-            vlm_backfill_pending if self.settings.enrich_vlm_backfill_enabled else vlm_recent_pending
-        )
-        deep_total = (
-            whisper_pending
-            + deep_vlm_effective
-            + deep_profiles
-            + deep_assign
-            + deep_cluster_pending
-            + deep_threads
-            + deep_briefings
-        )
-        return {
-            "fast": {
-                "vision": fast_vision,
-                "dictation": fast_dictation,
-                "whisper": whisper_pending,
-                "vlm": vlm_recent_pending,
-                "profiles": fast_profiles,
-                "assign_topics": fast_assign,
-                "threads": fast_threads,
-                "total": fast_total,
-            },
-            "deep": {
-                "whisper": whisper_pending,
-                "vlm_recent": vlm_recent_pending,
-                "vlm_backfill": vlm_backfill_pending,
-                "profiles": deep_profiles,
-                "assign_topics": deep_assign,
-                "cluster_pending": deep_cluster_pending,
-                "threads": deep_threads,
-                "briefings": deep_briefings,
-                "total": deep_total,
-                "stale_deep_messages": stale_deep_messages,
-            },
-            "stale_deep_messages": stale_deep_messages,
-        }
+        if self.counts_ttl_s > 0.0:
+            with self._state_lock:
+                if self._counts_cache_gen == start_gen:
+                    self._cached_counts = copy.deepcopy(counts)
+                    self._cached_counts_ts = now
+                    self._cached_counts_cfg = cfg
+        return counts
 
     def evaluate_deep_gates(
         self,
@@ -679,6 +541,7 @@ class EnrichmentManager:
             "elapsed_s": round(time.monotonic() - t0, 2),
         }
         with self._state_lock:
+            self._invalidate_counts_cache_locked()
             self._last_fast_result = res
             self._last_run = res
         return res
@@ -816,6 +679,7 @@ class EnrichmentManager:
         with self._state_lock:
             if not yielded and not cancelled:
                 self._burst_pending = False
+            self._invalidate_counts_cache_locked()
             self._last_deep_result = res
             self._last_run = res
         return res
@@ -868,6 +732,7 @@ class EnrichmentManager:
             return res
         finally:
             with self._state_lock:
+                self._invalidate_counts_cache_locked()
                 self._running = False
                 self._active_tier = None
 

@@ -30,11 +30,15 @@ from wa_vault.enrich import (
     THREAD_TASKS,
     chat_profile_source_sig,
     connect_enrich,
+    count_pending_enrichment,
     init_enrich_db,
     pending_blobs,
     pending_profile_chats,
     run_jsonl_adapter,
+    thread_window_source_sig,
     upsert_chat_profile,
+    upsert_thread_enrichment,
+    window_key_for_ts,
 )
 from wa_vault.enrich_manager import (
     DEEP_BURST_MSG_THRESHOLD,
@@ -1050,6 +1054,154 @@ class TestEnrichmentManager(unittest.TestCase):
                     self.assertFalse(g_busy["allowed"])
                     self.assertEqual(g_busy["blocking"], ["app_idle"])
                     self.assertEqual(g_busy["pending_check"], "skipped_cheap_gate")
+
+    def test_count_pending_enrichment_sql_only_and_cache_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / "vault"
+            odir = root / "overlay"
+            base_ts = 1_760_000_000.0
+            info = _make_synthetic_vault(vdir, msg_count=12, base_ts=base_ts, with_media=True)
+            cj = info["chat_jid"]
+            wkey = window_key_for_ts(info["latest_ts"], window="month")
+
+            # Add an overlay DB with 1 overlapping message + 1 brand-new message in a gated noise chat.
+            init_vault_db(odir)
+            noise_cj = "2000002@s.whatsapp.net"
+            oconn = connect_vault(odir)
+            try:
+                oconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, message_count, last_post_ts) VALUES (?, 'Noise', 'dm', 1, ?)",
+                    (noise_cj, base_ts + 50),
+                )
+                oconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, sender_jid, is_from_me, msg_type, text) VALUES (?, 'STZ-0001', ?, ?, 0, 0, 'dup')",
+                    (cj, base_ts + 1, cj),
+                )
+                oconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, sender_jid, is_from_me, msg_type, text) VALUES (?, 'NOISE-1', ?, ?, 0, 0, 'promo')",
+                    (noise_cj, base_ts + 50, noise_cj),
+                )
+                oconn.commit()
+            finally:
+                oconn.close()
+
+            # Seed enrich.sqlite: mark noise_cj as 'noise' for Deep and add Deep thread/profile rows for cj.
+            init_enrich_db(vdir)
+            econn = connect_enrich(vdir)
+            try:
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": noise_cj,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "broadcast_info",
+                        "relevance": "noise",
+                        "summary": "Noise chat",
+                        "entities": [],
+                        "data_json": {"structural_stats": {"total_messages": 1}, "annot_updated_at": ""},
+                        "source_max_ts": base_ts + 50,
+                        "source_sig": chat_profile_source_sig(1, base_ts + 50, 0, ""),
+                    },
+                )
+                for task in THREAD_TASKS:
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": cj,
+                            "window_key": wkey,
+                            "task": task,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "text": "ok",
+                            "source_max_ts": info["latest_ts"],
+                            "source_sig": thread_window_source_sig(11, info["latest_ts"], 0, ""),
+                        },
+                    )
+                econn.commit()
+            finally:
+                econn.close()
+
+            with mock.patch("wa_vault.enrich.pending_thread_windows", side_effect=AssertionError("must not pack threads")), mock.patch(
+                "wa_vault.enrich.pending_profile_chats", side_effect=AssertionError("must not pack profiles")
+            ), mock.patch(
+                "wa_vault.enrich.pending_assign_topics", side_effect=AssertionError("must not call pending_assign_topics")
+            ), mock.patch(
+                "wa_vault.enrich.pending_topic_briefings", side_effect=AssertionError("must not call pending_topic_briefings")
+            ), mock.patch(
+                "wa_vault.enrich.pending_blobs", side_effect=AssertionError("must not call pending_blobs")
+            ):
+                counts = count_pending_enrichment(
+                    vdir,
+                    overlay_dir=odir,
+                    fast_vlm_enabled=True,
+                    fast_vlm_min_ts=info["latest_ts"] - 86400.0,
+                    fast_vlm_max_blobs=10,
+                    vlm_backfill_enabled=True,
+                )
+
+            # 2 image blobs total; only new_sha is within recent 1-day VLM window.
+            self.assertEqual(counts["fast"]["vision"], 2)
+            self.assertEqual(counts["fast"]["vlm"], 1)
+            self.assertEqual(counts["deep"]["vlm_recent"], 1)
+            self.assertEqual(counts["deep"]["vlm_backfill"], 2)
+            # Fast profiles: both cj and noise_cj lack THREAD_ENGINE_ID profile. Deep: only cj lacks DEFAULT_LLM_ENGINE.
+            self.assertEqual(counts["fast"]["profiles"], 2)
+            self.assertEqual(counts["deep"]["profiles"], 1)
+            self.assertEqual(counts["stale_deep_messages"], 12)
+            # Zero Deep clusters -> assign_topics must be 0.
+            self.assertEqual(counts["fast"]["assign_topics"], 0)
+            self.assertEqual(counts["deep"]["assign_topics"], 0)
+            self.assertEqual(counts["deep"]["cluster_pending"], 0)
+            # cj has 2 windows (old_sha -10d and main base_ts) for fast (6), noise_cj gated out;
+            # deep has cj/wkey already done, leaving only old_sha window (3).
+            old_wkey = window_key_for_ts(base_ts - 10 * 86400.0, window="month")
+            expected_cj_windows = 1 if old_wkey == wkey else 2
+            self.assertEqual(counts["fast"]["threads"], expected_cj_windows * len(THREAD_TASKS))
+            expected_deep_threads = 0 if old_wkey == wkey else len(THREAD_TASKS)
+            self.assertEqual(counts["deep"]["threads"], expected_deep_threads)
+
+            # Verify TTL cache and invalidation via notify_vault_changed() and run_tier().
+            now = info["latest_ts"] + 10.0
+            calls = {"n": 0}
+
+            def counting_fn(*args, **kwargs):
+                calls["n"] += 1
+                return count_pending_enrichment(*args, **kwargs)
+
+            mgr = EnrichmentManager(
+                vdir,
+                overlay_dir=odir,
+                settings=AppSettings(None),
+                mlx_lock=MlxResourceLock(root / "mlx.lock"),
+                probe=self._healthy_probe(),
+                counts_ttl_s=10.0,
+                clock=lambda: now,
+                enrich_fns={
+                    "count_pending_enrichment": counting_fn,
+                    "run_enrich": lambda *a, **k: {"ok": True},
+                    "run_profile_chats": lambda *a, **k: {"ok": True},
+                    "run_assign_topics": lambda *a, **k: {"ok": True},
+                    "run_topic_clustering": lambda *a, **k: {"ok": True},
+                    "run_thread_enrich": lambda *a, **k: {"ok": True},
+                    "run_topic_briefings": lambda *a, **k: {"ok": True},
+                },
+                scheduler_enabled=False,
+            )
+            mgr.pending_counts()
+            mgr.pending_counts()
+            self.assertEqual(calls["n"], 1)
+            now += 5.0
+            mgr.pending_counts()
+            self.assertEqual(calls["n"], 1)
+            mgr.notify_vault_changed("manual")
+            mgr.pending_counts()
+            self.assertEqual(calls["n"], 2)
+            mgr.run_tier("fast")
+            mgr.pending_counts()
+            self.assertEqual(calls["n"], 3)
+            now += 11.0
+            mgr.pending_counts()
+            self.assertEqual(calls["n"], 4)
 
 
 class TestHooksHttpAndCli(unittest.TestCase):
