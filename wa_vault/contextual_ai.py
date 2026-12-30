@@ -27,6 +27,7 @@ from wa_vault.enrich import (
     list_user_annotations,
     run_jsonl_adapter,
 )
+from wa_vault.face_sync import get_faces_for_shas
 from wa_vault.layered import LayeredVaultReader
 from wa_vault.mlx_lock import MlxResourceLock, get_mlx_lock
 from wa_vault.settings import AppSettings, is_loopback_url
@@ -164,6 +165,16 @@ def _lookup_messages_for_sha(
     return rows
 
 
+def _matched_people_names(faces: list[dict[str, Any]]) -> list[str]:
+    return sorted(
+        {
+            str(f.get("display_name") or "").strip()
+            for f in faces
+            if str(f.get("display_name") or "").strip()
+        }
+    )
+
+
 def _format_messages_lines(
     reader: LayeredVaultReader,
     chat_jid: str,
@@ -171,8 +182,12 @@ def _format_messages_lines(
     enrich_by_sha: dict[str, dict[str, list[dict[str, Any]]]],
     *,
     target_stanza: str | None = None,
+    faces_by_sha: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[str]:
     resolver = reader.identity_resolver()
+    if faces_by_sha is None:
+        row_shas = [str(r.get("media_sha256") or "").strip() for r in rows if r.get("media_sha256")]
+        faces_by_sha = get_faces_for_shas(reader.vault_dir, row_shas) if row_shas else {}
     lines: list[str] = []
     for r in rows:
         stz = str(r.get("stanza_id") or "")
@@ -195,13 +210,17 @@ def _format_messages_lines(
         if fname:
             parts.append(f"File: {fname}")
         sha = str(r.get("media_sha256") or "").strip()
-        if sha and sha in enrich_by_sha:
-            for task_name in ("ocr", "transcript", "describe", "action", "labels"):
-                entries = enrich_by_sha[sha].get(task_name) or []
-                if entries:
-                    etext = str(entries[0].get("text") or "").strip()
-                    if etext:
-                        parts.append(f"{task_name.upper()}: {etext[:400]}")
+        if sha:
+            if sha in enrich_by_sha:
+                for task_name in ("ocr", "transcript", "describe", "action", "labels"):
+                    entries = enrich_by_sha[sha].get(task_name) or []
+                    if entries:
+                        etext = str(entries[0].get("text") or "").strip()
+                        if etext:
+                            parts.append(f"{task_name.upper()}: {etext[:400]}")
+            people_names = _matched_people_names(faces_by_sha.get(sha) or [])
+            if people_names:
+                parts.append(f"PEOPLE: {', '.join(people_names)}")
         body = " | ".join(parts) if parts else f"[msg_type={r.get('msg_type')}]"
         marker = " [TARGET]" if target_stanza and stz == target_stanza else ""
         lines.append(f"[{stz}]{marker} {_fmt_ts(r.get('sent_ts'))} {sender}: {body}")
@@ -416,10 +435,16 @@ def resolve_target_context(
 
     elif tt == "media":
         resolved_sha = resolved_sha or tk
-        blob_hit = reader.find_media_blob(resolved_sha)
-        enrich_map = reader.get_enrichments_for_shas([resolved_sha])
-        sha_enrich = enrich_map.get(resolved_sha, {})
-        msg_hits = _lookup_messages_for_sha(reader, resolved_sha, resolved_chat)
+        media_shas = [s.strip() for s in resolved_sha.split(",") if s.strip()] or [resolved_sha]
+        primary_sha = media_shas[0]
+        blob_hit = reader.find_media_blob(primary_sha)
+        enrich_map = reader.get_enrichments_for_shas(media_shas)
+        sha_enrich = enrich_map.get(primary_sha, {})
+        faces_map = get_faces_for_shas(reader.vault_dir, media_shas)
+        sha_faces = faces_map.get(primary_sha, [])
+        all_faces = [f for s in media_shas for f in (faces_map.get(s) or [])]
+        people_names = _matched_people_names(all_faces)
+        msg_hits = _lookup_messages_for_sha(reader, primary_sha, resolved_chat)
         if msg_hits:
             if not resolved_chat:
                 resolved_chat = str(msg_hits[0]["chat_jid"])
@@ -428,21 +453,26 @@ def resolve_target_context(
         blob_info = blob_hit[0] if blob_hit else None
         fname = (msg_hits[0].get("media_filename") if msg_hits else None) or ""
         mime = (blob_info or {}).get("mime") or (msg_hits[0].get("media_mime") if msg_hits else "") or ""
-        label = f"Media: {fname or mime or resolved_sha[:12]}"
+        label = f"Media: {fname or mime or primary_sha[:12]}"
         structured_item = {
-            "sha256": resolved_sha,
+            "sha256": primary_sha,
             "blob": blob_info,
             "enrichments": sha_enrich,
+            "faces": sha_faces,
+            "people": people_names,
             "messages": msg_hits,
         }
         context_lines.append(f"Media SHA256: {resolved_sha} (mime={mime or 'unknown'})")
         if fname:
             context_lines.append(f"Filename: {fname}")
-        for task_name, entries in sha_enrich.items():
-            for entry in entries[:1]:
-                etext = str(entry.get("text") or "").strip()
-                if etext:
-                    context_lines.append(f"Enrichment [{task_name}/{entry.get('engine')}]: {etext}")
+        if people_names:
+            context_lines.append(f"PEOPLE: {', '.join(people_names)}")
+        for s in media_shas:
+            for task_name, entries in (enrich_map.get(s) or {}).items():
+                for entry in entries[:1]:
+                    etext = str(entry.get("text") or "").strip()
+                    if etext:
+                        context_lines.append(f"Enrichment [{task_name}/{entry.get('engine')}]: {etext}")
         if resolved_chat and resolved_stanza:
             rows, surr_enrich = _pull_surrounding_messages(
                 reader, resolved_chat, resolved_stanza, radius=2

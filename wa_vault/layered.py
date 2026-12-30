@@ -1102,12 +1102,14 @@ class LayeredVaultReader:
         tab: str,
         limit: int,
         offset: int,
+        *,
+        person_uuid: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         if tab == "media":
-            where = f"m.msg_type IN (1, 2, 11) AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL)"
+            where = "m.msg_type IN (1, 2, 11) AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL)"
             cols = "m.stanza_id, m.msg_type, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me, m.caption, m.media_sha256, m.media_mime, m.media_size, m.media_duration_s"
         elif tab == "docs":
-            where = f"m.msg_type = 8 AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL)"
+            where = "m.msg_type = 8 AND (m.media_sha256 IS NOT NULL OR m.media_rel_path IS NOT NULL)"
             cols = "m.stanza_id, m.msg_type, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me, m.caption, m.media_filename, m.media_sha256, m.media_mime, m.media_size"
         else:
             where = (
@@ -1116,50 +1118,197 @@ class LayeredVaultReader:
             )
             cols = "m.stanza_id, m.sent_ts, m.sender_jid, m.sender_name, m.is_from_me, m.link_title, m.link_summary, m.text, m.caption"
 
+        puuid = (person_uuid or "").strip()
+        sha_chunks: list[list[str] | None] = [None]
+        if puuid:
+            from wa_vault.face_sync import get_person_matched_shas
+
+            matched_shas = sorted(get_person_matched_shas(self.vault_dir, puuid).keys())
+            if not matched_shas:
+                return [], 0
+            sha_chunks = [matched_shas[i : i + 500] for i in range(0, len(matched_shas), 500)]
+
         total = 0
         items: list[dict[str, Any]] = []
         fetch_n = offset + limit
 
-        if self.has_main:
-            assert self.main_conn is not None
-            total += int(
-                self.main_conn.execute(
-                    f"SELECT COUNT(*) FROM messages m WHERE m.chat_jid = ? AND {where}",
-                    (chat_jid,),
-                ).fetchone()[0]
-                or 0
-            )
-            items.extend(
-                dict(r)
-                for r in self.main_conn.execute(
-                    f"SELECT m.id AS id, {cols} FROM messages m WHERE m.chat_jid = ? AND {where} "
-                    f"ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
-                    (chat_jid, fetch_n),
-                ).fetchall()
-            )
-        if self.has_live:
-            conn_l = self.main_conn if self.has_main else self.overlay_conn
-            assert conn_l is not None
-            tbl = "live.messages" if self.has_main else "messages"
-            not_dup = f" AND {self._not_in_main_sql('m')}" if self.has_main else ""
-            total += int(
-                conn_l.execute(
-                    f"SELECT COUNT(*) FROM {tbl} m WHERE m.chat_jid = ? AND {where}{not_dup}",
-                    (chat_jid,),
-                ).fetchone()[0]
-                or 0
-            )
-            items.extend(
-                dict(r)
-                for r in conn_l.execute(
-                    f"SELECT -m.id AS id, {cols} FROM {tbl} m WHERE m.chat_jid = ? AND {where}{not_dup} "
-                    f"ORDER BY m.sent_ts DESC, m.id ASC LIMIT ?",
-                    (chat_jid, fetch_n),
-                ).fetchall()
-            )
+        for chunk in sha_chunks:
+            chunk_where = where
+            chunk_params: tuple[Any, ...] = (chat_jid,)
+            if chunk is not None:
+                ph = ",".join("?" for _ in chunk)
+                chunk_where = f"{where} AND m.media_sha256 IN ({ph})"
+                chunk_params = (chat_jid, *chunk)
+
+            if self.has_main:
+                assert self.main_conn is not None
+                total += int(
+                    self.main_conn.execute(
+                        f"SELECT COUNT(*) FROM messages m WHERE m.chat_jid = ? AND {chunk_where}",
+                        chunk_params,
+                    ).fetchone()[0]
+                    or 0
+                )
+                items.extend(
+                    dict(r)
+                    for r in self.main_conn.execute(
+                        f"SELECT m.id AS id, {cols} FROM messages m WHERE m.chat_jid = ? AND {chunk_where} "
+                        f"ORDER BY m.sent_ts DESC, m.id DESC LIMIT ?",
+                        (*chunk_params, fetch_n),
+                    ).fetchall()
+                )
+            if self.has_live:
+                conn_l = self.main_conn if self.has_main else self.overlay_conn
+                assert conn_l is not None
+                tbl = "live.messages" if self.has_main else "messages"
+                not_dup = f" AND {self._not_in_main_sql('m')}" if self.has_main else ""
+                total += int(
+                    conn_l.execute(
+                        f"SELECT COUNT(*) FROM {tbl} m WHERE m.chat_jid = ? AND {chunk_where}{not_dup}",
+                        chunk_params,
+                    ).fetchone()[0]
+                    or 0
+                )
+                items.extend(
+                    dict(r)
+                    for r in conn_l.execute(
+                        f"SELECT -m.id AS id, {cols} FROM {tbl} m WHERE m.chat_jid = ? AND {chunk_where}{not_dup} "
+                        f"ORDER BY m.sent_ts DESC, m.id ASC LIMIT ?",
+                        (*chunk_params, fetch_n),
+                    ).fetchall()
+                )
 
         items.sort(key=_sort_key_desc, reverse=True)
         return items[offset : offset + limit], total
+
+    def get_person_media(
+        self,
+        person_uuid: str,
+        *,
+        chat_jid: str | None = None,
+        offset: int = 0,
+        limit: int = 60,
+        visible_sql_fn: Callable[[str], str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return paginated vault photos matched to person_uuid across archive + live overlay."""
+        from wa_vault.face_sync import get_person_matched_shas, get_synced_person
+
+        person = get_synced_person(self.vault_dir, person_uuid)
+        if person is None:
+            return None
+
+        eff_offset = max(0, int(offset))
+        eff_limit = max(1, int(limit))
+        matched = get_person_matched_shas(self.vault_dir, person["person_uuid"])
+        if not matched:
+            return {
+                "person": person,
+                "total": 0,
+                "offset": eff_offset,
+                "limit": eff_limit,
+                "items": [],
+            }
+
+        shas = sorted(matched.keys())
+        eff_chat = (chat_jid or "").strip() or None
+        vis_clause = f" AND {visible_sql_fn('m')}" if visible_sql_fn is not None else ""
+        chat_clause = " AND m.chat_jid = ?" if eff_chat else ""
+
+        candidates: list[dict[str, Any]] = []
+        for idx in range(0, len(shas), 500):
+            chunk = shas[idx : idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            params: list[Any] = list(chunk)
+            if eff_chat:
+                params.append(eff_chat)
+
+            if self.has_main:
+                assert self.main_conn is not None
+                candidates.extend(
+                    dict(r)
+                    for r in self.main_conn.execute(
+                        f"""
+                        SELECT
+                            m.id AS id,
+                            m.media_sha256 AS sha256,
+                            m.chat_jid,
+                            m.stanza_id,
+                            m.sent_ts,
+                            COALESCE(NULLIF(m.media_mime, ''), b.mime, '') AS mime,
+                            m.caption
+                        FROM messages m
+                        LEFT JOIN media_blobs b ON b.sha256 = m.media_sha256
+                        WHERE m.media_sha256 IN ({ph}){chat_clause}{vis_clause}
+                        """,
+                        params,
+                    ).fetchall()
+                )
+            if self.has_live:
+                conn_l = self.main_conn if self.has_main else self.overlay_conn
+                assert conn_l is not None
+                tbl = "live.messages" if self.has_main else "messages"
+                blob_tbl = "live.media_blobs" if self.has_main else "media_blobs"
+                not_dup = f" AND {self._not_in_main_sql('m')}" if self.has_main else ""
+                candidates.extend(
+                    dict(r)
+                    for r in conn_l.execute(
+                        f"""
+                        SELECT
+                            -m.id AS id,
+                            m.media_sha256 AS sha256,
+                            m.chat_jid,
+                            m.stanza_id,
+                            m.sent_ts,
+                            COALESCE(NULLIF(m.media_mime, ''), b.mime, '') AS mime,
+                            m.caption
+                        FROM {tbl} m
+                        LEFT JOIN {blob_tbl} b ON b.sha256 = m.media_sha256
+                        WHERE m.media_sha256 IN ({ph}){chat_clause}{vis_clause}{not_dup}
+                        """,
+                        params,
+                    ).fetchall()
+                )
+
+        candidates.sort(key=_sort_key_desc, reverse=True)
+        deduped: list[dict[str, Any]] = []
+        seen_shas: set[str] = set()
+        for row in candidates:
+            sha = str(row.get("sha256") or "")
+            if not sha or sha in seen_shas:
+                continue
+            seen_shas.add(sha)
+            deduped.append(row)
+
+        total = len(deduped)
+        page = deduped[eff_offset : eff_offset + eff_limit]
+        chat_names = self._lookup_chat_names(str(r["chat_jid"]) for r in page)
+        items: list[dict[str, Any]] = []
+        for row in page:
+            sha = str(row["sha256"])
+            cjid = str(row["chat_jid"])
+            meta = matched.get(sha) or {}
+            sent_ts = row.get("sent_ts")
+            items.append(
+                {
+                    "sha256": sha,
+                    "chat_jid": cjid,
+                    "chat_name": chat_names.get(cjid) or cjid,
+                    "stanza_id": str(row.get("stanza_id") or ""),
+                    "sent_ts": sent_ts,
+                    "ts": sent_ts,
+                    "mime": str(row.get("mime") or ""),
+                    "caption": row.get("caption"),
+                    "score": meta.get("score"),
+                    "box": meta.get("box"),
+                }
+            )
+        return {
+            "person": person,
+            "total": total,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "items": items,
+        }
 
     def get_chat_starred(
         self,
@@ -1231,10 +1380,56 @@ class LayeredVaultReader:
         fts_q: str,
         limit: int,
         visible_sql_fn: Callable[[str], str],
+        *,
+        raw_query: str | None = None,
     ) -> list[dict[str, Any]]:
         vis_m = visible_sql_fn("m")
         seen: set[tuple[str, str]] = set()
         results: list[dict[str, Any]] = []
+
+        def _append_sha_hits(
+            conn: sqlite3.Connection,
+            shas: list[str],
+            *,
+            negate: bool,
+            annotate_fn: Callable[[dict[str, Any]], None],
+        ) -> None:
+            id_expr = "-m.id AS id" if negate else "m.id AS id"
+            for idx in range(0, len(shas), 500):
+                chunk = shas[idx : idx + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"""
+                    SELECT
+                        {id_expr},
+                        m.chat_jid,
+                        c.display_name AS chat_name,
+                        c.chat_type AS chat_type,
+                        m.stanza_id,
+                        m.sent_ts,
+                        m.sender_jid,
+                        m.sender_name,
+                        m.is_from_me,
+                        m.text,
+                        m.caption,
+                        m.media_filename,
+                        m.media_sha256
+                    FROM messages m
+                    JOIN chats c ON c.chat_jid = m.chat_jid
+                    WHERE m.media_sha256 IN ({placeholders})
+                      AND {vis_m}
+                    ORDER BY m.sent_ts DESC
+                    LIMIT ?
+                    """,
+                    (*chunk, limit),
+                ).fetchall():
+                    d = dict(r)
+                    key = (str(d["chat_jid"]), str(d["stanza_id"]))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    annotate_fn(d)
+                    results.append(d)
 
         if self.has_main:
             assert self.main_conn is not None
@@ -1340,53 +1535,20 @@ class LayeredVaultReader:
 
             if hit_by_sha:
                 shas = list(hit_by_sha.keys())
-                placeholders = ",".join("?" for _ in shas)
 
-                def _append_enrich_hits(conn: sqlite3.Connection, *, negate: bool) -> None:
-                    id_expr = "-m.id AS id" if negate else "m.id AS id"
-                    for r in conn.execute(
-                        f"""
-                        SELECT
-                            {id_expr},
-                            m.chat_jid,
-                            c.display_name AS chat_name,
-                            c.chat_type AS chat_type,
-                            m.stanza_id,
-                            m.sent_ts,
-                            m.sender_jid,
-                            m.sender_name,
-                            m.is_from_me,
-                            m.text,
-                            m.caption,
-                            m.media_filename,
-                            m.media_sha256
-                        FROM messages m
-                        JOIN chats c ON c.chat_jid = m.chat_jid
-                        WHERE m.media_sha256 IN ({placeholders})
-                          AND {vis_m}
-                        ORDER BY m.sent_ts DESC
-                        LIMIT ?
-                        """,
-                        (*shas, limit),
-                    ).fetchall():
-                        d = dict(r)
-                        key = (str(d["chat_jid"]), str(d["stanza_id"]))
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        meta = hit_by_sha.get(str(d.get("media_sha256") or ""), {})
-                        d["match_source"] = meta.get("task")
-                        d["match_engine"] = meta.get("engine")
-                        snip = meta.get("text") or ""
-                        d["match_snippet"] = snip[:220] + ("…" if len(snip) > 220 else "")
-                        results.append(d)
+                def _annotate_enrich(d: dict[str, Any]) -> None:
+                    meta = hit_by_sha.get(str(d.get("media_sha256") or ""), {})
+                    d["match_source"] = meta.get("task")
+                    d["match_engine"] = meta.get("engine")
+                    snip = meta.get("text") or ""
+                    d["match_snippet"] = snip[:220] + ("…" if len(snip) > 220 else "")
 
                 if self.has_main:
                     assert self.main_conn is not None
-                    _append_enrich_hits(self.main_conn, negate=False)
+                    _append_sha_hits(self.main_conn, shas, negate=False, annotate_fn=_annotate_enrich)
                 if self.has_live:
                     assert self.overlay_conn is not None
-                    _append_enrich_hits(self.overlay_conn, negate=True)
+                    _append_sha_hits(self.overlay_conn, shas, negate=True, annotate_fn=_annotate_enrich)
 
             if self._has_thread_enrich():
                 thread_task_rank = {t: idx for idx, t in enumerate(THREAD_TASKS)}
@@ -1465,6 +1627,29 @@ class LayeredVaultReader:
                                 "window_key": h["window_key"],
                             }
                         )
+
+        person_query = raw_query if raw_query is not None else " ".join(
+            t.strip('"').replace('""', '"') for t in str(fts_q or "").split()
+        )
+        if person_query.strip():
+            from wa_vault.face_sync import DEFAULT_FACE_ENGINE, find_shas_by_person_query
+
+            face_hits = find_shas_by_person_query(self.vault_dir, person_query)
+            if face_hits:
+                face_shas = sorted(face_hits.keys())
+
+                def _annotate_face(d: dict[str, Any]) -> None:
+                    names = face_hits.get(str(d.get("media_sha256") or ""), [])
+                    d["match_source"] = "faces"
+                    d["match_engine"] = DEFAULT_FACE_ENGINE
+                    d["match_snippet"] = "Person: " + ", ".join(names)
+
+                if self.has_main:
+                    assert self.main_conn is not None
+                    _append_sha_hits(self.main_conn, face_shas, negate=False, annotate_fn=_annotate_face)
+                if self.has_live:
+                    assert self.overlay_conn is not None
+                    _append_sha_hits(self.overlay_conn, face_shas, negate=True, annotate_fn=_annotate_face)
 
         results.sort(key=_sort_key_desc, reverse=True)
         return results[:limit]

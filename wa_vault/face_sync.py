@@ -962,6 +962,288 @@ def get_face_stats(
     return stats
 
 
+def _open_face_enrich_ro(vault_dir: Path) -> sqlite3.Connection | None:
+    """Open enrich.sqlite read-only if it exists and has the face tables."""
+    if not has_enrich_db(vault_dir):
+        return None
+    try:
+        ensure_enrich_migrated(vault_dir)
+    except sqlite3.OperationalError:
+        pass
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('photos_people', 'media_faces', 'media_face_matches')"
+        ).fetchone()[0]
+        if int(cnt or 0) < 3:
+            conn.close()
+            return None
+    except sqlite3.Error:
+        conn.close()
+        return None
+    return conn
+
+
+def _person_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "person_uuid": str(row["person_uuid"]),
+        "display_name": str(row["display_name"]),
+        "full_name": str(row["full_name"] or ""),
+        "person_uri": str(row["person_uri"] or ""),
+        "sample_count": int(row["sample_count"] or 0),
+        "matched_photo_count": int(row["matched_photo_count"] or 0),
+        "synced_at": str(row["synced_at"] or ""),
+    }
+
+
+def list_synced_people(
+    vault_dir: Path,
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> list[dict[str, Any]]:
+    """List synced Apple Photos people with matched photo counts from photos_people (SSOT)."""
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                p.person_uuid,
+                p.display_name,
+                p.full_name,
+                p.person_uri,
+                p.sample_count,
+                COUNT(DISTINCT m.sha256) AS matched_photo_count,
+                p.synced_at
+            FROM photos_people p
+            LEFT JOIN media_face_matches m
+                ON m.person_uuid = p.person_uuid AND m.engine = p.engine
+            WHERE p.engine = ?
+            GROUP BY p.person_uuid
+            ORDER BY matched_photo_count DESC, LOWER(p.display_name) ASC, p.person_uuid ASC
+            """,
+            (engine,),
+        ).fetchall()
+        return [_person_row_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_synced_person(
+    vault_dir: Path,
+    person_uuid: str,
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> dict[str, Any] | None:
+    """Return a single synced Apple Photos person record by UUID, or None if not found."""
+    puuid = str(person_uuid or "").strip()
+    if not puuid:
+        return None
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            """
+            SELECT
+                p.person_uuid,
+                p.display_name,
+                p.full_name,
+                p.person_uri,
+                p.sample_count,
+                COUNT(DISTINCT m.sha256) AS matched_photo_count,
+                p.synced_at
+            FROM photos_people p
+            LEFT JOIN media_face_matches m
+                ON m.person_uuid = p.person_uuid AND m.engine = p.engine
+            WHERE p.engine = ? AND p.person_uuid = ?
+            GROUP BY p.person_uuid
+            """,
+            (engine, puuid),
+        ).fetchone()
+        return _person_row_to_dict(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def get_faces_for_shas(
+    vault_dir: Path,
+    shas: Sequence[str],
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return detected faces joined directly to photos_people for the given media SHA-256s."""
+    uniq = list(dict.fromkeys(str(s).strip() for s in shas if str(s or "").strip()))
+    if not uniq:
+        return {}
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {}
+    try:
+        for idx in range(0, len(uniq), 500):
+            chunk = uniq[idx : idx + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    f.sha256,
+                    f.face_idx,
+                    f.x,
+                    f.y,
+                    f.w,
+                    f.h,
+                    f.det_score,
+                    m.person_uuid,
+                    p.display_name,
+                    m.score,
+                    m.margin
+                FROM media_faces f
+                LEFT JOIN media_face_matches m
+                    ON m.sha256 = f.sha256 AND m.engine = f.engine AND m.face_idx = f.face_idx
+                LEFT JOIN photos_people p
+                    ON p.person_uuid = m.person_uuid AND p.engine = f.engine
+                WHERE f.engine = ? AND f.sha256 IN ({placeholders})
+                ORDER BY f.sha256, f.face_idx
+                """,
+                (engine, *chunk),
+            ).fetchall()
+            for r in rows:
+                sha = str(r["sha256"])
+                puuid = str(r["person_uuid"]) if r["person_uuid"] is not None else None
+                dname = str(r["display_name"]) if (puuid and r["display_name"] is not None) else None
+                out.setdefault(sha, []).append(
+                    {
+                        "face_idx": int(r["face_idx"]),
+                        "x": float(r["x"]),
+                        "y": float(r["y"]),
+                        "w": float(r["w"]),
+                        "h": float(r["h"]),
+                        "det_score": float(r["det_score"]),
+                        "person_uuid": puuid if dname is not None else None,
+                        "display_name": dname,
+                        "score": float(r["score"]) if (dname is not None and r["score"] is not None) else None,
+                        "margin": float(r["margin"]) if (dname is not None and r["margin"] is not None) else None,
+                    }
+                )
+        return out
+    finally:
+        conn.close()
+
+
+def get_person_matched_shas(
+    vault_dir: Path,
+    person_uuid: str,
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> dict[str, dict[str, Any]]:
+    """Return {sha256: {face_idx, score, margin, box}} for a synced person."""
+    puuid = str(person_uuid or "").strip()
+    if not puuid:
+        return {}
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return {}
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                m.sha256,
+                m.face_idx,
+                m.score,
+                m.margin,
+                f.x,
+                f.y,
+                f.w,
+                f.h
+            FROM media_face_matches m
+            JOIN photos_people p
+                ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+            LEFT JOIN media_faces f
+                ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
+            WHERE m.engine = ? AND m.person_uuid = ?
+            ORDER BY m.score DESC, m.face_idx ASC
+            """,
+            (engine, puuid),
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            sha = str(r["sha256"])
+            if sha in out:
+                continue
+            box = (
+                {
+                    "x": float(r["x"]),
+                    "y": float(r["y"]),
+                    "w": float(r["w"]),
+                    "h": float(r["h"]),
+                }
+                if r["x"] is not None
+                else None
+            )
+            out[sha] = {
+                "face_idx": int(r["face_idx"]),
+                "score": float(r["score"]),
+                "margin": float(r["margin"]),
+                "box": box,
+            }
+        return out
+    finally:
+        conn.close()
+
+
+def find_shas_by_person_query(
+    vault_dir: Path,
+    query: str,
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> dict[str, list[str]]:
+    """Match photos_people.display_name/full_name case-insensitively and return {sha256: [names]}."""
+    needle = str(query or "").strip().casefold()
+    if not needle:
+        return {}
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return {}
+    try:
+        people_rows = conn.execute(
+            "SELECT person_uuid, display_name, full_name FROM photos_people WHERE engine = ?",
+            (engine,),
+        ).fetchall()
+        matched_uuids: list[str] = []
+        for pr in people_rows:
+            dname = str(pr["display_name"] or "")
+            fname = str(pr["full_name"] or "")
+            if needle in dname.casefold() or (fname and needle in fname.casefold()):
+                matched_uuids.append(str(pr["person_uuid"]))
+        if not matched_uuids:
+            return {}
+
+        out: dict[str, set[str]] = {}
+        for idx in range(0, len(matched_uuids), 500):
+            chunk = matched_uuids[idx : idx + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT m.sha256, p.display_name
+                FROM media_face_matches m
+                JOIN photos_people p
+                    ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+                WHERE m.engine = ? AND m.person_uuid IN ({placeholders})
+                """,
+                (engine, *chunk),
+            ).fetchall()
+            for r in rows:
+                dname = str(r["display_name"] or "").strip()
+                if dname:
+                    out.setdefault(str(r["sha256"]), set()).add(dname)
+        return {sha: sorted(names) for sha, names in out.items()}
+    finally:
+        conn.close()
+
+
 def _photos_extract_script_text() -> str:
     return _adapter_file("photos_seed_extract.sh").read_text(encoding="utf-8")
 

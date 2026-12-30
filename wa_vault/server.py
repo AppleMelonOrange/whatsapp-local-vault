@@ -42,7 +42,7 @@ from wa_vault.enrich import (
     update_user_annotation,
 )
 from wa_vault.enrich_manager import ENRICH_TIERS, EnrichmentManager
-from wa_vault.face_sync import FaceSyncManager
+from wa_vault.face_sync import FaceSyncManager, get_faces_for_shas, list_synced_people
 from wa_vault.mlx_lock import get_mlx_lock
 from wa_vault.identity import (
     IdentityResolver,
@@ -847,6 +847,14 @@ def _make_handler(app: VaultApp):
                 return self._handle_enrich_status(qs)
             if path == "/api/faces/status":
                 return self._handle_faces_status(qs)
+            if path == "/api/people":
+                return self._handle_people_list(qs)
+            if path.startswith("/api/people/") and path.endswith("/media"):
+                puuid = unquote(path[len("/api/people/") : -len("/media")]).strip("/")
+                return self._handle_person_media(puuid, qs)
+            if path.startswith("/api/media/") and path.endswith("/faces"):
+                sha = unquote(path[len("/api/media/") : -len("/faces")]).strip("/")
+                return self._handle_media_faces(sha, qs)
             if path == "/api/enrichments/receipts":
                 return self._handle_enrichments_receipts(qs)
             if path == "/api/enrichments/actions":
@@ -2091,11 +2099,14 @@ def _make_handler(app: VaultApp):
                 return self._send_json({"error": f"Invalid tab: {tab}"}, 400)
             limit = min(500, max(1, int(qs.get("limit", ["120"])[0])))
             offset = max(0, int(qs.get("offset", ["0"])[0]))
+            person_uuid = (qs.get("person_uuid", [""])[0] or "").strip() or None
 
             with LayeredVaultReader(vdir, odir) as reader:
                 if not reader.get_chat(chat_jid):
                     return self._send_json({"error": "Chat not found."}, 404)
-                items, total = reader.get_chat_media(chat_jid, tab, limit, offset)
+                items, total = reader.get_chat_media(
+                    chat_jid, tab, limit, offset, person_uuid=person_uuid
+                )
                 resolver = reader.identity_resolver(
                     jids=[it.get("sender_jid") for it in items],
                     chat_jids=[chat_jid],
@@ -2427,7 +2438,7 @@ def _make_handler(app: VaultApp):
             if not fts_q:
                 return self._send_json({"results": []})
             with LayeredVaultReader(vdir, odir) as reader:
-                results = reader.search(fts_q, limit, visible_message_sql)
+                results = reader.search(fts_q, limit, visible_message_sql, raw_query=raw_q)
                 search_jids: set[str] = set()
                 search_chats: set[str] = set()
                 for d in results:
@@ -3191,6 +3202,53 @@ def _make_handler(app: VaultApp):
             if mgr is None:
                 return self._send_json({"error": "No initialized vault at location."}, 404)
             self._send_json(mgr.cancel())
+
+        def _handle_people_list(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"people": []})
+            self._send_json({"people": list_synced_people(vdir)})
+
+        def _handle_person_media(self, person_uuid: str, qs: dict[str, list[str]]) -> None:
+            if not person_uuid:
+                return self._send_json({"error": "Person not found."}, 404)
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            offset = max(0, int(qs.get("offset", ["0"])[0]))
+            limit = min(500, max(1, int(qs.get("limit", ["60"])[0])))
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.get_person_media(
+                    person_uuid,
+                    chat_jid=chat_jid,
+                    offset=offset,
+                    limit=limit,
+                    visible_sql_fn=visible_message_sql,
+                )
+            if payload is None:
+                return self._send_json({"error": "Person not found."}, 404)
+            payload["has_more"] = (payload["offset"] + len(payload["items"])) < payload["total"]
+            self._send_json(payload)
+
+        def _handle_media_faces(self, sha256: str, qs: dict[str, list[str]]) -> None:
+            sha_norm = (sha256 or "").strip().lower()
+            if not _SHA256_RE.match(sha_norm):
+                return self._send_json({"error": "Invalid media hash"}, 400)
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            faces = get_faces_for_shas(vdir, [sha_norm]).get(sha_norm, [])
+            self._send_json({"sha256": sha_norm, "faces": faces})
 
         def _handle_calendar_event_ics(self, qs: dict[str, list[str]]) -> None:
             title = (qs.get("title", [""])[0] or "").strip()

@@ -12,7 +12,10 @@
     { key: "actions", badge: "Actions", label: "Actions" },
     { key: "receipt", badge: "Receipt", label: "Receipt" },
   ];
-  const ENRICH_BADGE_BY_TASK = Object.fromEntries(ENRICH_TASK_META.map((t) => [t.key, t.badge]));
+  const ENRICH_BADGE_BY_TASK = {
+    ...Object.fromEntries(ENRICH_TASK_META.map((t) => [t.key, t.badge])),
+    faces: "Person",
+  };
 
   // Pure helper: derive WhatsApp Web & desktop/mobile app URLs.
   // Returns mode "direct" when phone digits are known, "copy_open" when only
@@ -171,6 +174,12 @@
     profilesSort: "default",
     profilesItems: [],
     profilesCounts: null,
+    infoMediaPersonUuid: "",
+    syncedPeople: [],
+    activePersonUuid: null,
+    personMediaItems: [],
+    personMediaTotal: 0,
+    personMediaHasMore: false,
     latestSnapshotDate: null,
     snapshotCount: 0,
     sourcesCache: [],
@@ -179,6 +188,7 @@
     bulkImportScope: "chats",
     bannerDismissed: false,
     lightboxStanzaId: null,
+    lightboxChatJid: null,
     lightboxItems: [],
     lightboxIndex: -1,
     messages: [],
@@ -427,6 +437,9 @@
     if (viewName === "topics") {
       loadTopicsSection();
     }
+    if (viewName === "people" && !opts.skipLoad) {
+      loadPeopleView(opts.personUuid || null);
+    }
     if (viewName === "receipts") {
       loadReceiptsView();
     }
@@ -463,6 +476,7 @@
 
   function reloadActivePanelView() {
     if (state.view === "topics") loadTopicsSection();
+    if (state.view === "people") loadPeopleView(state.activePersonUuid);
     if (state.view === "receipts") loadReceiptsView();
     if (state.view === "actions") loadActionsView();
     if (state.view === "storage") loadStorageTable();
@@ -977,7 +991,10 @@
     }
 
     state.activeChatJid = jid;
-    if (isNewChat) state.infoView = "main";
+    if (isNewChat) {
+      state.infoView = "main";
+      state.infoMediaPersonUuid = "";
+    }
     switchView("chats");
     setMobileChatOpen(true);
     $("#inchat-search").value = "";
@@ -1995,11 +2012,25 @@
     }
 
     const offset = append ? state.infoMediaItems.length : 0;
+    const activePersonFilter = tab === "media" ? (state.infoMediaPersonUuid || "") : "";
+    const personParam = activePersonFilter ? `&person_uuid=${encodeURIComponent(activePersonFilter)}` : "";
     let data;
+    let peopleList = state.syncedPeople || [];
     try {
-      data = await api(
-        `/api/chats/${encodeURIComponent(reqJid)}/media?tab=${encodeURIComponent(tab)}&offset=${offset}&limit=60`,
+      const mediaReq = api(
+        `/api/chats/${encodeURIComponent(reqJid)}/media?tab=${encodeURIComponent(tab)}&offset=${offset}&limit=60${personParam}`,
       );
+      if (tab === "media" && !append) {
+        const peopleReq = api("/api/people" + vaultQueryParam("?")).catch(() => null);
+        const [mData, pData] = await Promise.all([mediaReq, peopleReq]);
+        data = mData;
+        if (pData && Array.isArray(pData.people)) {
+          peopleList = pData.people;
+          state.syncedPeople = peopleList;
+        }
+      } else {
+        data = await mediaReq;
+      }
     } catch (err) {
       if (seq !== infoLoadSeq || state.activeChatJid !== reqJid) {
         return;
@@ -2013,6 +2044,23 @@
     state.infoMediaItems = append ? [...state.infoMediaItems, ...newItems] : newItems;
     state.infoMediaHasMore = !!data.has_more;
     const counts = data.counts || state.infoCounts || { media: 0, links: 0, docs: 0 };
+    const selectedPerson = peopleList.some((p) => p.person_uuid === state.infoMediaPersonUuid)
+      ? state.infoMediaPersonUuid
+      : "";
+    if (tab === "media" && state.infoMediaPersonUuid && !selectedPerson) {
+      state.infoMediaPersonUuid = "";
+    }
+    const personFilterOptions = [
+      `<option value="">All people</option>`,
+      ...peopleList.map(
+        (p) => `<option value="${escapeHtml(p.person_uuid)}"${p.person_uuid === selectedPerson ? " selected" : ""}>${escapeHtml(p.display_name)} (${Number(p.matched_photo_count || 0).toLocaleString()})</option>`,
+      ),
+    ].join("");
+    const personFilterHtml = tab === "media"
+      ? `<div class="info-media-filter-row${peopleList.length ? "" : " hidden"}">
+          <select id="info-media-person-filter" class="compact-select info-media-person-filter" aria-label="Filter media by person">${personFilterOptions}</select>
+        </div>`
+      : "";
 
     const tabsHtml = `
       <div class="drawer-tabs">
@@ -2020,6 +2068,7 @@
         <button class="drawer-tab ${tab === "links" ? "active" : ""}" data-tab="links">Links (${Number(counts.links || 0).toLocaleString()})</button>
         <button class="drawer-tab ${tab === "docs" ? "active" : ""}" data-tab="docs">Docs (${Number(counts.docs || 0).toLocaleString()})</button>
       </div>
+      ${personFilterHtml}
       ${tab === "media"
         ? `<div class="muted small" style="padding:6px 0 8px">Vault: ${Number(counts.media_vault ?? counts.media ?? 0).toLocaleString()} · Backup (WhatsApp): ${Number(counts.media_backup ?? counts.media ?? 0).toLocaleString()}${Number(counts.media_not_downloaded || 0) > 0 ? ` · ${Number(counts.media_not_downloaded).toLocaleString()} not downloaded` : ""}</div>`
         : (tab === "docs"
@@ -2128,6 +2177,13 @@
     body.querySelectorAll(".drawer-tab").forEach((btn) => {
       btn.addEventListener("click", () => openInfoMedia(btn.dataset.tab));
     });
+    const personFilterEl = body.querySelector("#info-media-person-filter");
+    if (personFilterEl) {
+      personFilterEl.addEventListener("change", () => {
+        state.infoMediaPersonUuid = personFilterEl.value || "";
+        openInfoMedia("media", false);
+      });
+    }
     const mediaByStanza = new Map(state.infoMediaItems.map((it) => [it.stanza_id, it]));
     const tileEls = Array.from(body.querySelectorAll("[data-tile-lightbox]"));
     const tileItems = tileEls.map((el) => {
@@ -2656,16 +2712,18 @@
   });
 
   // Lightbox
+  let lightboxFacesSeq = 0;
   function applyLightboxItem(src, caption, stanzaId, mentions = null, meta = null) {
     const imgEl = $("#lightbox-img");
     imgEl.src = src;
     $("#lightbox-caption").innerHTML = renderRichText(caption || "", mentions);
     state.lightboxStanzaId = stanzaId || null;
+    const cj = (meta && meta.chatJid) || state.activeChatJid || null;
+    state.lightboxChatJid = cj;
     $("#lightbox-jump").classList.toggle("hidden", !state.lightboxStanzaId);
 
     const aiBtn = $("#lightbox-ai-btn");
     const sha = meta && meta.sha256 ? String(meta.sha256).trim() : "";
-    const cj = (meta && meta.chatJid) || state.activeChatJid || null;
     const lbTarget = sha
       ? buildMediaAiTarget(sha, { chat_jid: cj, stanza_id: stanzaId || null, label: caption || "Media" })
       : (stanzaId && cj ? { target_type: "message", target_key: `${cj}:${stanzaId}`, label: caption || "Message", chat_jid: cj, stanza_id: stanzaId } : null);
@@ -2678,6 +2736,44 @@
       delete aiBtn.dataset.aiTarget;
       delete imgEl.dataset.aiTarget;
       aiBtn.classList.add("hidden");
+    }
+
+    const peopleEl = $("#lightbox-people");
+    const faceSeq = ++lightboxFacesSeq;
+    peopleEl.innerHTML = "";
+    peopleEl.classList.add("hidden");
+    if (sha) {
+      api(`/api/media/${encodeURIComponent(sha)}/faces${vaultQueryParam("?")}`)
+        .then((data) => {
+          if (faceSeq !== lightboxFacesSeq || $("#lightbox").classList.contains("hidden")) return;
+          const faces = Array.isArray(data?.faces) ? data.faces : [];
+          const seen = new Set();
+          const people = [];
+          for (const f of faces) {
+            const puuid = String(f.person_uuid || "").trim();
+            const dname = String(f.display_name || "").trim();
+            if (!puuid || !dname || seen.has(puuid)) continue;
+            seen.add(puuid);
+            people.push({ person_uuid: puuid, display_name: dname });
+          }
+          if (!people.length) return;
+          peopleEl.innerHTML = people
+            .map(
+              (p) =>
+                `<button type="button" class="lightbox-person-chip" data-person-uuid="${escapeHtml(p.person_uuid)}">${escapeHtml(p.display_name)}</button>`,
+            )
+            .join("");
+          peopleEl.classList.remove("hidden");
+          peopleEl.querySelectorAll("[data-person-uuid]").forEach((btn) => {
+            btn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              const puuid = btn.dataset.personUuid || "";
+              closeLightbox();
+              if (puuid) openPersonGallery(puuid);
+            });
+          });
+        })
+        .catch(() => {});
     }
   }
   function openLightbox(src, caption, stanzaId = null, items = null, index = -1, meta = null) {
@@ -2702,6 +2798,7 @@
     applyLightboxItem(item.src, item.caption, item.stanzaId, item.mentions || null, item);
   }
   function closeLightbox() {
+    lightboxFacesSeq++;
     $("#lightbox").classList.add("hidden");
     const imgEl = $("#lightbox-img");
     imgEl.src = "";
@@ -2709,7 +2806,11 @@
     const aiBtn = $("#lightbox-ai-btn");
     delete aiBtn.dataset.aiTarget;
     aiBtn.classList.add("hidden");
+    const peopleEl = $("#lightbox-people");
+    peopleEl.innerHTML = "";
+    peopleEl.classList.add("hidden");
     state.lightboxStanzaId = null;
+    state.lightboxChatJid = null;
     state.lightboxItems = [];
     state.lightboxIndex = -1;
     $("#lightbox-jump").classList.add("hidden");
@@ -2717,8 +2818,15 @@
   $("#lightbox-close").addEventListener("click", closeLightbox);
   $("#lightbox-jump").addEventListener("click", () => {
     const stanzaId = state.lightboxStanzaId;
+    const chatJid = state.lightboxChatJid;
     closeLightbox();
-    if (stanzaId) jumpToStanza(stanzaId);
+    if (!stanzaId) return;
+    if (chatJid && (state.view !== "chats" || state.activeChatJid !== chatJid)) {
+      switchView("chats");
+      openChat(chatJid, { aroundStanzaId: stanzaId });
+    } else {
+      jumpToStanza(stanzaId);
+    }
   });
   $("#lightbox").addEventListener("click", (ev) => {
     if (ev.target.id === "lightbox") closeLightbox();
@@ -6620,6 +6728,200 @@
       $$("#profiles-relevance-pills .pill").forEach((p) => p.classList.toggle("active", p === pill));
       loadProfilesView();
     });
+  });
+
+  // People Gallery View (Apple Photos SSOT)
+  let peopleLoadSeq = 0;
+  let personMediaLoadSeq = 0;
+
+  function openPersonGallery(personUuid) {
+    const puuid = String(personUuid || "").trim();
+    if (!puuid) return;
+    if (state.view !== "people") {
+      switchView("people", { personUuid: puuid });
+    } else {
+      selectPerson(puuid);
+    }
+  }
+
+  function renderPeopleList(people) {
+    const listEl = $("#people-list");
+    const galleryWrap = $("#people-gallery-wrap");
+    if (!people.length) {
+      state.activePersonUuid = null;
+      galleryWrap.classList.add("hidden");
+      listEl.innerHTML = `
+        <div class="domain-empty-state">
+          <h3>No People Synced Yet</h3>
+          <p>Sync named people from Apple Photos in <strong>AI → Sync People from Photos</strong> to browse matched WhatsApp photos here.</p>
+          <div style="margin-top:12px">
+            <button type="button" class="btn btn-primary btn-sm" data-open-ai-sync>Open AI → Sync People from Photos</button>
+          </div>
+        </div>
+      `;
+      const goBtn = listEl.querySelector("[data-open-ai-sync]");
+      if (goBtn) {
+        goBtn.addEventListener("click", () => switchView("ai"));
+      }
+      return;
+    }
+
+    listEl.innerHTML = people.map((p) => {
+      const active = p.person_uuid === state.activePersonUuid ? " active" : "";
+      const count = Number(p.matched_photo_count || 0).toLocaleString();
+      return `
+        <button type="button" class="people-chip${active}" data-person-uuid="${escapeHtml(p.person_uuid)}">
+          <span class="people-chip-name">${escapeHtml(p.display_name)}</span>
+          <span class="people-chip-count">${count}</span>
+        </button>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll("[data-person-uuid]").forEach((btn) => {
+      btn.addEventListener("click", () => selectPerson(btn.dataset.personUuid));
+    });
+  }
+
+  function selectPerson(personUuid) {
+    const puuid = String(personUuid || "").trim();
+    if (!puuid) return;
+    state.activePersonUuid = puuid;
+    $$("#people-list .people-chip").forEach((el) => {
+      el.classList.toggle("active", el.dataset.personUuid === puuid);
+    });
+    loadPersonMedia(puuid, false);
+  }
+
+  function renderPersonMediaGrid(person) {
+    const galleryWrap = $("#people-gallery-wrap");
+    const titleEl = $("#people-selected-title");
+    const countEl = $("#people-selected-count");
+    const gridEl = $("#people-media-grid");
+    const moreWrap = $("#people-load-more-wrap");
+
+    galleryWrap.classList.remove("hidden");
+    const dname = (person && person.display_name) || "Person";
+    titleEl.textContent = dname;
+    countEl.textContent = `${Number(state.personMediaTotal || 0).toLocaleString()} matched photo${state.personMediaTotal === 1 ? "" : "s"}`;
+
+    if (!state.personMediaItems.length) {
+      gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">No matched WhatsApp photos found for ${escapeHtml(dname)} yet.</div>`;
+      moreWrap.classList.add("hidden");
+      return;
+    }
+
+    const lbItems = state.personMediaItems.map((it) => ({
+      src: mediaUrlFor(it.sha256),
+      caption: it.caption || "",
+      stanzaId: it.stanza_id || null,
+      sha256: it.sha256,
+      chatJid: it.chat_jid || null,
+      mentions: null,
+    }));
+
+    gridEl.innerHTML = state.personMediaItems.map((it, idx) => {
+      const url = mediaUrlFor(it.sha256);
+      const chatName = it.chat_name || it.chat_jid || "";
+      const dateStr = fmtDate(it.sent_ts ?? it.ts);
+      const aiAttr = aiTargetAttr(
+        buildMediaAiTarget(it.sha256, {
+          chat_jid: it.chat_jid || null,
+          stanza_id: it.stanza_id || null,
+          label: it.caption || dname,
+        }),
+      );
+      return `
+        <div class="people-media-card" data-person-lb-idx="${idx}" ${aiAttr}>
+          <div class="people-media-thumb-wrap">
+            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || dname)}">
+          </div>
+          <div class="people-media-meta">
+            <span class="people-media-chat" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
+            <span class="muted small">${escapeHtml(dateStr)}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    gridEl.querySelectorAll("[data-person-lb-idx]").forEach((card) => {
+      card.addEventListener("click", () => {
+        const idx = Number(card.dataset.personLbIdx);
+        const item = lbItems[idx];
+        if (!item) return;
+        openLightbox(item.src, item.caption, item.stanzaId, lbItems, idx, item);
+      });
+    });
+
+    moreWrap.classList.toggle("hidden", !state.personMediaHasMore);
+  }
+
+  async function loadPersonMedia(personUuid, append = false) {
+    const puuid = String(personUuid || "").trim();
+    if (!puuid) return;
+    const seq = ++personMediaLoadSeq;
+    const galleryWrap = $("#people-gallery-wrap");
+    const gridEl = $("#people-media-grid");
+    const moreWrap = $("#people-load-more-wrap");
+    if (!append) {
+      state.personMediaItems = [];
+      state.personMediaTotal = 0;
+      state.personMediaHasMore = false;
+      galleryWrap.classList.remove("hidden");
+      moreWrap.classList.add("hidden");
+      gridEl.innerHTML = loadingMarkup("Loading photos…");
+    }
+
+    const offset = append ? state.personMediaItems.length : 0;
+    const params = new URLSearchParams({ offset: String(offset), limit: "60" });
+    if (state.activeLocationId) params.set("vault", state.activeLocationId);
+
+    let data;
+    try {
+      data = await api(`/api/people/${encodeURIComponent(puuid)}/media?${params}`);
+    } catch (err) {
+      if (seq !== personMediaLoadSeq || state.activePersonUuid !== puuid) return;
+      gridEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load photos: ${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== personMediaLoadSeq || state.activePersonUuid !== puuid) return;
+
+    const newItems = Array.isArray(data?.items) ? data.items : [];
+    state.personMediaItems = append ? [...state.personMediaItems, ...newItems] : newItems;
+    state.personMediaTotal = Number(data?.total || 0);
+    state.personMediaHasMore = Boolean(data?.has_more);
+    renderPersonMediaGrid(data?.person || state.syncedPeople.find((p) => p.person_uuid === puuid) || null);
+  }
+
+  async function loadPeopleView(preferredUuid = null) {
+    const seq = ++peopleLoadSeq;
+    const listEl = $("#people-list");
+    listEl.innerHTML = loadingMarkup("Loading synced people…");
+
+    let data;
+    try {
+      data = await api("/api/people" + vaultQueryParam("?"));
+    } catch (err) {
+      if (seq !== peopleLoadSeq) return;
+      $("#people-gallery-wrap").classList.add("hidden");
+      listEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load people: ${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    if (seq !== peopleLoadSeq) return;
+
+    const people = Array.isArray(data?.people) ? data.people : [];
+    state.syncedPeople = people;
+    const wanted = (preferredUuid || state.activePersonUuid || "").trim();
+    const validSelected = people.find((p) => p.person_uuid === wanted);
+    state.activePersonUuid = validSelected ? validSelected.person_uuid : (people[0]?.person_uuid || null);
+    renderPeopleList(people);
+    if (state.activePersonUuid) {
+      loadPersonMedia(state.activePersonUuid, false);
+    }
+  }
+
+  $("#people-refresh-btn").addEventListener("click", () => loadPeopleView(state.activePersonUuid));
+  $("#people-load-more-btn").addEventListener("click", () => {
+    if (state.activePersonUuid) loadPersonMedia(state.activePersonUuid, true);
   });
 
   // Contextual AI wiring (unified sheet + AI settings panel)

@@ -40,6 +40,15 @@
         </svg>
         <span class="rail-label">Topics</span>
       </button>
+      <button class="rail-btn" data-view="people" title="People (Apple Photos)">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="9" cy="8" r="3.5"/>
+          <path d="M3 19.5c0-3 2.7-5 6-5s6 2 6 5"/>
+          <circle cx="17.5" cy="9.5" r="2.5"/>
+          <path d="M16 15c2.6.2 5 1.8 5 4.5"/>
+        </svg>
+        <span class="rail-label">People</span>
+      </button>
       <button class="rail-btn" data-view="receipts" title="Receipts">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M5 3h14v18l-2.5-1.5L14 21l-2-1.5L10 21l-2.5-1.5L5 21V3z"/>
@@ -886,6 +895,34 @@
           </div>
         </div>
       </section>
+
+      <!-- PEOPLE GALLERY VIEW -->
+      <section id="view-people" class="view">
+        <div class="panel-page">
+          <header class="panel-header">
+            <div>
+              <h1>People</h1>
+              <p class="muted">Read-only Apple Photos identities matched locally across your WhatsApp photos.</p>
+            </div>
+            <div class="header-actions">
+              <button id="people-refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
+            </div>
+          </header>
+
+          <div id="people-list" class="people-chip-bar"></div>
+
+          <div id="people-gallery-wrap" class="hidden">
+            <div class="people-gallery-head">
+              <h2 id="people-selected-title" class="section-heading" style="margin:0"></h2>
+              <span id="people-selected-count" class="muted small"></span>
+            </div>
+            <div id="people-media-grid" class="people-media-grid"></div>
+            <div id="people-load-more-wrap" class="drawer-load-more hidden">
+              <button id="people-load-more-btn" type="button" class="btn btn-ghost btn-sm">Load more</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -1016,6 +1053,7 @@
     <button id="lightbox-close" class="lightbox-close" title="Close (Esc)">✕</button>
     <img id="lightbox-img" alt="">
     <div id="lightbox-caption" class="lightbox-caption"></div>
+    <div id="lightbox-people" class="lightbox-people hidden" aria-label="People in this photo"></div>
     <div class="lightbox-actions">
       <button id="lightbox-jump" class="btn btn-sm btn-ghost lightbox-jump hidden" title="Jump to message in chat">Jump to message ↗</button>
       <button type="button" id="lightbox-ai-btn" class="card-ai-btn lightbox-ai-btn hidden" title="Ask AI &amp; Notes">AI</button>
