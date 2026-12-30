@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import plistlib
 import sys
@@ -25,6 +26,7 @@ _BIND_MODE_TO_HOST = {
 AI_PROVIDERS: tuple[str, ...] = ("apple-fm-26", "mlx-local", "openai-compatible")
 DEFAULT_REMINDERS_SHORTCUT = "Add WhatsApp Reminder"
 ENRICH_AUTO_DEEP_MODES: tuple[str, ...] = ("idle_ac", "manual", "off")
+FACE_PHOTOS_SOURCE_MODES: tuple[str, ...] = ("ssh", "local")
 
 
 def default_settings_path() -> Path:
@@ -164,6 +166,51 @@ def _clamp_int(name: str, value: Any, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
 
 
+def _validate_int_range(name: str, value: Any, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not (lo <= value <= hi):
+        raise ValueError(f"{name} must be an integer between {lo} and {hi}; got {value!r}")
+    return value
+
+
+def _validate_float_range(name: str, value: Any, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number between {lo} and {hi}; got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or not (lo <= fval <= hi):
+        raise ValueError(f"{name} must be between {lo} and {hi}; got {value!r}")
+    return fval
+
+
+def _validate_face_source_mode(value: Any) -> str:
+    if not isinstance(value, str) or value not in FACE_PHOTOS_SOURCE_MODES:
+        raise ValueError(
+            f"face_photos_source_mode must be one of {FACE_PHOTOS_SOURCE_MODES}; got {value!r}"
+        )
+    return value
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_face_ssh_host(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"face_photos_ssh_host must be a string; got {type(value).__name__}")
+    if _has_control_chars(value) or any(ch.isspace() for ch in value):
+        raise ValueError("face_photos_ssh_host must not contain whitespace or control characters.")
+    if value.startswith("-"):
+        raise ValueError("face_photos_ssh_host must not start with '-'.")
+    return value
+
+
+def _validate_face_library_path(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"face_photos_library_path must be a string; got {type(value).__name__}")
+    if _has_control_chars(value):
+        raise ValueError("face_photos_library_path must not contain control characters or newlines.")
+    return value.strip()
+
+
 class AppSettings:
     """Thread-safe persistent desktop settings (bind mode, port, launch, sync, maintenance, AI)."""
 
@@ -190,6 +237,13 @@ class AppSettings:
         self.enrich_fast_vlm_lookback_days: int = 3
         self.enrich_fast_vlm_max_blobs: int = 10
         self.enrich_vlm_backfill_enabled: bool = False
+        self.face_enrich_enabled: bool = False
+        self.face_photos_source_mode: str = "ssh"
+        self.face_photos_ssh_host: str = ""
+        self.face_photos_library_path: str = ""
+        self.face_match_threshold: float = 0.42
+        self.face_match_margin: float = 0.05
+        self.face_scan_scope_days: int = 0
         self._load()
 
     def _load(self) -> None:
@@ -246,6 +300,44 @@ class AppSettings:
             self.enrich_fast_vlm_enabled = raw["enrich_fast_vlm_enabled"]
         if isinstance(raw.get("enrich_vlm_backfill_enabled"), bool):
             self.enrich_vlm_backfill_enabled = raw["enrich_vlm_backfill_enabled"]
+        if isinstance(raw.get("face_enrich_enabled"), bool):
+            self.face_enrich_enabled = raw["face_enrich_enabled"]
+        if "face_photos_source_mode" in raw:
+            try:
+                self.face_photos_source_mode = _validate_face_source_mode(raw["face_photos_source_mode"])
+            except ValueError:
+                pass
+        if "face_photos_ssh_host" in raw:
+            try:
+                self.face_photos_ssh_host = _validate_face_ssh_host(raw["face_photos_ssh_host"])
+            except ValueError:
+                pass
+        if "face_photos_library_path" in raw:
+            try:
+                self.face_photos_library_path = _validate_face_library_path(raw["face_photos_library_path"])
+            except ValueError:
+                pass
+        if "face_match_threshold" in raw:
+            try:
+                self.face_match_threshold = _validate_float_range(
+                    "face_match_threshold", raw["face_match_threshold"], 0.30, 0.70
+                )
+            except ValueError:
+                pass
+        if "face_match_margin" in raw:
+            try:
+                self.face_match_margin = _validate_float_range(
+                    "face_match_margin", raw["face_match_margin"], 0.00, 0.25
+                )
+            except ValueError:
+                pass
+        if "face_scan_scope_days" in raw:
+            try:
+                self.face_scan_scope_days = _validate_int_range(
+                    "face_scan_scope_days", raw["face_scan_scope_days"], 0, 3650
+                )
+            except ValueError:
+                pass
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -293,6 +385,13 @@ class AppSettings:
                 "enrich_fast_vlm_lookback_days": self.enrich_fast_vlm_lookback_days,
                 "enrich_fast_vlm_max_blobs": self.enrich_fast_vlm_max_blobs,
                 "enrich_vlm_backfill_enabled": self.enrich_vlm_backfill_enabled,
+                "face_enrich_enabled": self.face_enrich_enabled,
+                "face_photos_source_mode": self.face_photos_source_mode,
+                "face_photos_ssh_host": self.face_photos_ssh_host,
+                "face_photos_library_path": self.face_photos_library_path,
+                "face_match_threshold": self.face_match_threshold,
+                "face_match_margin": self.face_match_margin,
+                "face_scan_scope_days": self.face_scan_scope_days,
             }
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -326,6 +425,13 @@ class AppSettings:
         enrich_fast_vlm_lookback_days: int | None = None,
         enrich_fast_vlm_max_blobs: int | None = None,
         enrich_vlm_backfill_enabled: bool | None = None,
+        face_enrich_enabled: bool | None = None,
+        face_photos_source_mode: str | None = None,
+        face_photos_ssh_host: str | None = None,
+        face_photos_library_path: str | None = None,
+        face_match_threshold: float | None = None,
+        face_match_margin: float | None = None,
+        face_scan_scope_days: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             new_bind_mode = (
@@ -420,6 +526,41 @@ class AppSettings:
                 if enrich_vlm_backfill_enabled is not None
                 else self.enrich_vlm_backfill_enabled
             )
+            new_face_enrich_enabled = (
+                _validate_bool("face_enrich_enabled", face_enrich_enabled)
+                if face_enrich_enabled is not None
+                else self.face_enrich_enabled
+            )
+            new_face_source_mode = (
+                _validate_face_source_mode(face_photos_source_mode)
+                if face_photos_source_mode is not None
+                else self.face_photos_source_mode
+            )
+            new_face_ssh_host = (
+                _validate_face_ssh_host(face_photos_ssh_host)
+                if face_photos_ssh_host is not None
+                else self.face_photos_ssh_host
+            )
+            new_face_library_path = (
+                _validate_face_library_path(face_photos_library_path)
+                if face_photos_library_path is not None
+                else self.face_photos_library_path
+            )
+            new_face_match_threshold = (
+                _validate_float_range("face_match_threshold", face_match_threshold, 0.30, 0.70)
+                if face_match_threshold is not None
+                else self.face_match_threshold
+            )
+            new_face_match_margin = (
+                _validate_float_range("face_match_margin", face_match_margin, 0.00, 0.25)
+                if face_match_margin is not None
+                else self.face_match_margin
+            )
+            new_face_scan_scope_days = (
+                _validate_int_range("face_scan_scope_days", face_scan_scope_days, 0, 3650)
+                if face_scan_scope_days is not None
+                else self.face_scan_scope_days
+            )
 
             self.bind_mode = new_bind_mode
             self.port = new_port
@@ -441,5 +582,12 @@ class AppSettings:
             self.enrich_fast_vlm_lookback_days = new_enrich_fast_vlm_lookback_days
             self.enrich_fast_vlm_max_blobs = new_enrich_fast_vlm_max_blobs
             self.enrich_vlm_backfill_enabled = new_enrich_vlm_backfill_enabled
+            self.face_enrich_enabled = new_face_enrich_enabled
+            self.face_photos_source_mode = new_face_source_mode
+            self.face_photos_ssh_host = new_face_ssh_host
+            self.face_photos_library_path = new_face_library_path
+            self.face_match_threshold = new_face_match_threshold
+            self.face_match_margin = new_face_match_margin
+            self.face_scan_scope_days = new_face_scan_scope_days
             self._save()
             return self.to_dict()

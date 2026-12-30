@@ -566,6 +566,74 @@
             </div>
           </div>
 
+          <div id="face-sync-card" class="card desktop-sync-card">
+            <div class="row-between" style="margin-bottom:6px">
+              <div class="row-gap">
+                <h2 style="margin:0">People — Apple Photos Sync</h2>
+                <span id="face-card-badge" class="badge badge-text_only">Checking…</span>
+              </div>
+              <div class="header-actions">
+                <button id="face-test-btn" type="button" class="btn btn-sm">Test Connection</button>
+                <button id="face-scan-btn" type="button" class="btn btn-sm">Scan Vault Photos</button>
+                <button id="face-sync-btn" type="button" class="btn btn-sm btn-primary">Sync People from Photos</button>
+                <button id="face-cancel-btn" type="button" class="btn btn-sm hidden">Cancel</button>
+              </div>
+            </div>
+            <div id="face-card-meta" class="muted small">Checking local face matching status…</div>
+            <div id="face-card-breakdown" class="muted small" style="margin-top:4px"></div>
+            <div id="face-test-result" class="face-test-result hidden" role="status"></div>
+
+            <form id="face-settings-form" class="face-settings-form">
+              <div class="ctx-enrich-grid">
+                <label class="field">
+                  <span class="field-label">Apple Photos Source</span>
+                  <select id="face-source-mode" class="compact-select">
+                    <option value="ssh">Remote Mac via SSH</option>
+                    <option value="local">Local Mac</option>
+                  </select>
+                </label>
+                <label id="face-ssh-host-field" class="field">
+                  <span class="field-label">SSH Host</span>
+                  <input id="face-ssh-host" type="text" class="compact-input" placeholder="<user>@<remote-mac>.local" autocomplete="off">
+                </label>
+              </div>
+              <label class="field">
+                <span class="field-label">Apple Photos Library Path (.photoslibrary)</span>
+                <input id="face-library-path" type="text" class="compact-input" placeholder="/path/to/Photos Library.photoslibrary" autocomplete="off">
+              </label>
+              <div class="face-settings-3col">
+                <label class="field">
+                  <span class="field-label">Match Threshold (0.30–0.70)</span>
+                  <input id="face-match-threshold" type="number" min="0.30" max="0.70" step="0.01" class="compact-input">
+                </label>
+                <label class="field">
+                  <span class="field-label">Match Margin (0.00–0.25)</span>
+                  <input id="face-match-margin" type="number" min="0.00" max="0.25" step="0.01" class="compact-input">
+                </label>
+                <label class="field">
+                  <span class="field-label">Scan Scope (days, 0 = all)</span>
+                  <input id="face-scan-scope-days" type="number" min="0" max="3650" step="1" class="compact-input">
+                </label>
+              </div>
+              <div class="row-between face-settings-footer">
+                <label class="inline-check checkbox-line" style="margin-top:0">
+                  <input type="checkbox" id="face-enrich-enabled">
+                  Auto-scan new Vault photos for faces
+                </label>
+                <button id="face-settings-save-btn" type="submit" class="btn btn-sm">Save Face Settings</button>
+              </div>
+            </form>
+
+            <details class="face-setup-guide">
+              <summary class="small muted">One-Time Remote Mac Setup Guide (SSH + Full Disk Access)</summary>
+              <ol class="small muted face-setup-steps">
+                <li>Enable <strong>System Settings → General → Sharing → Remote Login (SSH)</strong> on the remote Mac holding your Apple Photos library.</li>
+                <li>Copy your SSH key from this Mac (<code>ssh-copy-id &lt;user&gt;@&lt;remote-mac&gt;.local</code>) so passwordless <code>BatchMode</code> SSH succeeds.</li>
+                <li>Grant <strong>Full Disk Access</strong> (and <strong>Removable Volumes</strong> if the library is on an external drive) to <code>/usr/libexec/sshd-keygen-wrapper</code> on the remote Mac if <em>Test Connection</em> reports permission denied.</li>
+              </ol>
+            </details>
+          </div>
+
           <div id="ai-settings-mount" class="card ai-settings-panel-card"></div>
         </div>
       </section>

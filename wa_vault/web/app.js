@@ -449,8 +449,14 @@
     if (viewName === "locations") {
       refreshLocations();
     }
+    if (viewName !== "ai") {
+      clearEnrichStatusPoll();
+      clearFaceSyncPoll();
+    }
     if (viewName === "ai") {
       loadEnrichStatus();
+      loadFaceSyncStatus();
+      loadFaceSettings();
       if (window.ContextualAI) window.ContextualAI.loadSettings();
     }
   }
@@ -463,6 +469,8 @@
     if (state.view === "sources") loadSources();
     if (state.view === "ai") {
       loadEnrichStatus();
+      loadFaceSyncStatus();
+      loadFaceSettings();
       if (window.ContextualAI) window.ContextualAI.loadSettings();
     }
   }
@@ -4087,9 +4095,312 @@
     }
   }
 
+  let faceSyncPollTimer = null;
+
+  function clearFaceSyncPoll() {
+    if (faceSyncPollTimer !== null) {
+      clearTimeout(faceSyncPollTimer);
+      faceSyncPollTimer = null;
+    }
+  }
+
+  function updateFaceSourceModeUi() {
+    const modeEl = $("#face-source-mode");
+    const hostField = $("#face-ssh-host-field");
+    const hostInput = $("#face-ssh-host");
+    if (!modeEl || !hostField) return;
+    const isSsh = (modeEl.value || "ssh") === "ssh";
+    hostField.classList.toggle("hidden", !isSsh);
+    if (hostInput) hostInput.disabled = !isSsh;
+  }
+
+  function showFaceTestMessage(kind, text) {
+    const box = $("#face-test-result");
+    if (!box) return;
+    if (!text) {
+      box.textContent = "";
+      box.className = "face-test-result hidden";
+      return;
+    }
+    box.textContent = text;
+    box.className = `face-test-result ${kind === "ok" ? "is-ok" : (kind === "err" ? "is-err" : "")}`;
+  }
+
+  function applyFaceSyncStatus(st) {
+    const badge = $("#face-card-badge");
+    const meta = $("#face-card-meta");
+    const breakdown = $("#face-card-breakdown");
+    const testBtn = $("#face-test-btn");
+    const scanBtn = $("#face-scan-btn");
+    const syncBtn = $("#face-sync-btn");
+    const cancelBtn = $("#face-cancel-btn");
+    if (!badge || !meta || !breakdown || !testBtn || !scanBtn || !syncBtn || !cancelBtn) return;
+
+    if (!st || typeof st !== "object") {
+      badge.textContent = "Inactive";
+      badge.className = "badge badge-text_only";
+      meta.textContent = "Local face matching unavailable for the current vault.";
+      breakdown.textContent = "";
+      testBtn.disabled = false;
+      scanBtn.disabled = true;
+      syncBtn.disabled = true;
+      cancelBtn.classList.add("hidden");
+      cancelBtn.disabled = true;
+      return;
+    }
+
+    const syncRunning = Boolean(st.sync_running);
+    const scanRunning = Boolean(st.scan_running);
+    const busy = syncRunning || scanRunning;
+    const stage = String(st.sync_stage || "idle");
+    const peopleCount = Number(st.people_count || 0);
+    const matchedPhotos = Number(st.matched_photos || 0);
+    const matchedFaces = Number(st.matched_faces || 0);
+    const scannedPhotos = Number(st.scanned_photos || 0);
+    const pendingPhotos = Number(st.pending_photos || 0);
+    const detectedFaces = Number(st.detected_faces || 0);
+
+    if (syncRunning) {
+      let stageText = "Syncing…";
+      if (stage === "connecting") stageText = "Connecting…";
+      else if (stage === "extracting") stageText = `Extracting ${Number(st.sync_people_total || 0)} people…`;
+      else if (stage === "embedding") stageText = `Embedding (${Number(st.sync_crops_embedded || 0)}/${Number(st.sync_crops_seen || 0)})…`;
+      else if (stage === "matching") stageText = "Matching…";
+      badge.textContent = stageText;
+      badge.className = "badge badge-needs_import";
+    } else if (scanRunning) {
+      badge.textContent = "Scanning Vault…";
+      badge.className = "badge badge-needs_import";
+    } else if (!st.model_ready) {
+      badge.textContent = "Models Missing";
+      badge.className = "badge badge-fast-pending";
+    } else if (peopleCount > 0) {
+      badge.textContent = `${peopleCount.toLocaleString()} people`;
+      badge.className = "badge badge-loc-online";
+    } else {
+      badge.textContent = "Not Synced";
+      badge.className = "badge badge-text_only";
+    }
+
+    const metaParts = [];
+    if (!st.model_ready) {
+      metaParts.push("Face ONNX weights missing (run: python3 -m wa_vault.face_sync --download-models)");
+    } else if (st.last_synced_at) {
+      metaParts.push(`Last synced: ${st.last_synced_at}`);
+    } else {
+      metaParts.push("Ready for 1-click Apple Photos sync");
+    }
+    if (scanRunning && st.scan_progress) {
+      metaParts.push(st.scan_progress);
+    }
+    meta.textContent = metaParts.join(" · ");
+
+    breakdown.textContent =
+      `People: ${peopleCount.toLocaleString()} · ` +
+      `Vault photos: ${scannedPhotos.toLocaleString()} scanned, ${pendingPhotos.toLocaleString()} pending · ` +
+      `Faces: ${detectedFaces.toLocaleString()} detected, ${matchedFaces.toLocaleString()} matched across ${matchedPhotos.toLocaleString()} photos`;
+
+    if (st.sync_error) {
+      showFaceTestMessage("err", `Sync error: ${st.sync_error}`);
+    } else if (st.scan_error) {
+      showFaceTestMessage("err", `Scan error: ${st.scan_error}`);
+    }
+
+    testBtn.disabled = busy;
+    scanBtn.disabled = busy;
+    syncBtn.disabled = busy;
+    cancelBtn.classList.toggle("hidden", !busy);
+    cancelBtn.disabled = !busy;
+  }
+
+  async function loadFaceSyncStatus() {
+    clearFaceSyncPoll();
+    try {
+      const st = await api("/api/faces/status" + vaultQueryParam("?"));
+      applyFaceSyncStatus(st);
+      const isAiActive = state.view === "ai" && $("#view-ai")?.classList.contains("active");
+      if (st && (st.sync_running || st.scan_running) && isAiActive) {
+        faceSyncPollTimer = setTimeout(() => {
+          loadFaceSyncStatus();
+        }, 1500);
+      }
+      return st;
+    } catch (_) {
+      applyFaceSyncStatus(null);
+      return null;
+    }
+  }
+
+  function readFaceSettingsPayload() {
+    const mode = ($("#face-source-mode")?.value || "ssh").trim();
+    const sshHost = ($("#face-ssh-host")?.value || "").trim();
+    const libPath = ($("#face-library-path")?.value || "").trim();
+    const threshRaw = parseFloat($("#face-match-threshold")?.value ?? "0.42");
+    const marginRaw = parseFloat($("#face-match-margin")?.value ?? "0.05");
+    const scopeRaw = parseInt($("#face-scan-scope-days")?.value ?? "0", 10);
+    return {
+      face_photos_source_mode: mode,
+      face_photos_ssh_host: sshHost,
+      face_photos_library_path: libPath,
+      face_match_threshold: Number.isFinite(threshRaw) ? threshRaw : 0.42,
+      face_match_margin: Number.isFinite(marginRaw) ? marginRaw : 0.05,
+      face_scan_scope_days: Number.isFinite(scopeRaw) ? scopeRaw : 0,
+      face_enrich_enabled: Boolean($("#face-enrich-enabled")?.checked),
+    };
+  }
+
+  function populateFaceSettingsInputs(s) {
+    if (!s || typeof s !== "object") return;
+    const modeEl = $("#face-source-mode");
+    const hostEl = $("#face-ssh-host");
+    const libEl = $("#face-library-path");
+    const threshEl = $("#face-match-threshold");
+    const marginEl = $("#face-match-margin");
+    const scopeEl = $("#face-scan-scope-days");
+    const enabledEl = $("#face-enrich-enabled");
+    if (modeEl) modeEl.value = s.face_photos_source_mode || "ssh";
+    if (hostEl) hostEl.value = s.face_photos_ssh_host || "";
+    if (libEl) libEl.value = s.face_photos_library_path || "";
+    if (threshEl) threshEl.value = String(s.face_match_threshold ?? 0.42);
+    if (marginEl) marginEl.value = String(s.face_match_margin ?? 0.05);
+    if (scopeEl) scopeEl.value = String(s.face_scan_scope_days ?? 0);
+    if (enabledEl) enabledEl.checked = Boolean(s.face_enrich_enabled);
+    updateFaceSourceModeUi();
+  }
+
+  async function loadFaceSettings() {
+    try {
+      const s = await api("/api/settings");
+      populateFaceSettingsInputs(s);
+    } catch (_) {
+      // Ignored when settings unavailable
+    }
+  }
+
+  async function saveFaceSettings({ silent = false } = {}) {
+    const payload = readFaceSettingsPayload();
+    const updated = await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    populateFaceSettingsInputs(updated);
+    if (!silent) showToast("Face matching settings saved");
+    await loadFaceSyncStatus();
+    return updated;
+  }
+
+  $("#face-source-mode")?.addEventListener("change", updateFaceSourceModeUi);
+  $("#face-settings-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      await saveFaceSettings();
+    } catch (err) {
+      showToast(err.message || "Failed to save face settings");
+    }
+  });
+  $("#face-enrich-enabled")?.addEventListener("change", async () => {
+    try {
+      await saveFaceSettings();
+    } catch (err) {
+      showToast(err.message || "Failed to update face auto-scan setting");
+    }
+  });
+
+  $("#face-test-btn")?.addEventListener("click", async () => {
+    const btn = $("#face-test-btn");
+    if (btn) btn.disabled = true;
+    showFaceTestMessage("", "Testing Apple Photos connection…");
+    try {
+      const payload = readFaceSettingsPayload();
+      const res = await api("/api/faces/test-connection" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({
+          face_photos_source_mode: payload.face_photos_source_mode,
+          face_photos_ssh_host: payload.face_photos_ssh_host,
+          face_photos_library_path: payload.face_photos_library_path,
+        }),
+      });
+      if (res.ok) {
+        const sipsNote = res.has_sips ? "sips ready" : "sips missing";
+        showFaceTestMessage(
+          "ok",
+          `Connected: ${Number(res.named_people_count || 0)} named people found (${sipsNote}).`
+        );
+      } else {
+        showFaceTestMessage("err", res.error_hint || res.error_code || "Connection test failed.");
+      }
+    } catch (err) {
+      showFaceTestMessage("err", err.message || "Connection test failed.");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("#face-sync-btn")?.addEventListener("click", async () => {
+    showFaceTestMessage("", "");
+    try {
+      await saveFaceSettings({ silent: true });
+      await api("/api/faces/sync-photos" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      showToast("Apple Photos face sync started");
+    } catch (err) {
+      if (err && err.status === 409) {
+        const msg = err.data?.reason || err.message || "Face sync busy";
+        showFaceTestMessage("err", msg);
+        showToast(msg);
+      } else {
+        showFaceTestMessage("err", err.message || "Failed to start face sync");
+        showToast(err.message || "Failed to start face sync");
+      }
+    } finally {
+      await loadFaceSyncStatus();
+    }
+  });
+
+  $("#face-scan-btn")?.addEventListener("click", async () => {
+    showFaceTestMessage("", "");
+    try {
+      await saveFaceSettings({ silent: true });
+      await api("/api/faces/scan" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      showToast("Vault face scan started");
+    } catch (err) {
+      if (err && err.status === 409) {
+        const msg = err.data?.reason || err.message || "Face scan busy";
+        showFaceTestMessage("err", msg);
+        showToast(msg);
+      } else {
+        showFaceTestMessage("err", err.message || "Failed to start face scan");
+        showToast(err.message || "Failed to start face scan");
+      }
+    } finally {
+      await loadFaceSyncStatus();
+    }
+  });
+
+  $("#face-cancel-btn")?.addEventListener("click", async () => {
+    const btn = $("#face-cancel-btn");
+    if (btn) btn.disabled = true;
+    try {
+      await api("/api/faces/cancel" + vaultQueryParam("?"), { method: "POST" });
+      showToast("Face job cancellation requested");
+    } catch (err) {
+      showToast(err.message || "Failed to cancel face job");
+    } finally {
+      await loadFaceSyncStatus();
+    }
+  });
+
   function resetPerVaultUiState() {
     clearEnrichStatusPoll();
     applyEnrichStatusBadge(null);
+    clearFaceSyncPoll();
+    applyFaceSyncStatus(null);
+    showFaceTestMessage("", "");
     state.activeChatJid = null;
     state.activeChat = null;
     state.messages = [];

@@ -42,6 +42,7 @@ from wa_vault.enrich import (
     update_user_annotation,
 )
 from wa_vault.enrich_manager import ENRICH_TIERS, EnrichmentManager
+from wa_vault.face_sync import FaceSyncManager
 from wa_vault.mlx_lock import get_mlx_lock
 from wa_vault.identity import (
     IdentityResolver,
@@ -67,7 +68,13 @@ from wa_vault.layered import (
     has_vault_db,
     resolve_overlay_dir,
 )
-from wa_vault.settings import AppSettings, is_loopback_url
+from wa_vault.settings import (
+    AppSettings,
+    _validate_face_library_path,
+    _validate_face_source_mode,
+    _validate_face_ssh_host,
+    is_loopback_url,
+)
 from wa_vault.locations import (
     LocationRegistry,
     MoveConflictError,
@@ -401,6 +408,7 @@ class VaultApp:
         self._importers: dict[str, ImportManager] = {}
         self._desktop_syncs: dict[str, DesktopSyncManager] = {}
         self._enrich_managers: dict[str, EnrichmentManager] = {}
+        self._face_sync_managers: dict[str, FaceSyncManager] = {}
         self.mover = VaultMoveManager()
         self._transcode_lock = threading.Lock()
         self._thumb_sem = threading.Semaphore(2)
@@ -454,6 +462,21 @@ class VaultApp:
                     scheduler_enabled=self._start_auto_enrich,
                 )
                 self._enrich_managers[key] = mgr
+            return mgr
+
+    def get_face_sync_manager(self, vault_dir: Path | None = None) -> FaceSyncManager | None:
+        target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target is None:
+            return None
+        key = str(target)
+        with self._lock:
+            mgr = self._face_sync_managers.get(key)
+            if mgr is None:
+                mgr = FaceSyncManager(
+                    target,
+                    overlay_dir=self.overlay_dir_for(target),
+                )
+                self._face_sync_managers[key] = mgr
             return mgr
 
     def get_importer(self, vault_dir: Path | None = None) -> ImportManager | None:
@@ -526,10 +549,13 @@ class VaultApp:
         self.mover.cancel()
         with self._lock:
             enrich_managers = list(self._enrich_managers.values())
+            face_sync_managers = list(self._face_sync_managers.values())
             importers = list(self._importers.values())
             desktop_syncs = list(self._desktop_syncs.values())
         for em in enrich_managers:
             em.stop()
+        for fm in face_sync_managers:
+            fm.cancel()
         for ds in desktop_syncs:
             ds.stop()
         for imp in importers:
@@ -819,6 +845,8 @@ def _make_handler(app: VaultApp):
                 return self._handle_chat_thread_enrichments(jid, qs)
             if path == "/api/enrich/status":
                 return self._handle_enrich_status(qs)
+            if path == "/api/faces/status":
+                return self._handle_faces_status(qs)
             if path == "/api/enrichments/receipts":
                 return self._handle_enrichments_receipts(qs)
             if path == "/api/enrichments/actions":
@@ -906,6 +934,14 @@ def _make_handler(app: VaultApp):
                 return self._handle_enrich_run(qs)
             if path == "/api/enrich/cancel":
                 return self._handle_enrich_cancel(qs)
+            if path == "/api/faces/test-connection":
+                return self._handle_faces_test_connection(qs)
+            if path == "/api/faces/sync-photos":
+                return self._handle_faces_sync_photos(qs)
+            if path == "/api/faces/scan":
+                return self._handle_faces_scan(qs)
+            if path == "/api/faces/cancel":
+                return self._handle_faces_cancel(qs)
             return self._send_json({"error": "Not found"}, 404)
 
         def do_PUT(self) -> None:
@@ -2773,6 +2809,13 @@ def _make_handler(app: VaultApp):
                 "enrich_fast_vlm_lookback_days",
                 "enrich_fast_vlm_max_blobs",
                 "enrich_vlm_backfill_enabled",
+                "face_enrich_enabled",
+                "face_photos_source_mode",
+                "face_photos_ssh_host",
+                "face_photos_library_path",
+                "face_match_threshold",
+                "face_match_margin",
+                "face_scan_scope_days",
             )
             updates: dict[str, Any] = {}
             for key in allowed_fields:
@@ -2781,32 +2824,43 @@ def _make_handler(app: VaultApp):
             if "ai_api_key" in body and body["ai_api_key"] is not None:
                 updates["ai_api_key"] = body["ai_api_key"]
 
+            prev_face_threshold = app.settings.face_match_threshold
+            prev_face_margin = app.settings.face_match_margin
             try:
                 app.settings.update(**updates)
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
-            if any(k.startswith("enrich_") for k in updates):
+            face_thresholds_changed = (
+                app.settings.face_match_threshold != prev_face_threshold
+                or app.settings.face_match_margin != prev_face_margin
+            )
+            if any(k.startswith("enrich_") for k in updates) or face_thresholds_changed:
                 try:
                     active_vdir = app.resolve_vault_dir(None)
                 except LookupError:
                     active_vdir = None
                 if active_vdir is not None:
-                    mgr = app.get_enrich_manager(active_vdir)
-                    if mgr is not None:
-                        mgr.invalidate_counts()
-                    if (
-                        app._start_auto_enrich
-                        and (
-                            "enrich_auto_fast" in updates
-                            or "enrich_auto_deep" in updates
-                            or "enrich_active_days" in updates
-                        )
-                        and (
-                            app.settings.enrich_auto_fast
-                            or app.settings.enrich_auto_deep == "idle_ac"
-                        )
-                    ):
-                        app._notify_vault_changed(active_vdir, "settings")
+                    if any(k.startswith("enrich_") for k in updates):
+                        mgr = app.get_enrich_manager(active_vdir)
+                        if mgr is not None:
+                            mgr.invalidate_counts()
+                        if (
+                            app._start_auto_enrich
+                            and (
+                                "enrich_auto_fast" in updates
+                                or "enrich_auto_deep" in updates
+                                or "enrich_active_days" in updates
+                            )
+                            and (
+                                app.settings.enrich_auto_fast
+                                or app.settings.enrich_auto_deep == "idle_ac"
+                            )
+                        ):
+                            app._notify_vault_changed(active_vdir, "settings")
+                    if face_thresholds_changed:
+                        fmgr = app.get_face_sync_manager(active_vdir)
+                        if fmgr is not None:
+                            fmgr.rematch_now(app.settings)
             self._send_json(app.settings.to_public_dict())
 
         def _handle_annotations_list(self, qs: dict[str, list[str]]) -> None:
@@ -3045,6 +3099,95 @@ def _make_handler(app: VaultApp):
             if vdir is None:
                 return self._send_json({"error": "No initialized vault at location."}, 404)
             mgr = app.get_enrich_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            self._send_json(mgr.cancel())
+
+        def _handle_faces_status(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            mgr = app.get_face_sync_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            self._send_json(mgr.status(app.settings))
+
+        def _handle_faces_test_connection(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            assert app.settings is not None
+            raw_mode = body.get("face_photos_source_mode", body.get("source_mode"))
+            raw_host = body.get("face_photos_ssh_host", body.get("ssh_host"))
+            raw_lib = body.get("face_photos_library_path", body.get("library_path"))
+
+            try:
+                source_mode = (
+                    _validate_face_source_mode(raw_mode)
+                    if raw_mode is not None
+                    else app.settings.face_photos_source_mode
+                )
+                ssh_host = (
+                    _validate_face_ssh_host(raw_host)
+                    if raw_host is not None
+                    else app.settings.face_photos_ssh_host
+                )
+                library_path = (
+                    _validate_face_library_path(raw_lib)
+                    if raw_lib is not None
+                    else app.settings.face_photos_library_path
+                )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
+            mgr = app.get_face_sync_manager(vdir) if vdir is not None else FaceSyncManager(Path("."))
+            assert mgr is not None
+            self._send_json(mgr.test_connection(source_mode, ssh_host, library_path))
+
+        def _handle_faces_sync_photos(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            mgr = app.get_face_sync_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            assert app.settings is not None
+            started, reason = mgr.start_sync(app.settings)
+            payload = {"started": started, "reason": reason, **mgr.status(app.settings)}
+            self._send_json(payload, status=202 if started else 409)
+
+        def _handle_faces_scan(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            mgr = app.get_face_sync_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            assert app.settings is not None
+            started, reason = mgr.start_scan(app.settings)
+            payload = {"started": started, "reason": reason, **mgr.status(app.settings)}
+            self._send_json(payload, status=202 if started else 409)
+
+        def _handle_faces_cancel(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            mgr = app.get_face_sync_manager(vdir)
             if mgr is None:
                 return self._send_json({"error": "No initialized vault at location."}, 404)
             self._send_json(mgr.cancel())

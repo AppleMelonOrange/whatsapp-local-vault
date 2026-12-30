@@ -72,6 +72,13 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
                     "enrich_fast_vlm_lookback_days": 3,
                     "enrich_fast_vlm_max_blobs": 10,
                     "enrich_vlm_backfill_enabled": False,
+                    "face_enrich_enabled": False,
+                    "face_photos_source_mode": "ssh",
+                    "face_photos_ssh_host": "",
+                    "face_photos_library_path": "",
+                    "face_match_threshold": 0.42,
+                    "face_match_margin": 0.05,
+                    "face_scan_scope_days": 0,
                 },
             )
             self.assertEqual(s1.host(), "0.0.0.0")

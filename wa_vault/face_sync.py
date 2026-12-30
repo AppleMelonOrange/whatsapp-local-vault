@@ -8,12 +8,16 @@ import argparse
 import base64
 import json
 import os
+import shlex
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
+from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -27,6 +31,7 @@ from wa_vault.enrich import (
     _mlx_python_candidates,
     _now_iso,
     _probe_python_imports,
+    _terminate_adapter_proc,
     collect_merged_blobs,
     connect_enrich,
     enrich_db_path,
@@ -35,6 +40,11 @@ from wa_vault.enrich import (
     init_enrich_db,
     run_jsonl_adapter,
     vault_active_cutoff_ts,
+)
+from wa_vault.settings import (
+    _validate_face_library_path,
+    _validate_face_source_mode,
+    _validate_face_ssh_host,
 )
 
 DEFAULT_FACE_ENGINE = "arcface-r50-v1"
@@ -704,6 +714,7 @@ def scan_vault_faces(
     model_dir: Path | None = None,
     should_stop: Callable[[], bool] | None = None,
     adapter_runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    adapter_cmd: Sequence[str] | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Scan pending vault photos for faces and incrementally match against synced Photos people."""
@@ -731,7 +742,9 @@ def scan_vault_faces(
         }
 
     runner = adapter_runner or run_jsonl_adapter
-    if adapter_runner is None:
+    if adapter_cmd is not None:
+        cmd = [str(c) for c in adapter_cmd]
+    elif adapter_runner is None:
         eff_model_dir = (model_dir or default_face_model_dir()).expanduser()
         if not face_models_ready(eff_model_dir):
             raise RuntimeError(
@@ -947,6 +960,720 @@ def get_face_stats(
     finally:
         conn.close()
     return stats
+
+
+def _photos_extract_script_text() -> str:
+    return _adapter_file("photos_seed_extract.sh").read_text(encoding="utf-8")
+
+
+def _build_photos_extract_cmd(
+    action: str,
+    source_mode: str,
+    ssh_host: str,
+    library_path: str,
+    *,
+    max_per_person: int | None = None,
+) -> list[str]:
+    if source_mode == "local":
+        cmd = ["/bin/sh", "-s", action, library_path]
+        if max_per_person is not None:
+            cmd.append(str(int(max_per_person)))
+        return cmd
+    if source_mode == "ssh":
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            ssh_host,
+            "/bin/sh",
+            "-s",
+            action,
+            shlex.quote(library_path),
+        ]
+        if max_per_person is not None:
+            cmd.append(str(int(max_per_person)))
+        return cmd
+    raise ValueError(f"Unsupported source_mode: {source_mode!r}")
+
+
+def _default_extract_runner(
+    cmd: list[str],
+    script_text: str,
+    *,
+    on_line: Callable[[str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    err_chunks: list[str] = []
+    done_evt = threading.Event()
+
+    def _feed_stdin() -> None:
+        try:
+            proc.stdin.write(script_text)
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def _drain_stderr() -> None:
+        try:
+            for chunk in proc.stderr:
+                err_chunks.append(chunk)
+        except OSError:
+            pass
+
+    def _watchdog() -> None:
+        while not done_evt.wait(timeout=0.1):
+            if should_stop is not None and should_stop():
+                _terminate_adapter_proc(proc, grace_s=2.0)
+                return
+
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    watchdog_thread: threading.Thread | None = None
+    stdin_thread.start()
+    stderr_thread.start()
+    if should_stop is not None:
+        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+        watchdog_thread.start()
+
+    collected_lines: list[str] = []
+    try:
+        for raw in proc.stdout:
+            if should_stop is not None and should_stop():
+                _terminate_adapter_proc(proc, grace_s=2.0)
+                break
+            if on_line is not None:
+                on_line(raw)
+            else:
+                collected_lines.append(raw)
+        rc = proc.wait()
+    finally:
+        done_evt.set()
+        stdin_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+    return int(rc), "".join(collected_lines), "".join(err_chunks)
+
+
+def _error_hint_for_code(code: str, source_mode: str, ssh_host: str, library_path: str, detail: str = "") -> str:
+    if code == "host_unreachable":
+        target = ssh_host or "remote Mac"
+        return (
+            f"Cannot reach {target}. Make sure the remote Mac is awake on the same LAN "
+            "and System Settings -> General -> Sharing -> Remote Login (SSH) is enabled."
+        )
+    if code == "ssh_auth_failed":
+        target = ssh_host or "<user>@<remote-mac>.local"
+        return (
+            f"SSH key authentication failed for {target}. Run `ssh-copy-id {target}` "
+            "from this Mac so BatchMode SSH succeeds without a password prompt."
+        )
+    if code == "permission_denied":
+        if source_mode == "ssh":
+            return (
+                "Permission denied reading Photos.sqlite on the remote Mac. Grant Full Disk Access "
+                "(and Removable Volumes if on an external drive) to /usr/libexec/sshd-keygen-wrapper."
+            )
+        return (
+            "Permission denied reading Photos.sqlite. Grant Full Disk Access to WhatsApp Vault "
+            "(or your terminal/Python runner) in System Settings -> Privacy & Security."
+        )
+    if code == "missing_path":
+        return f"Photos.sqlite was not found at {library_path}/database/Photos.sqlite. Check the .photoslibrary path."
+    if code == "invalid_config":
+        return detail or "Check Photos source mode, SSH host, and library path settings."
+    suffix = f" ({detail.strip()[:160]})" if detail and detail.strip() else ""
+    return f"Failed to read Apple Photos database.{suffix}"
+
+
+def _classify_extract_error(
+    source_mode: str,
+    ssh_host: str,
+    library_path: str,
+    returncode: int,
+    stderr: str,
+    parsed: dict[str, Any] | None = None,
+) -> tuple[str, bool, str]:
+    if parsed and parsed.get("error_code"):
+        code = str(parsed["error_code"])
+        reachable = bool(parsed.get("reachable", True))
+        raw_hint = str(parsed.get("error_hint") or "")
+        hint = _error_hint_for_code(code, source_mode, ssh_host, library_path, raw_hint)
+        return code, reachable, hint
+
+    low = (stderr or "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "permission denied (publickey",
+            "publickey",
+            "authentication failed",
+            "host key verification failed",
+            "passphrase",
+        )
+    ):
+        return "ssh_auth_failed", True, _error_hint_for_code("ssh_auth_failed", source_mode, ssh_host, library_path, stderr)
+
+    if any(
+        tok in low
+        for tok in (
+            "could not resolve hostname",
+            "connection timed out",
+            "operation timed out",
+            "no route to host",
+            "connection refused",
+            "network is unreachable",
+            "connection reset",
+            "connection closed by",
+        )
+    ):
+        return "host_unreachable", False, _error_hint_for_code("host_unreachable", source_mode, ssh_host, library_path, stderr)
+
+    if any(
+        tok in low
+        for tok in (
+            "operation not permitted",
+            "permission denied",
+            "authorization denied",
+            "eperm",
+            "eacces",
+        )
+    ):
+        return "permission_denied", True, _error_hint_for_code("permission_denied", source_mode, ssh_host, library_path, stderr)
+
+    if "missing_path" in low or "no such file or directory" in low:
+        return "missing_path", True, _error_hint_for_code("missing_path", source_mode, ssh_host, library_path, stderr)
+
+    if source_mode == "ssh" and returncode == 255:
+        return "host_unreachable", False, _error_hint_for_code("host_unreachable", source_mode, ssh_host, library_path, stderr)
+
+    return "sqlite_error", returncode != 255, _error_hint_for_code("sqlite_error", source_mode, ssh_host, library_path, stderr)
+
+
+def _validate_photos_source_config(
+    source_mode: str,
+    ssh_host: str,
+    library_path: str,
+) -> tuple[str, str, str]:
+    mode = _validate_face_source_mode(source_mode)
+    host = _validate_face_ssh_host(ssh_host)
+    lib = _validate_face_library_path(library_path)
+    if not lib:
+        raise ValueError("Photos library path is required.")
+    if mode == "ssh" and not host:
+        raise ValueError("SSH host is required when source mode is 'ssh'.")
+    return mode, host, lib
+
+
+class FaceSyncManager:
+    """Coordinates Apple Photos face seed syncing (SSH/local) and Vault face scanning."""
+
+    def __init__(
+        self,
+        vault_dir: Path,
+        *,
+        engine: str = DEFAULT_FACE_ENGINE,
+        extract_runner: Callable[..., tuple[int, str, str]] | None = None,
+        adapter_cmd: Sequence[str] | None = None,
+        adapter_runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+        overlay_dir: Path | None = None,
+        model_dir: Path | None = None,
+    ) -> None:
+        self.vault_dir = Path(vault_dir)
+        self.engine = str(engine or DEFAULT_FACE_ENGINE)
+        self._extract_runner = extract_runner
+        self._adapter_cmd = [str(c) for c in adapter_cmd] if adapter_cmd is not None else None
+        self._adapter_runner = adapter_runner
+        self.overlay_dir = overlay_dir
+        self.model_dir = model_dir
+
+        self._lock = threading.RLock()
+        self._cancel_event = threading.Event()
+        self._sync_running: bool = False
+        self._sync_stage: str = "idle"
+        self._sync_error: str | None = None
+        self._sync_people_total: int = 0
+        self._sync_crops_seen: int = 0
+        self._sync_crops_embedded: int = 0
+        self._last_sync_result: dict[str, Any] | None = None
+
+        self._scan_running: bool = False
+        self._scan_error: str | None = None
+        self._scan_progress: str = ""
+        self._last_scan_result: dict[str, Any] | None = None
+        self._worker: threading.Thread | None = None
+
+    def _invoke_extract(
+        self,
+        cmd: list[str],
+        script_text: str,
+        *,
+        on_line: Callable[[str], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> tuple[int, str, str]:
+        runner = self._extract_runner or _default_extract_runner
+        if runner is _default_extract_runner:
+            return _default_extract_runner(
+                cmd,
+                script_text,
+                on_line=on_line,
+                should_stop=should_stop,
+            )
+        try:
+            return runner(cmd, script_text, on_line=on_line, should_stop=should_stop)
+        except TypeError:
+            return runner(cmd, script_text)
+
+    def _resolve_adapter_cmd(self) -> list[str]:
+        if self._adapter_cmd is not None:
+            return list(self._adapter_cmd)
+        eff_model_dir = (self.model_dir or default_face_model_dir()).expanduser()
+        if not face_models_ready(eff_model_dir):
+            raise RuntimeError(
+                f"Face models not ready in {eff_model_dir}. Run: python3 -m wa_vault.face_sync --download-models"
+            )
+        py_bin = find_face_python()
+        if not py_bin:
+            raise RuntimeError("No Python interpreter with onnxruntime, numpy, and Pillow found.")
+        return [py_bin, str(_face_adapter_script()), "--model-dir", str(eff_model_dir)]
+
+    def test_connection(
+        self,
+        source_mode: str,
+        ssh_host: str,
+        library_path: str,
+    ) -> dict[str, Any]:
+        try:
+            mode, host, lib = _validate_photos_source_config(source_mode, ssh_host, library_path)
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "reachable": False,
+                "readable": False,
+                "named_people_count": 0,
+                "has_sips": False,
+                "error_code": "invalid_config",
+                "error_hint": str(exc),
+            }
+
+        cmd = _build_photos_extract_cmd("test", mode, host, lib)
+        script_text = _photos_extract_script_text()
+        try:
+            rc, stdout, stderr = self._invoke_extract(cmd, script_text)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reachable": False,
+                "readable": False,
+                "named_people_count": 0,
+                "has_sips": False,
+                "error_code": "host_unreachable" if mode == "ssh" else "sqlite_error",
+                "error_hint": str(exc),
+            }
+
+        parsed: dict[str, Any] | None = None
+        for line in reversed((stdout or "").splitlines()):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                parsed = obj
+                break
+
+        if parsed is not None and parsed.get("ok") is True and rc == 0:
+            return {
+                "ok": True,
+                "reachable": bool(parsed.get("reachable", True)),
+                "readable": bool(parsed.get("readable", True)),
+                "named_people_count": int(parsed.get("named_people_count") or 0),
+                "has_sips": bool(parsed.get("has_sips", False)),
+                "error_code": None,
+                "error_hint": "",
+            }
+
+        code, reachable, hint = _classify_extract_error(mode, host, lib, rc, stderr, parsed)
+        return {
+            "ok": False,
+            "reachable": reachable,
+            "readable": False,
+            "named_people_count": int(parsed.get("named_people_count") or 0) if parsed else 0,
+            "has_sips": bool(parsed.get("has_sips", False)) if parsed else False,
+            "error_code": code,
+            "error_hint": hint,
+        }
+
+    def start_sync(self, settings: Any, *, max_per_person: int = 20) -> tuple[bool, str]:
+        try:
+            mode, host, lib = _validate_photos_source_config(
+                getattr(settings, "face_photos_source_mode", "ssh"),
+                getattr(settings, "face_photos_ssh_host", ""),
+                getattr(settings, "face_photos_library_path", ""),
+            )
+            adapter_cmd = self._resolve_adapter_cmd()
+        except (ValueError, RuntimeError) as exc:
+            with self._lock:
+                if self._sync_running or self._scan_running:
+                    return False, "already_running"
+                self._sync_stage = "error"
+                self._sync_error = str(exc)
+            return False, str(exc)
+
+        threshold = float(getattr(settings, "face_match_threshold", 0.42))
+        margin = float(getattr(settings, "face_match_margin", 0.05))
+
+        with self._lock:
+            if self._sync_running or self._scan_running:
+                return False, "already_running"
+            self._cancel_event.clear()
+            self._sync_running = True
+            self._sync_stage = "connecting"
+            self._sync_error = None
+            self._sync_people_total = 0
+            self._sync_crops_seen = 0
+            self._sync_crops_embedded = 0
+            worker = threading.Thread(
+                target=self._run_sync_worker,
+                args=(mode, host, lib, adapter_cmd, int(max_per_person), threshold, margin),
+                name="wa-vault-face-sync",
+                daemon=True,
+            )
+            self._worker = worker
+            worker.start()
+        return True, "started"
+
+    def _run_sync_worker(
+        self,
+        mode: str,
+        host: str,
+        lib: str,
+        adapter_cmd: list[str],
+        max_per_person: int,
+        threshold: float,
+        margin: float,
+    ) -> None:
+        adapter_proc: subprocess.Popen[str] | None = None
+        adapter_stderr_tail: deque[str] = deque(maxlen=25)
+        adapter_stderr_thread: threading.Thread | None = None
+        people_by_uuid: dict[str, dict[str, Any]] = {}
+        streamed_any = False
+
+        def _ensure_adapter() -> subprocess.Popen[str]:
+            nonlocal adapter_proc, adapter_stderr_thread
+            if adapter_proc is not None:
+                return adapter_proc
+            adapter_proc = subprocess.Popen(
+                adapter_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            assert adapter_proc.stderr is not None
+
+            def _drain() -> None:
+                assert adapter_proc is not None and adapter_proc.stderr is not None
+                try:
+                    for err_ln in adapter_proc.stderr:
+                        adapter_stderr_tail.append(err_ln)
+                except OSError:
+                    pass
+
+            adapter_stderr_thread = threading.Thread(target=_drain, daemon=True)
+            adapter_stderr_thread.start()
+            return adapter_proc
+
+        def _embed_crop_in_ram(person_uuid: str, crop_idx: int, jpeg_b64: str) -> str | None:
+            proc = _ensure_adapter()
+            assert proc.stdin is not None and proc.stdout is not None
+            req = {
+                "op": "embed_crop_b64",
+                "id": f"{person_uuid}#{crop_idx}",
+                "jpeg_b64": jpeg_b64,
+            }
+            proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+            while True:
+                resp_line = proc.stdout.readline()
+                if not resp_line:
+                    err_txt = "".join(adapter_stderr_tail).strip()
+                    raise RuntimeError(f"Face ONNX adapter exited unexpectedly{': ' + err_txt if err_txt else ''}")
+                cleaned = resp_line.strip()
+                if not cleaned:
+                    continue
+                resp = json.loads(cleaned)
+                if resp.get("error"):
+                    raise RuntimeError(f"Face ONNX adapter error: {resp['error']}")
+                emb = resp.get("emb_f16_b64")
+                return str(emb) if emb else None
+
+        def _on_line(raw_line: str) -> None:
+            nonlocal streamed_any
+            streamed_any = True
+            if self._cancel_event.is_set():
+                return
+            cleaned = raw_line.strip()
+            if not cleaned:
+                return
+            obj = json.loads(cleaned)
+            if not isinstance(obj, dict):
+                return
+            msg_type = obj.get("type")
+            if msg_type == "meta":
+                with self._lock:
+                    self._sync_stage = "extracting"
+                    self._sync_people_total = int(obj.get("named_people") or 0)
+            elif msg_type == "person":
+                puuid = str(obj.get("person_uuid") or "").strip()
+                dname = str(obj.get("display_name") or "").strip()
+                if puuid and dname:
+                    people_by_uuid[puuid] = {
+                        "person_uuid": puuid,
+                        "display_name": dname,
+                        "full_name": str(obj.get("full_name") or "").strip(),
+                        "person_uri": str(obj.get("person_uri") or "").strip(),
+                        "seeds": [],
+                    }
+                with self._lock:
+                    if self._sync_stage == "connecting":
+                        self._sync_stage = "extracting"
+            elif msg_type == "crop":
+                puuid = str(obj.get("person_uuid") or "").strip()
+                jpeg_b64 = str(obj.get("jpeg_b64") or "").strip()
+                if not puuid or not jpeg_b64 or puuid not in people_by_uuid:
+                    return
+                with self._lock:
+                    self._sync_stage = "embedding"
+                    self._sync_crops_seen += 1
+                    seen_idx = self._sync_crops_seen
+                emb_b64 = _embed_crop_in_ram(puuid, seen_idx, jpeg_b64)
+                if emb_b64:
+                    people_by_uuid[puuid]["seeds"].append(
+                        {
+                            "emb_f16_b64": emb_b64,
+                            "quality": float(obj.get("quality") or 0.0),
+                            "source_kind": str(obj.get("source_kind") or "asset_crop"),
+                        }
+                    )
+                    with self._lock:
+                        self._sync_crops_embedded += 1
+
+        try:
+            cmd = _build_photos_extract_cmd("extract", mode, host, lib, max_per_person=max_per_person)
+            script_text = _photos_extract_script_text()
+            rc, stdout, stderr = self._invoke_extract(
+                cmd,
+                script_text,
+                on_line=_on_line,
+                should_stop=self._cancel_event.is_set,
+            )
+            if not streamed_any and stdout:
+                for line in stdout.splitlines():
+                    if self._cancel_event.is_set():
+                        break
+                    _on_line(line)
+
+            if self._cancel_event.is_set():
+                with self._lock:
+                    self._sync_stage = "cancelled"
+                    self._sync_error = "Cancelled"
+                return
+
+            if rc != 0:
+                _, _, hint = _classify_extract_error(mode, host, lib, rc, stderr)
+                with self._lock:
+                    self._sync_stage = "error"
+                    self._sync_error = hint
+                return
+
+            with self._lock:
+                self._sync_stage = "matching"
+
+            people_records = [rec for rec in people_by_uuid.values() if rec["seeds"]]
+            res = replace_photos_people_and_rematch(
+                self.vault_dir,
+                people_records,
+                engine=self.engine,
+                threshold=threshold,
+                margin=margin,
+            )
+            with self._lock:
+                self._sync_stage = "done"
+                self._sync_error = None
+                self._last_sync_result = res
+        except Exception as exc:
+            with self._lock:
+                self._sync_stage = "error"
+                self._sync_error = str(exc)
+        finally:
+            if adapter_proc is not None:
+                try:
+                    if adapter_proc.stdin is not None:
+                        adapter_proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+                if self._cancel_event.is_set():
+                    _terminate_adapter_proc(adapter_proc, grace_s=1.0)
+                else:
+                    try:
+                        adapter_proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        _terminate_adapter_proc(adapter_proc, grace_s=1.0)
+                if adapter_stderr_thread is not None:
+                    adapter_stderr_thread.join(timeout=1.0)
+                for stream in (adapter_proc.stdout, adapter_proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except (OSError, ValueError):
+                            pass
+            with self._lock:
+                self._sync_running = False
+
+    def start_scan(self, settings: Any) -> tuple[bool, str]:
+        if self._adapter_runner is None and self._adapter_cmd is None:
+            try:
+                self._resolve_adapter_cmd()
+            except RuntimeError as exc:
+                with self._lock:
+                    if self._sync_running or self._scan_running:
+                        return False, "already_running"
+                    self._scan_error = str(exc)
+                return False, str(exc)
+
+        scope_days = int(getattr(settings, "face_scan_scope_days", 0))
+        threshold = float(getattr(settings, "face_match_threshold", 0.42))
+        margin = float(getattr(settings, "face_match_margin", 0.05))
+
+        with self._lock:
+            if self._sync_running or self._scan_running:
+                return False, "already_running"
+            self._cancel_event.clear()
+            self._scan_running = True
+            self._scan_error = None
+            self._scan_progress = "Starting Vault face scan…"
+            worker = threading.Thread(
+                target=self._run_scan_worker,
+                args=(scope_days, threshold, margin),
+                name="wa-vault-face-scan",
+                daemon=True,
+            )
+            self._worker = worker
+            worker.start()
+        return True, "started"
+
+    def _run_scan_worker(self, scope_days: int, threshold: float, margin: float) -> None:
+        def _progress(msg: str) -> None:
+            with self._lock:
+                self._scan_progress = msg
+
+        try:
+            res = scan_vault_faces(
+                self.vault_dir,
+                engine=self.engine,
+                scope_days=scope_days,
+                overlay_dir=self.overlay_dir,
+                threshold=threshold,
+                margin=margin,
+                model_dir=self.model_dir,
+                should_stop=self._cancel_event.is_set,
+                adapter_runner=self._adapter_runner,
+                adapter_cmd=self._adapter_cmd,
+                progress_cb=_progress,
+            )
+            with self._lock:
+                self._last_scan_result = res
+                self._scan_progress = ""
+                if res.get("errors"):
+                    errs = res.get("sample_errors") or []
+                    first = errs[0].get("error") if isinstance(errs[0], dict) else str(errs[0]) if errs else "Face scan error"
+                    self._scan_error = str(first)
+                else:
+                    self._scan_error = None
+        except Exception as exc:
+            with self._lock:
+                self._scan_error = str(exc)
+                self._scan_progress = ""
+        finally:
+            with self._lock:
+                self._scan_running = False
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            active = self._sync_running or self._scan_running
+            self._cancel_event.set()
+        return {"ok": True, "cancelling": active}
+
+    def rematch_now(self, settings: Any) -> dict[str, int]:
+        threshold = float(getattr(settings, "face_match_threshold", 0.42))
+        margin = float(getattr(settings, "face_match_margin", 0.05))
+        return rematch_all_faces(
+            self.vault_dir,
+            engine=self.engine,
+            threshold=threshold,
+            margin=margin,
+        )
+
+    def status(self, settings: Any | None = None) -> dict[str, Any]:
+        scope_days = int(getattr(settings, "face_scan_scope_days", 0)) if settings is not None else 0
+        stats = get_face_stats(
+            self.vault_dir,
+            engine=self.engine,
+            scope_days=scope_days,
+            overlay_dir=self.overlay_dir,
+            model_dir=self.model_dir,
+        )
+        with self._lock:
+            stats.update(
+                {
+                    "sync_running": self._sync_running,
+                    "sync_stage": self._sync_stage,
+                    "sync_error": self._sync_error,
+                    "sync_people_total": self._sync_people_total,
+                    "sync_crops_seen": self._sync_crops_seen,
+                    "sync_crops_embedded": self._sync_crops_embedded,
+                    "scan_running": self._scan_running,
+                    "scan_error": self._scan_error,
+                    "scan_progress": self._scan_progress,
+                    "last_sync_result": self._last_sync_result,
+                    "last_scan_result": self._last_scan_result,
+                }
+            )
+        return stats
 
 
 def main(argv: Sequence[str] | None = None) -> int:
