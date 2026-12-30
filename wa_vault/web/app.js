@@ -2343,6 +2343,12 @@
     return escapeHtml(`${cur}${num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
   }
 
+  function renderTierPillHtml(item) {
+    return item && item.deep_pending
+      ? '<span class="badge badge-fast-pending" title="Provisional Fast tier — awaiting Deep enrichment">Fast · Deep pending</span>'
+      : "";
+  }
+
   function renderTaskEngineTabsHtml(taskKey, entries, activeEngine) {
     if (!Array.isArray(entries) || entries.length <= 1) return "";
     return `<div class="enrich-tabs">${entries.map((e) => {
@@ -2455,6 +2461,7 @@
           <div class="minutes-section-head">
             <span class="minutes-section-title">Minutes</span>
             <div class="minutes-section-tools">
+              ${renderTierPillHtml(minPick.entry)}
               ${renderTaskEngineTabsHtml("minutes", minPick.entries, minPick.engine)}
               <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
             </div>
@@ -2501,6 +2508,7 @@
           <div class="minutes-section-head">
             <span class="minutes-section-title">Actions</span>
             <div class="minutes-section-tools">
+              ${renderTierPillHtml(actPick.entry)}
               ${renderTaskEngineTabsHtml("actions", actPick.entries, actPick.engine)}
               <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
             </div>
@@ -2544,6 +2552,7 @@
           <div class="minutes-section-head">
             <span class="minutes-section-title">Receipts</span>
             <div class="minutes-section-tools">
+              ${renderTierPillHtml(recPick.entry)}
               ${renderTaskEngineTabsHtml("receipt", recPick.entries, recPick.engine)}
               <button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>
             </div>
@@ -3841,7 +3850,66 @@
     $("#account-switcher-popover").classList.toggle("hidden");
   }
 
+  let enrichStatusPollTimer = null;
+
+  function clearEnrichStatusPoll() {
+    if (enrichStatusPollTimer !== null) {
+      clearTimeout(enrichStatusPollTimer);
+      enrichStatusPollTimer = null;
+    }
+  }
+
+  function applyEnrichStatusBadge(st) {
+    const badge = $("#enrich-pending-badge");
+    const btn = $("#ai-settings-btn");
+    if (!badge || !btn) return;
+    if (!st || typeof st !== "object") {
+      badge.classList.add("hidden");
+      badge.classList.remove("is-running");
+      btn.title = "AI Provider Settings";
+      return;
+    }
+    const deepTotal = Number(st?.pending?.deep_total ?? st?.pending?.deep?.total ?? 0) || 0;
+    if (st.running) {
+      const tier = String(st.running_tier || st.active_tier || "").toLowerCase();
+      const label = tier === "deep" ? "Deep" : (tier === "fast" ? "Fast" : "");
+      badge.textContent = "…";
+      badge.classList.remove("hidden");
+      badge.classList.add("is-running");
+      btn.title = label
+        ? `AI Provider Settings · Running ${label} enrichment…`
+        : "AI Provider Settings · Enrichment running…";
+    } else if (deepTotal > 0) {
+      badge.textContent = deepTotal > 99 ? "99+" : String(deepTotal);
+      badge.classList.remove("hidden", "is-running");
+      btn.title = `AI Provider Settings · ${deepTotal} Deep pending`;
+    } else {
+      badge.classList.add("hidden");
+      badge.classList.remove("is-running");
+      btn.title = "AI Provider Settings · Enrichment up to date";
+    }
+  }
+
+  async function loadEnrichStatus() {
+    clearEnrichStatusPoll();
+    try {
+      const st = await api("/api/enrich/status" + vaultQueryParam("?"));
+      applyEnrichStatusBadge(st);
+      if (st && st.running) {
+        enrichStatusPollTimer = setTimeout(() => {
+          loadEnrichStatus();
+        }, 3000);
+      }
+      return st;
+    } catch (_) {
+      applyEnrichStatusBadge(null);
+      return null;
+    }
+  }
+
   function resetPerVaultUiState() {
+    clearEnrichStatusPoll();
+    applyEnrichStatusBadge(null);
     state.activeChatJid = null;
     state.activeChat = null;
     state.messages = [];
@@ -4223,7 +4291,7 @@
       await refreshLocations();
       const st = await refreshStatus();
       if (!st || !st.needs_location) {
-        await Promise.all([loadSidebarChats(), checkBackups()]);
+        await Promise.all([loadSidebarChats(), checkBackups(), loadEnrichStatus()]);
       }
       reloadActivePanelView();
       showToast(`Switched to ${state.activeLocation?.name || "storage location"}`);
@@ -4246,7 +4314,7 @@
     await refreshLocations();
     const st = await refreshStatus();
     if (!st || !st.needs_location) {
-      await Promise.all([loadSidebarChats(), checkBackups()]);
+      await Promise.all([loadSidebarChats(), checkBackups(), loadEnrichStatus()]);
     }
     reloadActivePanelView();
     return res;
@@ -4268,7 +4336,7 @@
       if (st && st.needs_location) {
         openSetupLocationModal();
       } else {
-        await Promise.all([loadSidebarChats(), checkBackups()]);
+        await Promise.all([loadSidebarChats(), checkBackups(), loadEnrichStatus()]);
         reloadActivePanelView();
       }
       showToast(`Removed "${loc.name}" from list (files kept on disk).`);
@@ -4972,6 +5040,7 @@
               ${dateStr ? `<span class="muted small">${escapeHtml(dateStr)}</span>` : ""}
               ${it.category ? `<span class="badge-category">${escapeHtml(it.category)}</span>` : ""}
               ${payer ? `<span class="badge badge-payer" title="Payer: ${escapeHtml(payer)}">Payer: ${escapeHtml(payer)}</span>` : ""}
+              ${renderTierPillHtml(it)}
             </div>
             ${summary ? `<div class="receipt-summary">${escapeHtml(summary)}</div>` : ""}
             ${topicChipsHtml}
@@ -5017,6 +5086,7 @@
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
             <span class="badge ${km.cls}">${escapeHtml(km.label)}</span>
             <span class="action-title">${escapeHtml(it.title || it.summary || "Untitled action")}</span>
+            ${renderTierPillHtml(it)}
           </div>
           ${it.due_or_start ? `<span class="muted small" style="white-space:nowrap">${escapeHtml(it.due_or_start)}</span>` : ""}
         </div>
@@ -5666,6 +5736,7 @@
         <div class="topic-section-head">
           <h2>Cross-Chat Briefing</h2>
           <div class="topic-section-tools">
+            ${renderTierPillHtml(active)}
             ${selectorHtml}
             ${briefingAiAttr ? `<button type="button" class="card-ai-btn" title="Ask AI &amp; Notes">AI</button>` : ""}
           </div>
@@ -5943,6 +6014,7 @@
             <div class="profile-badges">
               ${relMeta ? `<span class="badge ${relMeta.cls}">${escapeHtml(relMeta.label)}</span>` : ""}
               ${catLabel ? `<span class="badge badge-profile-category">${escapeHtml(catLabel)}</span>` : ""}
+              ${renderTierPillHtml(item)}
             </div>
           </div>
           ${item.summary ? `<div class="profile-summary">${escapeHtml(item.summary)}</div>` : ""}
@@ -6073,6 +6145,7 @@
           openChat(chatJid, stanzaId ? { aroundStanzaId: stanzaId } : {});
         }
       },
+      onEnrichStatus: applyEnrichStatusBadge,
       showToast,
     });
 
@@ -6093,7 +6166,7 @@
     if (status && status.needs_location) {
       openSetupLocationModal();
     } else {
-      await Promise.all([loadSidebarChats(), checkBackups()]);
+      await Promise.all([loadSidebarChats(), checkBackups(), loadEnrichStatus()]);
     }
   })();
 })();

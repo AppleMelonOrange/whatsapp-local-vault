@@ -10,6 +10,7 @@ import threading
 import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 from wa_vault.desktop_sync import launch_whatsapp_desktop
 from wa_vault.locations import default_registry_path
@@ -180,6 +181,68 @@ class DesktopServerController:
         port = self.bound_port()
         return [f"http://{ip}:{port}" for ip in discover_network_ips()]
 
+    def _active_enrich_manager(self) -> Any | None:
+        with self._lock:
+            server = self._server
+        if server is None:
+            return None
+        vault_app = getattr(server, "vault_app", None)
+        if vault_app is None:
+            return None
+        try:
+            vdir = vault_app.resolve_vault_dir(None)
+        except LookupError:
+            return None
+        if vdir is None:
+            return None
+        return vault_app.get_enrich_manager(vdir)
+
+    def enrich_status(self) -> dict[str, Any] | None:
+        mgr = self._active_enrich_manager()
+        return mgr.status() if mgr is not None else None
+
+    def run_deep_enrich_now(self) -> dict[str, Any]:
+        mgr = self._active_enrich_manager()
+        if mgr is None:
+            return {"started": False, "reason": "no_vault"}
+        return mgr.start_run(tier="deep", bypass_gates=True)
+
+    def toggle_auto_enrich(self) -> bool:
+        if _is_auto_enrich_paused(self.settings):
+            self.settings.update(enrich_auto_fast=True, enrich_auto_deep="idle_ac")
+            mgr = self._active_enrich_manager()
+            if mgr is not None:
+                mgr.notify_vault_changed("menubar")
+        else:
+            self.settings.update(enrich_auto_fast=False, enrich_auto_deep="manual")
+        return _is_auto_enrich_paused(self.settings)
+
+
+def _is_auto_enrich_paused(settings: AppSettings) -> bool:
+    return (not settings.enrich_auto_fast) and (settings.enrich_auto_deep != "idle_ac")
+
+
+def _enrich_status_text(st: dict[str, Any] | None, *, paused: bool = False) -> str:
+    if st is None:
+        return "Enrichment: Inactive"
+    if st.get("running"):
+        tier = str(st.get("running_tier") or st.get("active_tier") or "").strip().lower()
+        if tier == "deep":
+            return "Enrichment: Running Deep…"
+        if tier == "fast":
+            return "Enrichment: Running Fast…"
+        return "Enrichment: Running…"
+    pending = st.get("pending") or {}
+    deep_raw = pending.get("deep_total")
+    if deep_raw is None and isinstance(pending.get("deep"), dict):
+        deep_raw = pending["deep"].get("total")
+    deep_total = int(deep_raw or 0)
+    if deep_total > 0:
+        return f"Enrichment: {deep_total} Deep pending" + (" (paused)" if paused else "")
+    if paused:
+        return "Enrichment: Paused"
+    return "Enrichment: Up to date"
+
 
 def _status_text(controller: DesktopServerController) -> str:
     mode_label = "LAN & VPN" if controller.bind_mode() == "network" else "This Mac Only"
@@ -210,6 +273,8 @@ def run_macos_menubar(
             self._ctrl = ctrl
             self._status_item = status_item
             self._status_item_menu = None
+            self._enrich_status_menu = None
+            self._enrich_toggle_item = None
             self._lan_item = None
             self._login_item = None
 
@@ -217,6 +282,11 @@ def run_macos_menubar(
         def refreshMenuState(self) -> None:
             if self._status_item_menu is not None:
                 self._status_item_menu.setTitle_(_status_text(self._ctrl))
+            if self._enrich_toggle_item is not None:
+                paused = _is_auto_enrich_paused(self._ctrl.settings)
+                self._enrich_toggle_item.setTitle_(
+                    "Resume Auto-Enrich" if paused else "Pause Auto-Enrich"
+                )
             if self._lan_item is not None:
                 state = (
                     AppKit.NSControlStateValueOn
@@ -232,6 +302,34 @@ def run_macos_menubar(
                 )
                 self._login_item.setState_(state)
 
+        @objc.python_method
+        def _refreshEnrichStatusAsync(self) -> None:
+            def _bg() -> None:
+                try:
+                    st = self._ctrl.enrich_status()
+                except Exception:
+                    st = None
+                title = _enrich_status_text(
+                    st, paused=_is_auto_enrich_paused(self._ctrl.settings)
+                )
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "updateEnrichStatusTitle:", title, False
+                )
+
+            threading.Thread(
+                target=_bg,
+                name="wa-vault-enrich-menu-status",
+                daemon=True,
+            ).start()
+
+        def updateEnrichStatusTitle_(self, title) -> None:
+            if self._enrich_status_menu is not None and title:
+                self._enrich_status_menu.setTitle_(str(title))
+
+        def menuWillOpen_(self, _menu) -> None:
+            self.refreshMenuState()
+            self._refreshEnrichStatusAsync()
+
         def applicationShouldHandleReopen_hasVisibleWindows_(self, _sender, _flag) -> bool:
             webbrowser.open(self._ctrl.local_url())
             return True
@@ -241,6 +339,16 @@ def run_macos_menubar(
 
         def syncDesktopNow_(self, _sender) -> None:
             self._ctrl.sync_desktop_now()
+
+        def runDeepEnrichNow_(self, _sender) -> None:
+            self._ctrl.run_deep_enrich_now()
+            self.refreshMenuState()
+            self._refreshEnrichStatusAsync()
+
+        def toggleAutoEnrich_(self, _sender) -> None:
+            self._ctrl.toggle_auto_enrich()
+            self.refreshMenuState()
+            self._refreshEnrichStatusAsync()
 
         def copyLanUrl_(self, _sender) -> None:
             lan = self._ctrl.lan_urls()
@@ -314,6 +422,30 @@ def run_macos_menubar(
     sync_item.setTarget_(delegate)
     menu.addItem_(sync_item)
 
+    enrich_status_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        _enrich_status_text(None, paused=_is_auto_enrich_paused(controller.settings)),
+        None,
+        "",
+    )
+    enrich_status_item.setEnabled_(False)
+    menu.addItem_(enrich_status_item)
+
+    run_deep_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "Run Deep Enrich Now", "runDeepEnrichNow:", ""
+    )
+    run_deep_item.setTarget_(delegate)
+    menu.addItem_(run_deep_item)
+
+    enrich_toggle_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "Resume Auto-Enrich"
+        if _is_auto_enrich_paused(controller.settings)
+        else "Pause Auto-Enrich",
+        "toggleAutoEnrich:",
+        "",
+    )
+    enrich_toggle_item.setTarget_(delegate)
+    menu.addItem_(enrich_toggle_item)
+
     copy_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "Copy iPhone / LAN URL", "copyLanUrl:", ""
     )
@@ -343,9 +475,12 @@ def run_macos_menubar(
     menu.addItem_(quit_item)
 
     delegate._status_item_menu = status_menu_item
+    delegate._enrich_status_menu = enrich_status_item
+    delegate._enrich_toggle_item = enrich_toggle_item
     delegate._lan_item = lan_item
     delegate._login_item = login_item
     delegate.refreshMenuState()
+    menu.setDelegate_(delegate)
 
     status_item.setMenu_(menu)
 

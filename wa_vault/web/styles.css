@@ -169,6 +169,14 @@ code {
 .rail-badge-accent {
   background: var(--accent);
 }
+@keyframes enrichPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.rail-badge.is-running {
+  background: var(--accent);
+  animation: enrichPulse 1.4s ease-in-out infinite;
+}
 
 .rail-switcher-btn {
   height: auto;
@@ -523,6 +531,7 @@ code {
 }
 .badge-safe_to_clear { background: var(--ok-bg); color: var(--ok); }
 .badge-needs_import { background: var(--warn-bg); color: var(--warn); }
+.badge-fast-pending { background: var(--warn-bg); color: var(--warn); }
 .badge-vault_only { background: var(--info-bg); color: var(--info); }
 .badge-text_only { background: var(--bg-input); color: var(--text-muted); }
 .badge-admin { background: var(--accent-soft); color: var(--accent); }
@@ -4198,8 +4207,42 @@ code {
   gap: 8px;
   flex-wrap: wrap;
 }
+.ctx-enrich-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-header);
+}
+.ctx-enrich-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ctx-enrich-status {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.ctx-enrich-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ctx-enrich-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
 
 @media (max-width: 639px) {
+  .ctx-enrich-grid {
+    grid-template-columns: 1fr;
+  }
   .ctx-ai-overlay {
     align-items: flex-end;
     padding: 0;

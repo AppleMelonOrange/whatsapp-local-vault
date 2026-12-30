@@ -98,6 +98,7 @@
     getVaultParam: () => "",
     getMediaUrl: null,
     onJumpToMessage: null,
+    onEnrichStatus: null,
     showToast: (msg) => console.log(msg),
   };
 
@@ -181,6 +182,7 @@
 
   let sheetOverlay = null;
   let settingsOverlay = null;
+  let enrichPollTimer = null;
 
   function ensureSheetDom() {
     if (sheetOverlay) return sheetOverlay;
@@ -1215,6 +1217,56 @@
             <span class="field-label">Apple Reminders Shortcut Name</span>
             <input id="ctx-set-shortcut" type="text" class="compact-input" placeholder="Add WhatsApp Reminder">
           </label>
+          <section class="ctx-enrich-section" aria-label="Incremental Enrichment">
+            <div class="ctx-enrich-header">
+              <strong>Incremental Enrichment</strong>
+              <span id="ctx-enrich-status-text" class="ctx-enrich-status">Checking status…</span>
+            </div>
+            <div class="ctx-enrich-actions">
+              <button type="button" id="ctx-enrich-run-deep" class="btn btn-sm btn-primary">Run Deep Now</button>
+              <button type="button" id="ctx-enrich-cancel" class="btn btn-sm hidden">Cancel</button>
+            </div>
+            <label class="ctx-ai-checkbox-row">
+              <input id="ctx-set-enrich-auto-fast" type="checkbox">
+              <span>Auto-run Fast pass (Apple on-device)</span>
+            </label>
+            <label class="field">
+              <span class="field-label">Deep pass mode</span>
+              <select id="ctx-set-enrich-auto-deep" class="compact-select">
+                <option value="idle_ac">Idle + AC Power</option>
+                <option value="manual">Manual only</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
+            <div class="ctx-enrich-grid">
+              <label class="field">
+                <span class="field-label">Idle wait (sec)</span>
+                <input id="ctx-set-enrich-idle-seconds" type="number" min="60" max="3600" class="compact-input">
+              </label>
+              <label class="field">
+                <span class="field-label">Coalesce window (sec)</span>
+                <input id="ctx-set-enrich-coalesce-seconds" type="number" min="60" max="7200" class="compact-input">
+              </label>
+            </div>
+            <label class="ctx-ai-checkbox-row">
+              <input id="ctx-set-enrich-fast-vlm" type="checkbox">
+              <span>Recent photo/video VLM in Fast pass</span>
+            </label>
+            <div class="ctx-enrich-grid">
+              <label class="field">
+                <span class="field-label">VLM lookback (days)</span>
+                <input id="ctx-set-enrich-vlm-lookback" type="number" min="1" max="30" class="compact-input">
+              </label>
+              <label class="field">
+                <span class="field-label">VLM max blobs/run</span>
+                <input id="ctx-set-enrich-vlm-max-blobs" type="number" min="1" max="50" class="compact-input">
+              </label>
+            </div>
+            <label class="ctx-ai-checkbox-row">
+              <input id="ctx-set-enrich-vlm-backfill" type="checkbox">
+              <span>Opt-in historical bulk VLM backfill</span>
+            </label>
+          </section>
           <div class="modal-footer-actions">
             <button id="ctx-set-cancel" type="button" class="btn btn-ghost">Cancel</button>
             <button id="ctx-set-save" type="submit" class="btn btn-primary">Save Settings</button>
@@ -1249,16 +1301,61 @@
       }
     });
 
+    el.querySelector("#ctx-enrich-run-deep").addEventListener("click", async () => {
+      const btn = el.querySelector("#ctx-enrich-run-deep");
+      btn.disabled = true;
+      try {
+        await apiFetch("/api/enrich/run", {
+          method: "POST",
+          body: JSON.stringify({ tier: "deep", bypass_gates: true }),
+        });
+        cfg.showToast("Deep enrichment started");
+      } catch (err) {
+        if (err && err.status === 409) {
+          cfg.showToast(err.data?.reason === "already_running" ? "Enrichment already running" : (err.message || "Enrichment busy"));
+        } else {
+          cfg.showToast(err.message || "Failed to start Deep enrichment");
+        }
+      } finally {
+        await refreshEnrichStatus();
+      }
+    });
+
+    el.querySelector("#ctx-enrich-cancel").addEventListener("click", async () => {
+      const btn = el.querySelector("#ctx-enrich-cancel");
+      btn.disabled = true;
+      try {
+        await apiFetch("/api/enrich/cancel", { method: "POST" });
+        cfg.showToast("Enrichment cancellation requested");
+      } catch (err) {
+        cfg.showToast(err.message || "Failed to cancel enrichment");
+      } finally {
+        await refreshEnrichStatus();
+      }
+    });
+
     el.querySelector("#ctx-set-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const saveBtn = el.querySelector("#ctx-set-save");
       saveBtn.disabled = true;
+      const intField = (selector, fallback) => {
+        const parsed = parseInt(el.querySelector(selector).value, 10);
+        return Number.isFinite(parsed) ? parsed : fallback;
+      };
       const body = {
         ai_provider: el.querySelector("#ctx-set-provider").value,
         ai_base_url: el.querySelector("#ctx-set-base-url").value.trim(),
         ai_model: el.querySelector("#ctx-set-model").value.trim(),
         ai_allow_cloud: el.querySelector("#ctx-set-allow-cloud").checked,
         reminders_shortcut_name: el.querySelector("#ctx-set-shortcut").value.trim() || "Add WhatsApp Reminder",
+        enrich_auto_fast: el.querySelector("#ctx-set-enrich-auto-fast").checked,
+        enrich_auto_deep: el.querySelector("#ctx-set-enrich-auto-deep").value || "idle_ac",
+        enrich_idle_seconds: intField("#ctx-set-enrich-idle-seconds", 300),
+        enrich_coalesce_seconds: intField("#ctx-set-enrich-coalesce-seconds", 900),
+        enrich_fast_vlm_enabled: el.querySelector("#ctx-set-enrich-fast-vlm").checked,
+        enrich_fast_vlm_lookback_days: intField("#ctx-set-enrich-vlm-lookback", 3),
+        enrich_fast_vlm_max_blobs: intField("#ctx-set-enrich-vlm-max-blobs", 10),
+        enrich_vlm_backfill_enabled: el.querySelector("#ctx-set-enrich-vlm-backfill").checked,
       };
       const rawKey = el.querySelector("#ctx-set-api-key").value;
       if (rawKey.trim()) {
@@ -1295,13 +1392,64 @@
     keyInput.placeholder = isSet ? "Leave blank to keep saved key" : "Optional API key";
   }
 
+  function formatEnrichStatusLabel(st) {
+    if (!st || typeof st !== "object") return "Status unavailable";
+    if (st.running) {
+      const tier = String(st.running_tier || st.active_tier || "").toLowerCase();
+      if (tier === "deep") return "Running Deep…";
+      if (tier === "fast") return "Running Fast…";
+      return "Running…";
+    }
+    const deepTotal = Number(st?.pending?.deep_total ?? st?.pending?.deep?.total ?? 0) || 0;
+    const fastTotal = Number(st?.pending?.fast_total ?? st?.pending?.fast?.total ?? 0) || 0;
+    if (fastTotal > 0 && deepTotal > 0) return `${fastTotal} Fast · ${deepTotal} Deep pending`;
+    if (deepTotal > 0) return `${deepTotal} Deep pending`;
+    if (fastTotal > 0) return `${fastTotal} Fast pending`;
+    return "Up to date";
+  }
+
+  async function refreshEnrichStatus() {
+    if (!settingsOverlay) return null;
+    const statusEl = settingsOverlay.querySelector("#ctx-enrich-status-text");
+    const runBtn = settingsOverlay.querySelector("#ctx-enrich-run-deep");
+    const cancelBtn = settingsOverlay.querySelector("#ctx-enrich-cancel");
+    try {
+      const st = await apiFetch("/api/enrich/status");
+      if (!settingsOverlay) return st;
+      statusEl.textContent = formatEnrichStatusLabel(st);
+      const isRunning = Boolean(st?.running);
+      runBtn.disabled = isRunning;
+      cancelBtn.classList.toggle("hidden", !isRunning);
+      cancelBtn.disabled = !isRunning;
+      if (typeof cfg.onEnrichStatus === "function") cfg.onEnrichStatus(st);
+      return st;
+    } catch (_) {
+      if (settingsOverlay) {
+        statusEl.textContent = "Inactive";
+        runBtn.disabled = true;
+        cancelBtn.classList.add("hidden");
+      }
+      if (typeof cfg.onEnrichStatus === "function") cfg.onEnrichStatus(null);
+      return null;
+    }
+  }
+
   function closeSettings() {
+    if (enrichPollTimer !== null) {
+      clearInterval(enrichPollTimer);
+      enrichPollTimer = null;
+    }
     if (settingsOverlay) settingsOverlay.classList.add("hidden");
   }
 
   async function openSettings() {
     ensureSettingsDom();
     settingsOverlay.classList.remove("hidden");
+    if (enrichPollTimer !== null) clearInterval(enrichPollTimer);
+    enrichPollTimer = setInterval(() => {
+      refreshEnrichStatus();
+    }, 2500);
+    refreshEnrichStatus();
     try {
       const s = await apiFetch("/api/settings");
       settingsOverlay.querySelector("#ctx-set-provider").value = s.ai_provider || "apple-fm-26";
@@ -1310,6 +1458,14 @@
       settingsOverlay.querySelector("#ctx-set-allow-cloud").checked = Boolean(s.ai_allow_cloud);
       settingsOverlay.querySelector("#ctx-set-api-key").value = "";
       settingsOverlay.querySelector("#ctx-set-shortcut").value = s.reminders_shortcut_name || "Add WhatsApp Reminder";
+      settingsOverlay.querySelector("#ctx-set-enrich-auto-fast").checked = Boolean(s.enrich_auto_fast ?? true);
+      settingsOverlay.querySelector("#ctx-set-enrich-auto-deep").value = s.enrich_auto_deep || "idle_ac";
+      settingsOverlay.querySelector("#ctx-set-enrich-idle-seconds").value = String(s.enrich_idle_seconds ?? 300);
+      settingsOverlay.querySelector("#ctx-set-enrich-coalesce-seconds").value = String(s.enrich_coalesce_seconds ?? 900);
+      settingsOverlay.querySelector("#ctx-set-enrich-fast-vlm").checked = Boolean(s.enrich_fast_vlm_enabled ?? true);
+      settingsOverlay.querySelector("#ctx-set-enrich-vlm-lookback").value = String(s.enrich_fast_vlm_lookback_days ?? 3);
+      settingsOverlay.querySelector("#ctx-set-enrich-vlm-max-blobs").value = String(s.enrich_fast_vlm_max_blobs ?? 10);
+      settingsOverlay.querySelector("#ctx-set-enrich-vlm-backfill").checked = Boolean(s.enrich_vlm_backfill_enabled);
       applyKeyStatus(Boolean(s.ai_api_key_set));
     } catch (err) {
       cfg.showToast(err.message || "Failed to load AI settings");
@@ -1498,6 +1654,7 @@
     if (typeof options.getVaultParam === "function") cfg.getVaultParam = options.getVaultParam;
     if (typeof options.getMediaUrl === "function") cfg.getMediaUrl = options.getMediaUrl;
     if (typeof options.onJumpToMessage === "function") cfg.onJumpToMessage = options.onJumpToMessage;
+    if (typeof options.onEnrichStatus === "function") cfg.onEnrichStatus = options.onEnrichStatus;
     if (typeof options.showToast === "function") cfg.showToast = options.showToast;
     bindGlobalTriggers();
   }
