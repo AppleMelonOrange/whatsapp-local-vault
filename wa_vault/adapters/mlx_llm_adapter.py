@@ -14,6 +14,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import argparse
 import contextlib
 import json
+import math
 import re
 import sys
 import time
@@ -224,6 +225,23 @@ RECEIPT_SYSTEM_PROMPT = (
     "- When an image/PDF receipt attachment or OCR message exists for the payment, prefer citing that `M#` tag.\n"
     "- Resolve any missing year from the cited bubble's local timestamp.\n"
     "- Cite ONLY an exact `M#` tag present in the transcript. If no verified payment exists, return `{\"receipts\": []}`."
+)
+
+ASSIGN_TOPICS_SYSTEM_PROMPT = (
+    "You assign ONE profiled WhatsApp chat to 0-3 existing Topics/Projects from a compact "
+    "directory for a private local archive.\n\n"
+    "Output ONLY one valid JSON object with these exact keys:\n"
+    "{\n"
+    '  "assignments": [{"topic_id": "EXACT topic_id from input", "role": "short role label", "confidence": 0.0-1.0}],\n'
+    '  "new_topic_candidate": true|false,\n'
+    '  "reason": "1 short sentence explaining the assignments or why a new topic may be needed."\n'
+    "}\n\n"
+    "Rules:\n"
+    "- Cite ONLY exact `topic_id` strings present in the input `topics` directory. Never invent `topic_id`s.\n"
+    "- Assign 0 to 3 matching topics; return `assignments: []` when none genuinely match.\n"
+    "- Multi-topic chats may match multiple existing topics with a specific `role` label for each.\n"
+    "- Set `new_topic_candidate: true` only when the chat represents a substantial ongoing project, "
+    "household stream, or recurring topic not covered by the existing directory."
 )
 
 TOPIC_BRIEFING_SYSTEM_PROMPT = (
@@ -662,6 +680,50 @@ def _sanitize_topic_briefing_output(
     return data, "\n".join(text_parts)
 
 
+def _format_user_notes_block(user_notes: Any) -> str:
+    text = str(user_notes or "").strip()
+    if not text:
+        return ""
+    return f"=== HIGHEST-PRIORITY USER NOTES & CORRECTIONS ===\n{text}"
+
+
+def _sanitize_assign_topics_output(
+    parsed: dict[str, Any],
+    allowed_topic_ids: set[str],
+) -> dict[str, Any]:
+    raw_assignments = parsed.get("assignments")
+    assignments: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if isinstance(raw_assignments, list):
+        for item in raw_assignments:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("topic_id") or "").strip()
+            if tid not in allowed_topic_ids or tid in seen:
+                continue
+            seen.add(tid)
+            role = str(item.get("role") or "").strip()[:80]
+            raw_conf = item.get("confidence", 0.7)
+            if isinstance(raw_conf, bool):
+                conf = 0.7
+            else:
+                try:
+                    conf = float(raw_conf)
+                except (TypeError, ValueError):
+                    conf = 0.7
+                if not math.isfinite(conf):
+                    conf = 0.7
+            conf = round(max(0.0, min(1.0, conf)), 3)
+            assignments.append({"topic_id": tid, "role": role, "confidence": conf})
+            if len(assignments) >= 3:
+                break
+    return {
+        "assignments": assignments,
+        "new_topic_candidate": bool(parsed.get("new_topic_candidate")),
+        "reason": str(parsed.get("reason") or "").strip()[:200],
+    }
+
+
 def _build_thread_user_prompt(req: dict[str, Any]) -> str:
     chat_name = str(req.get("chat_name") or req.get("chat_jid") or "")
     chat_type = str(req.get("chat_type") or "dm")
@@ -708,6 +770,9 @@ def _build_thread_user_prompt(req: dict[str, Any]) -> str:
             parts.append(json.dumps(clean_topics, ensure_ascii=False))
     parts.append("Transcript (chronological, local time, message refs [M#] annotated):")
     parts.append(transcript or "(no messages in window)")
+    notes_block = _format_user_notes_block(req.get("user_notes"))
+    if notes_block:
+        parts.append(notes_block)
     return "\n".join(parts)
 
 
@@ -736,6 +801,9 @@ def _build_briefing_user_prompt(req: dict[str, Any]) -> str:
         header += " ==="
         parts.append(header)
         parts.append(digest or "(no digest content)")
+    notes_block = _format_user_notes_block(req.get("user_notes"))
+    if notes_block:
+        parts.append(notes_block)
     return "\n".join(parts)
 
 
@@ -756,6 +824,43 @@ def _build_profile_user_prompt(req: dict[str, Any]) -> str:
         parts.append(f"Members (sample): {', '.join(str(m) for m in members[:16])}")
     parts.append("Transcript (chronological, local time, episode gaps & replies annotated):")
     parts.append(transcript or "(no text/media messages in sample)")
+    notes_block = _format_user_notes_block(req.get("user_notes"))
+    if notes_block:
+        parts.append(notes_block)
+    return "\n".join(parts)
+
+
+def _build_assign_topics_user_prompt(req: dict[str, Any]) -> str:
+    chat_name = str(req.get("chat_name") or req.get("chat_jid") or "")
+    chat_type = str(req.get("chat_type") or "dm")
+    profile = req.get("profile") if isinstance(req.get("profile"), dict) else {}
+    topics = req.get("topics") if isinstance(req.get("topics"), list) else []
+    compact_profile = {
+        "category": profile.get("category"),
+        "relevance": profile.get("relevance"),
+        "summary": profile.get("summary"),
+        "entities": profile.get("entities") or [],
+    }
+    compact_topics = [
+        {
+            "topic_id": str(t.get("topic_id") or "").strip(),
+            "name": str(t.get("name") or "").strip(),
+            "kind": str(t.get("kind") or "other").strip(),
+            "summary": str(t.get("summary") or "").strip(),
+        }
+        for t in topics
+        if isinstance(t, dict) and str(t.get("topic_id") or "").strip()
+    ]
+    parts = [
+        f"Chat name: {chat_name}",
+        f"Chat type: {chat_type}",
+        f"Chat profile: {json.dumps(compact_profile, ensure_ascii=False)}",
+        f"Existing topics ({len(compact_topics)}):",
+        json.dumps(compact_topics, ensure_ascii=False),
+    ]
+    notes_block = _format_user_notes_block(req.get("user_notes"))
+    if notes_block:
+        parts.append(notes_block)
     return "\n".join(parts)
 
 
@@ -834,6 +939,60 @@ def main() -> None:
                 )
                 parsed = extract_json_object(raw_out)
                 clean = _sanitize_profile_output(parsed)
+                emit(
+                    {
+                        "chat_jid": chat_jid,
+                        "task": task,
+                        "engine": args.engine_id,
+                        **clean,
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    }
+                )
+            except Exception as exc:
+                emit(
+                    {
+                        "chat_jid": chat_jid,
+                        "task": task,
+                        "engine": args.engine_id,
+                        "error": str(exc),
+                    }
+                )
+        elif task == "assign_topics":
+            chat_jid = str(req.get("chat_jid") or "").strip()
+            if not chat_jid:
+                emit({"task": task, "engine": args.engine_id, "error": "Missing chat_jid"})
+                continue
+            raw_topics = req.get("topics")
+            allowed_topic_ids = (
+                {
+                    str(t.get("topic_id") or "").strip()
+                    for t in raw_topics
+                    if isinstance(t, dict) and str(t.get("topic_id") or "").strip()
+                }
+                if isinstance(raw_topics, list)
+                else set()
+            )
+            if not allowed_topic_ids:
+                emit(
+                    {
+                        "chat_jid": chat_jid,
+                        "task": task,
+                        "engine": args.engine_id,
+                        "assignments": [],
+                        "new_topic_candidate": False,
+                        "reason": "",
+                        "elapsed_ms": 0,
+                    }
+                )
+                continue
+            try:
+                raw_out = _generate(
+                    ASSIGN_TOPICS_SYSTEM_PROMPT,
+                    _build_assign_topics_user_prompt(req),
+                    min(args.max_tokens, 600),
+                )
+                parsed = extract_json_object(raw_out)
+                clean = _sanitize_assign_topics_output(parsed, allowed_topic_ids)
                 emit(
                     {
                         "chat_jid": chat_jid,

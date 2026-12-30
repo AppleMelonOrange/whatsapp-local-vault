@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -43,6 +44,12 @@ DEFAULT_THREAD_MAX_TOKENS = 2000
 DEFAULT_LLM_THREAD_MAX_CHARS = 14000
 DEFAULT_BRIEFING_MAX_CHARS = 16000
 DEFAULT_PROFILE_MAX_CHARS = 12000
+FAST_PROFILE_MAX_CHARS = 4500
+FAST_TOPICS_DIR_MAX_CHARS = 1500
+FAST_PROFILE_MIN_NEW_MSGS = 10
+DEEP_PROFILE_MIN_NEW_MSGS = 5
+PROFILE_GAP_RESYNC_SECONDS = 7 * 86400
+TOPIC_RECLUSTER_THRESHOLD = 5
 
 PROFILE_CATEGORIES: tuple[str, ...] = (
     "work_project",
@@ -132,7 +139,7 @@ DEFAULT_PREFERRED_ENGINES: dict[str, list[str]] = {
     "actions": [DEFAULT_LLM_ENGINE, "apple-fm-26"],
     "receipt": [DEFAULT_LLM_ENGINE, "apple-fm-26"],
     "topic_briefing": [DEFAULT_LLM_ENGINE],
-    "profile_chat": [DEFAULT_LLM_ENGINE],
+    "profile_chat": [DEFAULT_LLM_ENGINE, THREAD_ENGINE_ID],
     "cluster_topics": [DEFAULT_LLM_ENGINE],
 }
 
@@ -1008,6 +1015,179 @@ def _watermark_fields(row: dict[str, Any]) -> tuple[float, str]:
     return _parse_source_max_ts(row.get("source_max_ts")), str(row.get("source_sig") or "")
 
 
+def compute_source_sig(payload: Any) -> str:
+    """Return canonical 16-hex SHA-256 prefix over sorted compact JSON."""
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def chat_profile_source_sig(
+    msg_count: int,
+    max_ts: float,
+    media_text_count: int,
+    max_chat_annot_updated_at: str,
+) -> str:
+    return compute_source_sig(
+        [
+            int(msg_count),
+            round(float(max_ts or 0.0), 3),
+            int(media_text_count),
+            str(max_chat_annot_updated_at or ""),
+        ]
+    )
+
+
+def thread_window_source_sig(
+    msg_count: int,
+    max_ts: float,
+    media_text_count: int,
+    max_window_annot_updated_at: str,
+    *,
+    task: str = "",
+    anchor_stanza_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> str:
+    payload: list[Any] = [
+        int(msg_count),
+        round(float(max_ts or 0.0), 3),
+        int(media_text_count),
+        str(max_window_annot_updated_at or ""),
+    ]
+    if str(task or "") == "receipt":
+        payload.append(
+            compute_source_sig(sorted(set(str(s) for s in (anchor_stanza_ids or ()) if str(s))))
+        )
+    return compute_source_sig(payload)
+
+
+def topic_briefing_source_sig(
+    member_entries: list[tuple[str, str, str, str, float]] | tuple[tuple[str, str, str, str, float], ...],
+    max_topic_annot_updated_at: str,
+) -> str:
+    normalized = sorted(
+        (str(cj), str(role), str(min_sig), str(act_sig), round(float(max_ts or 0.0), 3))
+        for cj, role, min_sig, act_sig, max_ts in member_entries
+    )
+    return compute_source_sig([normalized, str(max_topic_annot_updated_at or "")])
+
+
+def assign_topics_source_sig(
+    profile_sig: str,
+    topic_ids: list[str] | set[str] | tuple[str, ...],
+) -> str:
+    return compute_source_sig(
+        [str(profile_sig or ""), sorted(set(str(t) for t in topic_ids if str(t)))]
+    )
+
+
+def _format_annotations_info(rows: list[sqlite3.Row]) -> tuple[str, str]:
+    if not rows:
+        return "", ""
+    ordered = sorted(
+        rows,
+        key=lambda r: (str(r["target_type"] or ""), str(r["target_key"] or ""), int(r["id"] or 0)),
+    )
+    # Hash full sorted annotation identity/content so same-second adds, edits, or deletions of older notes invalidate watermarks.
+    version_sig = compute_source_sig(
+        [
+            (
+                int(r["id"] or 0),
+                str(r["target_type"] or ""),
+                str(r["target_key"] or ""),
+                str(r["kind"] or ""),
+                str(r["note_text"] or ""),
+                str(r["updated_at"] or ""),
+            )
+            for r in ordered
+        ]
+    )
+    lines = []
+    for r in ordered:
+        note = str(r["note_text"] or "").strip()
+        if not note:
+            continue
+        lines.append(f"- [{r['kind']}] ({r['target_type']}:{r['target_key']}) {note}")
+    return version_sig, "\n".join(lines)
+
+
+def _chat_annotations_info(
+    enrich_conn: sqlite3.Connection | None,
+    chat_jid: str,
+) -> tuple[str, str]:
+    """Return (max_updated_at, formatted_notes) for chat/profile/message annotations belonging to chat_jid."""
+    if enrich_conn is None or not chat_jid or not has_user_annotations_table(enrich_conn):
+        return "", ""
+    msg_prefix = f"{chat_jid}:"
+    rows = enrich_conn.execute(
+        """
+        SELECT id, target_type, target_key, chat_jid, kind, note_text, updated_at
+        FROM user_annotations
+        WHERE (target_type IN ('chat', 'profile') AND target_key = ?)
+           OR (target_type = 'message' AND (chat_jid = ? OR substr(target_key, 1, ?) = ?))
+        """,
+        (chat_jid, chat_jid, len(msg_prefix), msg_prefix),
+    ).fetchall()
+    return _format_annotations_info(rows)
+
+
+def _window_annotations_info(
+    enrich_conn: sqlite3.Connection | None,
+    chat_jid: str,
+    window_key: str,
+    stanza_ids: set[str],
+) -> tuple[str, str]:
+    """Return (max_updated_at, formatted_notes) for chat/profile, window-scoped, and in-window message notes."""
+    if enrich_conn is None or not chat_jid or not has_user_annotations_table(enrich_conn):
+        return "", ""
+    win_exact = f"{chat_jid}|{window_key}"
+    win_prefix = f"{chat_jid}|{window_key}|"
+    msg_prefix = f"{chat_jid}:"
+    rows = enrich_conn.execute(
+        """
+        SELECT id, target_type, target_key, chat_jid, kind, note_text, updated_at
+        FROM user_annotations
+        WHERE (target_type IN ('chat', 'profile') AND target_key = ?)
+           OR (target_type IN ('minutes', 'action', 'receipt')
+               AND (target_key = ? OR substr(target_key, 1, ?) = ?))
+           OR (target_type = 'message' AND (chat_jid = ? OR substr(target_key, 1, ?) = ?))
+        """,
+        (chat_jid, win_exact, len(win_prefix), win_prefix, chat_jid, len(msg_prefix), msg_prefix),
+    ).fetchall()
+    matched: list[sqlite3.Row] = []
+    for r in rows:
+        if str(r["target_type"]) == "message":
+            tk = str(r["target_key"] or "")
+            if tk.startswith(msg_prefix):
+                stz = tk[len(msg_prefix) :]
+            elif str(r["chat_jid"] or "") == chat_jid:
+                stz = tk
+            else:
+                continue
+            if stz not in stanza_ids:
+                continue
+        matched.append(r)
+    return _format_annotations_info(matched)
+
+
+def _topic_annotations_info(
+    enrich_conn: sqlite3.Connection | None,
+    topic_id: str,
+) -> tuple[str, str]:
+    """Return (max_updated_at, formatted_notes) for topic and briefing annotations matching topic_id."""
+    if enrich_conn is None or not topic_id or not has_user_annotations_table(enrich_conn):
+        return "", ""
+    brief_prefix = f"{topic_id}|"
+    rows = enrich_conn.execute(
+        """
+        SELECT id, target_type, target_key, chat_jid, kind, note_text, updated_at
+        FROM user_annotations
+        WHERE (target_type = 'topic' AND target_key = ?)
+           OR (target_type = 'briefing' AND (target_key = ? OR substr(target_key, 1, ?) = ?))
+        """,
+        (topic_id, topic_id, len(brief_prefix), brief_prefix),
+    ).fetchall()
+    return _format_annotations_info(rows)
+
+
 def upsert_thread_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
     """Persist one thread-window enrichment row. Returns False if row is an error or invalid."""
     if row.get("error"):
@@ -1658,35 +1838,65 @@ def _load_media_context_by_sha(
     return out, labels_by_sha
 
 
-def _load_best_chat_profiles(
+def _load_best_chat_profile_rows(
     enrich_conn: sqlite3.Connection | None,
 ) -> dict[str, dict[str, Any]]:
     if enrich_conn is None or not has_chat_profiles_table(enrich_conn):
         return {}
     rows = enrich_conn.execute(
-        "SELECT chat_jid, engine, category, relevance, summary, entities_json FROM chat_profiles"
+        """
+        SELECT chat_jid, engine, category, relevance, summary, entities_json,
+               data_json, created_at, source_max_ts, source_sig
+        FROM chat_profiles
+        """
     ).fetchall()
-    best_rank: dict[str, tuple[int, str]] = {}
-    profiles: dict[str, dict[str, Any]] = {}
+    grouped: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
-        cj = str(r["chat_jid"])
-        eng = str(r["engine"])
-        rank = preferred_engine_rank("profile_chat", eng)
-        if cj in best_rank and rank >= best_rank[cj]:
+        grouped.setdefault(str(r["chat_jid"]), []).append(r)
+    profiles: dict[str, dict[str, Any]] = {}
+    for cj, group in grouped.items():
+        best = pick_best_enrichment_row(group, "profile_chat")
+        if best is None:
             continue
-        best_rank[cj] = rank
         try:
-            parsed_ent = json.loads(r["entities_json"] or "[]")
+            parsed_ent = json.loads(best["entities_json"] or "[]")
             entities = [str(e).strip() for e in parsed_ent if str(e).strip()] if isinstance(parsed_ent, list) else []
         except (TypeError, json.JSONDecodeError):
             entities = []
+        data_obj: dict[str, Any] = {}
+        raw_data = best["data_json"]
+        if isinstance(raw_data, str) and raw_data.strip():
+            try:
+                parsed_data = json.loads(raw_data)
+                if isinstance(parsed_data, dict):
+                    data_obj = parsed_data
+            except json.JSONDecodeError:
+                data_obj = {}
         profiles[cj] = {
-            "category": str(r["category"]),
-            "relevance": str(r["relevance"]),
-            "summary": str(r["summary"] or ""),
+            "engine": str(best["engine"]),
+            "category": str(best["category"]),
+            "relevance": str(best["relevance"]),
+            "summary": str(best["summary"] or ""),
             "entities": entities,
+            "data_json": data_obj,
+            "source_max_ts": _parse_source_max_ts(best["source_max_ts"]),
+            "source_sig": str(best["source_sig"] or ""),
         }
     return profiles
+
+
+def _load_best_chat_profiles(
+    enrich_conn: sqlite3.Connection | None,
+) -> dict[str, dict[str, Any]]:
+    return {
+        cj: {
+            "category": p["category"],
+            "relevance": p["relevance"],
+            "summary": p["summary"],
+            "entities": p["entities"],
+        }
+        for cj, p in _load_best_chat_profile_rows(enrich_conn).items()
+    }
 
 
 def _pick_preferred_cluster_engine(
@@ -1811,7 +2021,7 @@ def pending_thread_windows(
     eff_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
 
     with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
-        done_keys: set[tuple[str, str]] = set()
+        existing_by_cw: dict[tuple[str, str], sqlite3.Row] = {}
         if not refresh and reader.enrich_conn is not None and has_thread_enrich_table(reader.enrich_conn):
             where = ["task = ?", "engine = ?"]
             params: list[Any] = [task, engine]
@@ -1822,10 +2032,10 @@ def pending_thread_windows(
                 where.append("window_key = ?")
                 params.append(window_key)
             for r in reader.enrich_conn.execute(
-                f"SELECT chat_jid, window_key FROM thread_enrichments WHERE {' AND '.join(where)}",
+                f"SELECT chat_jid, window_key, source_max_ts, source_sig FROM thread_enrichments WHERE {' AND '.join(where)}",
                 params,
             ).fetchall():
-                done_keys.add((str(r["chat_jid"]), str(r["window_key"])))
+                existing_by_cw[(str(r["chat_jid"]), str(r["window_key"]))] = r
 
         chat_profiles = _load_best_chat_profiles(reader.enrich_conn)
         topics_by_chat = _load_topics_by_chat(reader.enrich_conn, preferred_engine=engine)
@@ -1879,8 +2089,6 @@ def pending_thread_windows(
                 stz = str(mr["stanza_id"] or "")
                 wkey = window_key_for_ts(ts_val, window=window)
                 if window_key and wkey != window_key:
-                    continue
-                if (cj, wkey) in done_keys:
                     continue
                 key = (cj, stz)
                 row = dict(mr)
@@ -1949,51 +2157,78 @@ def pending_thread_windows(
                 }
             )
 
-    if cutoff_ts is not None:
-        grouped = {
-            kw: msgs
-            for kw, msgs in grouped.items()
-            if max(m["_sent_ts"] for m in msgs) >= cutoff_ts
-        }
-    if not grouped:
-        return []
-
-    ordered_keys = sorted(
-        grouped.keys(),
-        key=lambda kw: (kw[1], max(m["_sent_ts"] for m in grouped[kw]), kw[0]),
-        reverse=newest_first,
-    )
-    if limit is not None and limit >= 0:
-        ordered_keys = ordered_keys[:limit]
-
-    payloads: list[dict[str, Any]] = []
-    for cj, wkey in ordered_keys:
-        msgs = sorted(grouped[(cj, wkey)], key=lambda m: (m["_sent_ts"], m["stanza_id"]))
-        window_start = msgs[0]["ts"]
-        window_end = msgs[-1]["ts"]
-        packed_rich, truncated, receipt_anchor_count = _pack_window_messages(
-            msgs,
-            task=task,
-            max_chars=eff_max_chars,
-            max_tokens=eff_max_tokens,
-            enforce_tokens=enforce_tokens,
-            tz=eff_tz,
-            media_labels_by_sha=media_labels_by_sha,
-        )
-        transcript, ref_map = format_time_aware_transcript(packed_rich, tz=eff_tz)
-        packed_compat = [
-            {
-                "stanza_id": m["stanza_id"],
-                "ts": m["ts"],
-                "sender": m["sender"],
-                "text": m["text"],
-                "media_text": m["media_text"],
+        if cutoff_ts is not None:
+            grouped = {
+                kw: msgs
+                for kw, msgs in grouped.items()
+                if max(m["_sent_ts"] for m in msgs) >= cutoff_ts
             }
-            for m in packed_rich
-        ]
-        tz_label = datetime.fromtimestamp(msgs[-1]["_sent_ts"], tz=eff_tz).tzname() or str(eff_tz)
-        payloads.append(
-            {
+        if not grouped:
+            return []
+
+        ordered_keys = sorted(
+            grouped.keys(),
+            key=lambda kw: (kw[1], max(m["_sent_ts"] for m in grouped[kw]), kw[0]),
+            reverse=newest_first,
+        )
+
+        payloads: list[dict[str, Any]] = []
+        for cj, wkey in ordered_keys:
+            if limit is not None and limit >= 0 and len(payloads) >= limit:
+                break
+            msgs = sorted(grouped[(cj, wkey)], key=lambda m: (m["_sent_ts"], m["stanza_id"]))
+            window_msg_count = len(msgs)
+            window_max_ts = max(m["_sent_ts"] for m in msgs)
+            window_media_text_count = sum(1 for m in msgs if m.get("media_text"))
+            stanza_ids = {m["stanza_id"] for m in msgs if m.get("stanza_id")}
+            max_annot_updated_at, user_notes = _window_annotations_info(
+                reader.enrich_conn, cj, wkey, stanza_ids
+            )
+            anchor_stanza_ids = (
+                [
+                    msgs[i]["stanza_id"]
+                    for i in find_receipt_anchor_indices(msgs, media_labels_by_sha)
+                ]
+                if task == "receipt"
+                else None
+            )
+            source_sig = thread_window_source_sig(
+                window_msg_count,
+                window_max_ts,
+                window_media_text_count,
+                max_annot_updated_at,
+                task=task,
+                anchor_stanza_ids=anchor_stanza_ids,
+            )
+            if not refresh:
+                existing = existing_by_cw.get((cj, wkey))
+                if existing is not None and not is_enrichment_stale(existing, window_max_ts, source_sig):
+                    continue
+
+            window_start = msgs[0]["ts"]
+            window_end = msgs[-1]["ts"]
+            packed_rich, truncated, receipt_anchor_count = _pack_window_messages(
+                msgs,
+                task=task,
+                max_chars=eff_max_chars,
+                max_tokens=eff_max_tokens,
+                enforce_tokens=enforce_tokens,
+                tz=eff_tz,
+                media_labels_by_sha=media_labels_by_sha,
+            )
+            transcript, ref_map = format_time_aware_transcript(packed_rich, tz=eff_tz)
+            packed_compat = [
+                {
+                    "stanza_id": m["stanza_id"],
+                    "ts": m["ts"],
+                    "sender": m["sender"],
+                    "text": m["text"],
+                    "media_text": m["media_text"],
+                }
+                for m in packed_rich
+            ]
+            tz_label = datetime.fromtimestamp(msgs[-1]["_sent_ts"], tz=eff_tz).tzname() or str(eff_tz)
+            payload: dict[str, Any] = {
                 "chat_jid": cj,
                 "window_key": wkey,
                 "chat_name": chat_names.get(cj, cj),
@@ -2013,8 +2248,12 @@ def pending_thread_windows(
                 "message_count": len(packed_compat),
                 "total_messages": len(msgs),
                 "truncated": truncated,
+                "_source_max_ts": window_max_ts,
+                "_source_sig": source_sig,
             }
-        )
+            if user_notes:
+                payload["user_notes"] = user_notes
+            payloads.append(payload)
     return payloads
 
 
@@ -2949,7 +3188,7 @@ def run_thread_enrich(
 
                 llm_reqs: list[dict[str, Any]] = []
                 for r in reqs:
-                    if task == "receipt" and is_llm_engine and r.get("receipt_anchor_count", 0) == 0:
+                    if task == "receipt" and r.get("receipt_anchor_count", 0) == 0:
                         empty_row = {
                             "chat_jid": r["chat_jid"],
                             "window_key": r["window_key"],
@@ -2967,6 +3206,8 @@ def run_thread_enrich(
                                 "truncated": r["truncated"],
                             },
                             "elapsed_ms": 0,
+                            "source_max_ts": r["_source_max_ts"],
+                            "source_sig": r["_source_sig"],
                         }
                         if upsert_thread_enrichment(econn, empty_row):
                             eng_skipped_no_anchors += 1
@@ -3018,6 +3259,8 @@ def run_thread_enrich(
                             if mk not in data_obj:
                                 data_obj[mk] = meta[mk]
                         merged_obj["data_json"] = data_obj
+                        merged_obj["source_max_ts"] = meta["_source_max_ts"]
+                        merged_obj["source_sig"] = meta["_source_sig"]
                     if not str(merged_obj.get("text") or "").strip():
                         merged_obj["text"] = _fallback_thread_text(
                             str(merged_obj.get("task") or task),
@@ -3391,21 +3634,23 @@ def pending_profile_chats(
     if not has_any_layer(vault_dir, overlay_dir):
         return []
     eff_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
+    is_fast = engine == THREAD_ENGINE_ID
+    eff_max_chars = min(max_chars, FAST_PROFILE_MAX_CHARS) if is_fast else max_chars
 
     with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
-        done_jids: set[str] = set()
+        existing_by_chat: dict[str, sqlite3.Row] = {}
         if not refresh and reader.enrich_conn is not None and has_chat_profiles_table(reader.enrich_conn):
             if chat_jid:
                 rows = reader.enrich_conn.execute(
-                    "SELECT chat_jid FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                    "SELECT chat_jid, data_json, source_max_ts, source_sig FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
                     (engine, chat_jid),
                 ).fetchall()
             else:
                 rows = reader.enrich_conn.execute(
-                    "SELECT chat_jid FROM chat_profiles WHERE engine = ?",
+                    "SELECT chat_jid, data_json, source_max_ts, source_sig FROM chat_profiles WHERE engine = ?",
                     (engine,),
                 ).fetchall()
-            done_jids = {str(r["chat_jid"]) for r in rows}
+            existing_by_chat = {str(r["chat_jid"]): r for r in rows}
 
         # Deterministic cutoff relative to the latest non-system message across the entire vault.
         vault_max_ts = _vault_max_message_ts(reader) if active_days is not None else None
@@ -3458,8 +3703,6 @@ def pending_profile_chats(
                     slot[mjid] = (is_act, dname)
             for mr in conn.execute(msg_sql, msg_params).fetchall():
                 cj = str(mr["chat_jid"])
-                if cj in done_jids:
-                    continue
                 stz = str(mr["stanza_id"] or "")
                 key = (cj, stz)
                 row = dict(mr)
@@ -3520,6 +3763,55 @@ def pending_profile_chats(
         candidates: list[tuple[float, str, dict[str, Any]]] = []
         for cj, rows in by_chat.items():
             rows.sort(key=lambda r: (float(r["sent_ts"]), str(r.get("stanza_id") or "")))
+            latest_ts = float(rows[-1]["sent_ts"])
+            msg_count = len(rows)
+            media_text_count = 0
+            for r in rows:
+                sha = str(r["media_sha256"]) if r.get("media_sha256") else ""
+                media_text, _, _ = media_ctx.get(sha, ("", False, ""))
+                if media_text:
+                    media_text_count += 1
+            max_annot_updated_at, user_notes = _chat_annotations_info(reader.enrich_conn, cj)
+            source_sig = chat_profile_source_sig(
+                msg_count, latest_ts, media_text_count, max_annot_updated_at
+            )
+
+            existing = existing_by_chat.get(cj) if not refresh else None
+            if existing is not None:
+                if not is_enrichment_stale(existing, latest_ts, source_sig):
+                    continue
+                prev_max_ts = float(existing["source_max_ts"] or 0.0)
+                row_sig = str(existing["source_sig"] or "")
+                prev_data: dict[str, Any] = {}
+                raw_prev = existing["data_json"]
+                if isinstance(raw_prev, str) and raw_prev.strip():
+                    try:
+                        parsed_prev = json.loads(raw_prev)
+                        if isinstance(parsed_prev, dict):
+                            prev_data = parsed_prev
+                    except json.JSONDecodeError:
+                        prev_data = {}
+                prev_stats = prev_data.get("structural_stats")
+                prev_total = prev_stats.get("total_messages") if isinstance(prev_stats, dict) else None
+                delta_msgs = (
+                    msg_count - prev_total
+                    if isinstance(prev_total, int) and not isinstance(prev_total, bool)
+                    else None
+                )
+                prev_annot = str(prev_data.get("annot_updated_at") or "")
+                annot_changed = bool(row_sig) and (max_annot_updated_at != prev_annot)
+                gap_s = latest_ts - prev_max_ts
+                sig_only_change = bool(row_sig) and (latest_ts <= prev_max_ts) and (source_sig != row_sig)
+                min_new_msgs = FAST_PROFILE_MIN_NEW_MSGS if is_fast else DEEP_PROFILE_MIN_NEW_MSGS
+                should_run = (
+                    (delta_msgs is not None and delta_msgs >= min_new_msgs)
+                    or (gap_s > PROFILE_GAP_RESYNC_SECONDS)
+                    or annot_changed
+                    or (not is_fast and sig_only_change)
+                )
+                if not should_run:
+                    continue
+
             act_list = active_member_jids_by_chat.get(cj, [])
             member_names: list[str] = []
             seen_names: set[str] = set()
@@ -3572,12 +3864,12 @@ def pending_profile_chats(
             )
             transcript, sample_msgs = _select_recent_contiguous_transcript(
                 content_msgs,
-                max_chars=max_chars,
+                max_chars=eff_max_chars,
                 tz=eff_tz,
             )
-            latest_ts = float(stats["latest_ts"] or 0.0)
-            tz_label = datetime.fromtimestamp(latest_ts, tz=eff_tz).tzname() or str(eff_tz)
-            payload = {
+            stats_latest_ts = float(stats["latest_ts"] or 0.0)
+            tz_label = datetime.fromtimestamp(stats_latest_ts, tz=eff_tz).tzname() or str(eff_tz)
+            payload: dict[str, Any] = {
                 "task": "profile_chat",
                 "chat_jid": cj,
                 "chat_name": chat_names.get(cj, cj),
@@ -3588,8 +3880,14 @@ def pending_profile_chats(
                 "transcript": transcript,
                 "_latest_msg_ts": stats["latest_ts"],
                 "_sample_msg_count": len(sample_msgs),
+                "_source_max_ts": stats_latest_ts,
+                "_source_sig": source_sig,
+                "_annot_updated_at": max_annot_updated_at,
+                "_media_text_count": media_text_count,
             }
-            candidates.append((latest_ts, cj, payload))
+            if user_notes:
+                payload["user_notes"] = user_notes
+            candidates.append((stats_latest_ts, cj, payload))
 
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=newest_first)
     if limit is not None and limit >= 0:
@@ -3695,7 +3993,11 @@ def run_profile_chats(
                 data_obj.setdefault("structural_stats", meta["structural_stats"])
                 data_obj.setdefault("latest_msg_ts", meta["_latest_msg_ts"])
                 data_obj.setdefault("sample_msg_count", meta["_sample_msg_count"])
+                data_obj.setdefault("media_text_count", meta["_media_text_count"])
+                data_obj["annot_updated_at"] = meta["_annot_updated_at"]
                 merged["data_json"] = data_obj
+                merged["source_max_ts"] = meta["_source_max_ts"]
+                merged["source_sig"] = meta["_source_sig"]
             if upsert_chat_profile(econn, merged):
                 written += 1
                 pending_commit += 1
@@ -3924,18 +4226,540 @@ def build_topic_candidate_graph(
     return chats_list, edges_list
 
 
+def format_topic_directory(
+    topics: list[dict[str, Any]],
+    *,
+    max_chars: int | None = None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Format compact topic directory entries (optionally capped to max_chars JSON) and return allowed topic_ids."""
+    out: list[dict[str, Any]] = []
+    allowed_ids: set[str] = set()
+    for t in topics:
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("topic_id") or "").strip()
+        if not tid or tid in allowed_ids:
+            continue
+        summary_clean = _clean_single_line(str(t.get("summary") or ""))
+        if max_chars is not None and len(summary_clean) > 120:
+            summary_clean = summary_clean[:117] + "..."
+        entry = {
+            "topic_id": tid,
+            "name": _clean_single_line(str(t.get("name") or tid)),
+            "kind": str(t.get("kind") or "other").strip() or "other",
+            "summary": summary_clean,
+        }
+        if max_chars is not None:
+            cand_json = json.dumps([*out, entry], ensure_ascii=False)
+            if len(cand_json) > max_chars:
+                continue
+        out.append(entry)
+        allowed_ids.add(tid)
+    return out, allowed_ids
+
+
+def upsert_topic_assignments(
+    conn: sqlite3.Connection,
+    *,
+    cluster_engine: str,
+    assigned_by: str,
+    chat_jid: str,
+    assignments: list[dict[str, Any]],
+    source_sig: str,
+    updated_at: str | None = None,
+) -> int:
+    """Atomically replace topic_chats rows for one (cluster_engine, chat_jid) against existing topic_clusters."""
+    eng = str(cluster_engine or "").strip()
+    assigner = str(assigned_by or "").strip()
+    cj = str(chat_jid or "").strip()
+    if not eng or not assigner or not cj:
+        raise ValueError("cluster_engine, assigned_by, and chat_jid must be non-empty")
+    ts_iso = str(updated_at or _now_iso())
+    sig_str = str(source_sig or "")
+
+    was_in_tx = conn.in_transaction
+    conn.execute("SAVEPOINT upsert_topic_assign_sp")
+    try:
+        valid_ids = {
+            str(r["topic_id"])
+            for r in conn.execute(
+                "SELECT topic_id FROM topic_clusters WHERE engine = ?",
+                (eng,),
+            ).fetchall()
+        }
+        rows_to_insert: list[tuple[Any, ...]] = []
+        seen: set[str] = set()
+        for item in assignments:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("topic_id") or "").strip()
+            if tid not in valid_ids or tid in seen:
+                continue
+            seen.add(tid)
+            role_raw = str(item.get("role") or "").strip()[:80]
+            role = role_raw if role_raw else None
+            conf_raw = item.get("confidence")
+            if isinstance(conf_raw, (int, float)) and not isinstance(conf_raw, bool) and math.isfinite(float(conf_raw)):
+                conf: float | None = round(max(0.0, min(1.0, float(conf_raw))), 4)
+            else:
+                conf = None
+            rows_to_insert.append((tid, eng, cj, role, conf, assigner, sig_str, ts_iso))
+            if len(rows_to_insert) >= 3:
+                break
+
+        conn.execute(
+            "DELETE FROM topic_chats WHERE engine = ? AND chat_jid = ?",
+            (eng, cj),
+        )
+        if rows_to_insert:
+            conn.executemany(
+                """
+                INSERT INTO topic_chats
+                    (topic_id, engine, chat_jid, role, confidence, assigned_by, source_sig, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+        conn.execute("RELEASE SAVEPOINT upsert_topic_assign_sp")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT upsert_topic_assign_sp")
+        conn.execute("RELEASE SAVEPOINT upsert_topic_assign_sp")
+        raise
+    if not was_in_tx:
+        conn.commit()
+    return len(rows_to_insert)
+
+
+def pending_assign_topics(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    chat_jid: str | None = None,
+    limit: int | None = None,
+    refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """Derive pending incremental Stage 2 assign_topics payloads anchored on the canonical Deep topic graph."""
+    if not has_enrich_db(vault_dir) or not has_any_layer(vault_dir, overlay_dir):
+        return []
+    is_fast = engine == THREAD_ENGINE_ID
+
+    with LayeredVaultReader(vault_dir, overlay_dir=overlay_dir) as reader:
+        if reader.enrich_conn is None or not has_chat_profiles_table(reader.enrich_conn):
+            return []
+        cluster_engine = _pick_preferred_cluster_engine(reader.enrich_conn, DEFAULT_LLM_ENGINE)
+        if cluster_engine is None or cluster_engine == THREAD_ENGINE_ID:
+            return []
+        topic_rows = reader.enrich_conn.execute(
+            """
+            SELECT topic_id, name, kind, summary
+            FROM topic_clusters
+            WHERE engine = ?
+            ORDER BY topic_id
+            """,
+            (cluster_engine,),
+        ).fetchall()
+        if not topic_rows:
+            return []
+
+        all_topic_ids = [str(r["topic_id"]) for r in topic_rows]
+        dir_max_chars = FAST_TOPICS_DIR_MAX_CHARS if is_fast else None
+        topics_dir, allowed_topic_ids = format_topic_directory(
+            [dict(r) for r in topic_rows],
+            max_chars=dir_max_chars,
+        )
+        if not allowed_topic_ids:
+            return []
+
+        tc_where = ["engine = ?"]
+        tc_params: list[Any] = [cluster_engine]
+        if chat_jid:
+            tc_where.append("chat_jid = ?")
+            tc_params.append(chat_jid)
+        existing_tc_by_chat: dict[str, list[sqlite3.Row]] = {}
+        for r in reader.enrich_conn.execute(
+            f"SELECT chat_jid, topic_id, assigned_by, source_sig, updated_at FROM topic_chats WHERE {' AND '.join(tc_where)}",
+            tc_params,
+        ).fetchall():
+            existing_tc_by_chat.setdefault(str(r["chat_jid"]), []).append(r)
+
+        profiles: dict[str, dict[str, Any]] = {}
+        if is_fast:
+            for cj, prof in _load_best_chat_profile_rows(reader.enrich_conn).items():
+                if chat_jid and cj != chat_jid:
+                    continue
+                if prof["relevance"] == "noise":
+                    continue
+                profiles[cj] = prof
+        else:
+            p_where = ["engine = ?", "relevance != 'noise'"]
+            p_params: list[Any] = [engine]
+            if chat_jid:
+                p_where.append("chat_jid = ?")
+                p_params.append(chat_jid)
+            for r in reader.enrich_conn.execute(
+                f"""
+                SELECT chat_jid, category, relevance, summary, entities_json, data_json, source_max_ts, source_sig
+                FROM chat_profiles
+                WHERE {' AND '.join(p_where)}
+                ORDER BY chat_jid
+                """,
+                p_params,
+            ).fetchall():
+                try:
+                    parsed_ent = json.loads(r["entities_json"] or "[]")
+                    entities = [str(e).strip() for e in parsed_ent if str(e).strip()] if isinstance(parsed_ent, list) else []
+                except (TypeError, json.JSONDecodeError):
+                    entities = []
+                data_obj: dict[str, Any] = {}
+                raw_data = r["data_json"]
+                if isinstance(raw_data, str) and raw_data.strip():
+                    try:
+                        parsed_data = json.loads(raw_data)
+                        if isinstance(parsed_data, dict):
+                            data_obj = parsed_data
+                    except json.JSONDecodeError:
+                        data_obj = {}
+                profiles[str(r["chat_jid"])] = {
+                    "engine": engine,
+                    "category": str(r["category"]),
+                    "relevance": str(r["relevance"]),
+                    "summary": str(r["summary"] or ""),
+                    "entities": entities,
+                    "data_json": data_obj,
+                    "source_max_ts": _parse_source_max_ts(r["source_max_ts"]),
+                    "source_sig": str(r["source_sig"] or ""),
+                }
+
+        if not profiles:
+            return []
+
+        chat_names: dict[str, str] = {}
+        chat_types: dict[str, str] = {}
+        sorted_cids = sorted(profiles.keys())
+        ph = ",".join("?" for _ in sorted_cids)
+        for conn, is_main in ((reader.overlay_conn, False), (reader.main_conn, True)):
+            if conn is None:
+                continue
+            for cr in conn.execute(
+                f"SELECT chat_jid, display_name, chat_type FROM chats WHERE chat_jid IN ({ph})",
+                sorted_cids,
+            ).fetchall():
+                cj = str(cr["chat_jid"])
+                dn = str(cr["display_name"] or "").strip()
+                ct = str(cr["chat_type"] or "").strip()
+                if dn and (is_main or cj not in chat_names):
+                    chat_names[cj] = dn
+                if ct and (is_main or cj not in chat_types):
+                    chat_types[cj] = ct
+
+        marker_key = "fast_topic_assign_sig" if is_fast else "topic_assign_sig"
+        payloads: list[dict[str, Any]] = []
+        for cj in sorted_cids:
+            if limit is not None and limit >= 0 and len(payloads) >= limit:
+                break
+            prof = profiles[cj]
+            target_sig = assign_topics_source_sig(prof["source_sig"], all_topic_ids)
+            tc_rows = existing_tc_by_chat.get(cj, [])
+            if not refresh:
+                if tc_rows:
+                    if is_fast:
+                        # Protect both active and legacy Deep assignments from Fast downgrade/overwrite.
+                        if any(str(r["assigned_by"] or "") != THREAD_ENGINE_ID for r in tc_rows):
+                            continue
+                        if all(str(r["source_sig"] or "") == target_sig for r in tc_rows):
+                            continue
+                    else:
+                        all_fresh = True
+                        prof_ts = float(prof["source_max_ts"] or 0.0)
+                        for r in tc_rows:
+                            row_assigner = str(r["assigned_by"] or "")
+                            row_sig = str(r["source_sig"] or "")
+                            if row_assigner == THREAD_ENGINE_ID:
+                                all_fresh = False
+                                break
+                            if not row_sig:
+                                upd_at = str(r["updated_at"] or "")
+                                upd_epoch = _parse_iso_epoch(upd_at)
+                                if upd_at and upd_epoch > 0.0 and prof_ts > upd_epoch:
+                                    all_fresh = False
+                                    break
+                            elif row_sig != target_sig:
+                                all_fresh = False
+                                break
+                        if all_fresh:
+                            continue
+                else:
+                    if str(prof.get("data_json", {}).get(marker_key) or "") == target_sig:
+                        continue
+            _, user_notes = _chat_annotations_info(reader.enrich_conn, cj)
+            payload: dict[str, Any] = {
+                "task": "assign_topics",
+                "chat_jid": cj,
+                "chat_name": chat_names.get(cj, cj),
+                "chat_type": chat_types.get(cj, "group" if cj.endswith("@g.us") else "dm"),
+                "profile": {
+                    "category": prof["category"],
+                    "relevance": prof["relevance"],
+                    "summary": prof["summary"],
+                    "entities": prof["entities"],
+                },
+                "topics": topics_dir,
+                "_cluster_engine": cluster_engine,
+                "_profile_engine": prof["engine"],
+                "_source_sig": target_sig,
+                "_allowed_topic_ids": allowed_topic_ids,
+            }
+            if user_notes:
+                payload["user_notes"] = user_notes
+            payloads.append(payload)
+    return payloads
+
+
+def run_assign_topics(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    engine: str = DEFAULT_LLM_ENGINE,
+    chat_jid: str | None = None,
+    limit: int | None = None,
+    refresh: bool = False,
+    runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    batch_commit: int = 5,
+) -> dict[str, Any]:
+    """Run incremental Stage 2 assign_topics into enrich.sqlite (topic_chats)."""
+    t0 = time.monotonic()
+    db_path = init_enrich_db(vault_dir)
+    reqs = pending_assign_topics(
+        vault_dir,
+        overlay_dir=overlay_dir,
+        engine=engine,
+        chat_jid=chat_jid,
+        limit=limit,
+        refresh=refresh,
+    )
+    if progress_cb:
+        progress_cb(f"[{engine}] task=assign_topics pending={len(reqs)}")
+
+    if not reqs:
+        if db_path.is_file():
+            chmod_private(db_path)
+        return {
+            "vault_dir": str(vault_dir),
+            "scope": "assign_topics",
+            "engine": engine,
+            "pending": 0,
+            "assigned": 0,
+            "chats_updated": 0,
+            "errors": 0,
+            "sample_errors": [],
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    if runner is None:
+        try:
+            cmd, extra_env, _ = resolve_adapter_command(engine)
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(f"[{engine}] skipped: {exc}")
+            if db_path.is_file():
+                chmod_private(db_path)
+            return {
+                "vault_dir": str(vault_dir),
+                "scope": "assign_topics",
+                "engine": engine,
+                "pending": len(reqs),
+                "assigned": 0,
+                "chats_updated": 0,
+                "errors": 1,
+                "sample_errors": [{"error": str(exc)}],
+                "error_detail": str(exc),
+                "elapsed_s": round(time.monotonic() - t0, 2),
+            }
+        exec_runner = run_jsonl_adapter
+    else:
+        cmd, extra_env = [engine], {}
+        exec_runner = runner
+
+    meta_by_chat = {r["chat_jid"]: r for r in reqs}
+    assigned = 0
+    chats_updated = 0
+    pending_commit = 0
+    econn = connect_enrich(vault_dir, readonly=False)
+    try:
+        def _save(obj: dict[str, Any]) -> None:
+            nonlocal assigned, chats_updated, pending_commit
+            if obj.get("error"):
+                return
+            cj = str(obj.get("chat_jid") or "").strip()
+            meta = meta_by_chat.get(cj)
+            if meta is None:
+                return
+            raw_assignments = obj.get("assignments")
+            allowed_ids: set[str] = meta["_allowed_topic_ids"]
+            filtered = (
+                [
+                    a
+                    for a in raw_assignments
+                    if isinstance(a, dict) and str(a.get("topic_id") or "").strip() in allowed_ids
+                ][:3]
+                if isinstance(raw_assignments, list)
+                else []
+            )
+            written_count = upsert_topic_assignments(
+                econn,
+                cluster_engine=meta["_cluster_engine"],
+                assigned_by=engine,
+                chat_jid=cj,
+                assignments=filtered,
+                source_sig=meta["_source_sig"],
+            )
+            assigned += written_count
+            chats_updated += 1
+            marker_key = "fast_topic_assign_sig" if engine == THREAD_ENGINE_ID else "topic_assign_sig"
+            prof_engine = str(meta.get("_profile_engine") or engine)
+            row = econn.execute(
+                "SELECT data_json FROM chat_profiles WHERE chat_jid = ? AND engine = ?",
+                (cj, prof_engine),
+            ).fetchone()
+            if row is not None:
+                orig_obj: dict[str, Any] = {}
+                raw_data = row["data_json"]
+                if isinstance(raw_data, str) and raw_data.strip():
+                    try:
+                        parsed = json.loads(raw_data)
+                        if isinstance(parsed, dict):
+                            orig_obj = parsed
+                    except json.JSONDecodeError:
+                        orig_obj = {}
+                data_obj = dict(orig_obj)
+                if written_count == 0:
+                    data_obj[marker_key] = meta["_source_sig"]
+                else:
+                    data_obj.pop(marker_key, None)
+                if engine != THREAD_ENGINE_ID:
+                    data_obj["new_topic_candidate"] = bool(obj.get("new_topic_candidate"))
+                if data_obj != orig_obj:
+                    econn.execute(
+                        "UPDATE chat_profiles SET data_json = ? WHERE chat_jid = ? AND engine = ?",
+                        (json.dumps(data_obj, ensure_ascii=False), cj, prof_engine),
+                    )
+            pending_commit += 1
+            if pending_commit >= batch_commit:
+                econn.commit()
+                pending_commit = 0
+
+        _, errs = exec_runner(cmd, reqs, extra_env=extra_env, on_result=_save)
+        if pending_commit > 0:
+            econn.commit()
+    finally:
+        econn.close()
+        if db_path.is_file():
+            chmod_private(db_path)
+
+    return {
+        "vault_dir": str(vault_dir),
+        "scope": "assign_topics",
+        "engine": engine,
+        "pending": len(reqs),
+        "assigned": assigned,
+        "chats_updated": chats_updated,
+        "errors": len(errs),
+        "sample_errors": errs[:3] if errs else [],
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def should_full_recluster(
+    enrich_conn: sqlite3.Connection | None,
+    *,
+    engine: str = DEFAULT_LLM_ENGINE,
+    threshold: int = TOPIC_RECLUSTER_THRESHOLD,
+) -> tuple[bool, str]:
+    """Return (should_recluster, reason) for Stage 2 thresholded global clustering."""
+    if enrich_conn is None or not has_topic_clusters_table(enrich_conn):
+        return True, "bootstrap"
+    cnt_row = enrich_conn.execute(
+        "SELECT COUNT(*) AS cnt FROM topic_clusters WHERE engine = ?",
+        (engine,),
+    ).fetchone()
+    if cnt_row is None or int(cnt_row["cnt"] or 0) == 0:
+        return True, "bootstrap"
+    if not has_chat_profiles_table(enrich_conn):
+        return False, "incremental"
+    assigned_jids = {
+        str(r["chat_jid"])
+        for r in enrich_conn.execute(
+            "SELECT DISTINCT chat_jid FROM topic_chats WHERE engine = ?",
+            (engine,),
+        ).fetchall()
+    }
+    trigger_count = 0
+    for r in enrich_conn.execute(
+        "SELECT chat_jid, data_json FROM chat_profiles WHERE engine = ? AND relevance != 'noise'",
+        (engine,),
+    ).fetchall():
+        cj = str(r["chat_jid"])
+        is_candidate = False
+        has_assign_sig = False
+        raw_data = r["data_json"]
+        if isinstance(raw_data, str) and raw_data.strip():
+            try:
+                parsed = json.loads(raw_data)
+                if isinstance(parsed, dict):
+                    is_candidate = parsed.get("new_topic_candidate") is True
+                    has_assign_sig = bool(parsed.get("topic_assign_sig"))
+            except json.JSONDecodeError:
+                pass
+        if is_candidate or (cj not in assigned_jids and not has_assign_sig):
+            trigger_count += 1
+    if trigger_count >= threshold:
+        return True, "threshold_reached"
+    return False, "incremental"
+
+
 def run_topic_clustering(
     vault_dir: Path,
     *,
     overlay_dir: Path | None = None,
     engine: str = DEFAULT_LLM_ENGINE,
     max_group_members: int = 40,
+    force_recluster: bool = False,
+    recluster_threshold: int = TOPIC_RECLUSTER_THRESHOLD,
+    incremental: bool = False,
     runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    assign_runner: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run Stage 2 cross-chat topic clustering into enrich.sqlite (topic_clusters/topic_chats)."""
+    """Run Stage 2 cross-chat topic clustering (or incremental assign_topics when incremental=True)."""
     t0 = time.monotonic()
     db_path = init_enrich_db(vault_dir)
+    mode_reason = "forced" if force_recluster else "full"
+    if incremental and not force_recluster:
+        econn_ro = connect_enrich(vault_dir, readonly=True)
+        try:
+            do_full, mode_reason = should_full_recluster(
+                econn_ro, engine=engine, threshold=recluster_threshold
+            )
+        finally:
+            econn_ro.close()
+        if not do_full:
+            assign_res = run_assign_topics(
+                vault_dir,
+                overlay_dir=overlay_dir,
+                engine=engine,
+                runner=assign_runner or runner,
+                progress_cb=progress_cb,
+            )
+            return {
+                **assign_res,
+                "scope": "topics",
+                "mode": "incremental",
+                "reason": mode_reason,
+                "topics_written": 0,
+            }
+
     chats_list, edges_list = build_topic_candidate_graph(
         vault_dir,
         overlay_dir=overlay_dir,
@@ -3958,6 +4782,8 @@ def run_topic_clustering(
         return {
             "vault_dir": str(vault_dir),
             "scope": "topics",
+            "mode": "full",
+            "reason": mode_reason,
             "engine": engine,
             "profiled_non_noise": 0,
             "candidate_edges": 0,
@@ -3978,6 +4804,8 @@ def run_topic_clustering(
             return {
                 "vault_dir": str(vault_dir),
                 "scope": "topics",
+                "mode": "full",
+                "reason": mode_reason,
                 "engine": engine,
                 "profiled_non_noise": len(chats_list),
                 "candidate_edges": len(edges_list),
@@ -4006,12 +4834,95 @@ def run_topic_clustering(
         if isinstance(raw_topics, list):
             econn = connect_enrich(vault_dir, readonly=False)
             try:
+                now_iso = _now_iso()
+                valid_topic_ids: list[str] = []
+                seen_tids: set[str] = set()
+                for item in raw_topics:
+                    if not isinstance(item, dict):
+                        continue
+                    tid = str(item.get("topic_id") or "").strip()
+                    name = str(item.get("name") or "").strip()
+                    if not tid or not name or tid in seen_tids:
+                        continue
+                    seen_tids.add(tid)
+                    valid_topic_ids.append(tid)
+                profile_sig_by_chat: dict[str, str] = {}
+                if has_chat_profiles_table(econn):
+                    profile_sig_by_chat = {
+                        str(r["chat_jid"]): str(r["source_sig"] or "")
+                        for r in econn.execute(
+                            "SELECT chat_jid, source_sig FROM chat_profiles WHERE engine = ?",
+                            (engine,),
+                        ).fetchall()
+                    }
+                prepared_topics: list[dict[str, Any]] = []
+                for item in raw_topics:
+                    if not isinstance(item, dict):
+                        continue
+                    t_copy = dict(item)
+                    raw_chats = item.get("chats")
+                    if isinstance(raw_chats, list):
+                        chats_copy: list[dict[str, Any]] = []
+                        for ch in raw_chats:
+                            if not isinstance(ch, dict):
+                                continue
+                            cj = str(ch.get("chat_jid") or "").strip()
+                            ch_copy = dict(ch)
+                            ch_copy.setdefault("assigned_by", engine)
+                            ch_copy["source_sig"] = assign_topics_source_sig(
+                                profile_sig_by_chat.get(cj, ""), valid_topic_ids
+                            )
+                            ch_copy.setdefault("updated_at", now_iso)
+                            chats_copy.append(ch_copy)
+                        t_copy["chats"] = chats_copy
+                    prepared_topics.append(t_copy)
                 topics_written = replace_topics_for_engine(
                     econn,
                     engine,
-                    raw_topics,
+                    prepared_topics,
                     elapsed_ms=last_res.get("elapsed_ms"),
                 )
+                if has_chat_profiles_table(econn):
+                    assigned_after = {
+                        str(r["chat_jid"])
+                        for r in econn.execute(
+                            "SELECT DISTINCT chat_jid FROM topic_chats WHERE engine = ?",
+                            (engine,),
+                        ).fetchall()
+                    }
+                    cand_updates: list[tuple[str, str, str]] = []
+                    for pr in econn.execute(
+                        "SELECT chat_jid, relevance, data_json, source_sig FROM chat_profiles WHERE engine = ?",
+                        (engine,),
+                    ).fetchall():
+                        cj = str(pr["chat_jid"])
+                        raw_d = pr["data_json"]
+                        orig_d: dict[str, Any] = {}
+                        if isinstance(raw_d, str) and raw_d.strip():
+                            try:
+                                parsed_raw = json.loads(raw_d)
+                                if isinstance(parsed_raw, dict):
+                                    orig_d = parsed_raw
+                            except json.JSONDecodeError:
+                                orig_d = {}
+                        updated_d = dict(orig_d)
+                        updated_d.pop("new_topic_candidate", None)
+                        if str(pr["relevance"]) != "noise" and cj not in assigned_after:
+                            updated_d["topic_assign_sig"] = assign_topics_source_sig(
+                                str(pr["source_sig"] or ""), valid_topic_ids
+                            )
+                        else:
+                            updated_d.pop("topic_assign_sig", None)
+                        if updated_d != orig_d:
+                            cand_updates.append(
+                                (json.dumps(updated_d, ensure_ascii=False), cj, engine)
+                            )
+                    if cand_updates:
+                        econn.executemany(
+                            "UPDATE chat_profiles SET data_json = ? WHERE chat_jid = ? AND engine = ?",
+                            cand_updates,
+                        )
+                        econn.commit()
             finally:
                 econn.close()
                 if db_path.is_file():
@@ -4022,6 +4933,8 @@ def run_topic_clustering(
     return {
         "vault_dir": str(vault_dir),
         "scope": "topics",
+        "mode": "full",
+        "reason": mode_reason,
         "engine": engine,
         "profiled_non_noise": len(chats_list),
         "candidate_edges": len(edges_list),
@@ -4235,7 +5148,7 @@ def pending_topic_briefings(
         if not all_chat_jids:
             return []
 
-        done_keys: set[tuple[str, str]] = set()
+        existing_briefings: dict[tuple[str, str], sqlite3.Row] = {}
         if not refresh and has_topic_briefings_table(reader.enrich_conn):
             b_where = ["engine = ?"]
             b_params: list[Any] = [engine]
@@ -4246,15 +5159,16 @@ def pending_topic_briefings(
                 b_where.append("window_key = ?")
                 b_params.append(window_key)
             for r in reader.enrich_conn.execute(
-                f"SELECT topic_id, window_key FROM topic_briefings WHERE {' AND '.join(b_where)}",
+                f"SELECT topic_id, window_key, source_max_ts, source_sig FROM topic_briefings WHERE {' AND '.join(b_where)}",
                 b_params,
             ).fetchall():
-                done_keys.add((str(r["topic_id"]), str(r["window_key"])))
+                existing_briefings[(str(r["topic_id"]), str(r["window_key"]))] = r
 
         chat_profiles = _load_best_chat_profiles(reader.enrich_conn)
 
         chat_names: dict[str, str] = {}
         latest_ts_by_chat: dict[str, float] = {}
+        cw_max_ts: dict[tuple[str, str], float] = {}
         sorted_cids = sorted(all_chat_jids)
         placeholders_c = ",".join("?" for _ in sorted_cids)
         for conn, is_main in ((reader.overlay_conn, False), (reader.main_conn, True)):
@@ -4270,21 +5184,21 @@ def pending_topic_briefings(
                     chat_names[cj] = dn
             for mr in conn.execute(
                 f"""
-                SELECT chat_jid, MAX(sent_ts) AS mx
+                SELECT chat_jid, sent_ts
                 FROM messages
                 WHERE chat_jid IN ({placeholders_c})
                   AND msg_type NOT IN (6, 10)
                   AND sent_ts IS NOT NULL
-                GROUP BY chat_jid
                 """,
                 sorted_cids,
             ).fetchall():
-                if mr["mx"] is None:
-                    continue
                 cj = str(mr["chat_jid"])
-                mx = float(mr["mx"])
-                if cj not in latest_ts_by_chat or mx > latest_ts_by_chat[cj]:
-                    latest_ts_by_chat[cj] = mx
+                ts_val = float(mr["sent_ts"])
+                if cj not in latest_ts_by_chat or ts_val > latest_ts_by_chat[cj]:
+                    latest_ts_by_chat[cj] = ts_val
+                mwk = window_key_for_ts(ts_val, window="month")
+                if (cj, mwk) not in cw_max_ts or ts_val > cw_max_ts[(cj, mwk)]:
+                    cw_max_ts[(cj, mwk)] = ts_val
 
         candidates: list[tuple[str, int, str, sqlite3.Row, list[dict[str, Any]]]] = []
         for tr in topic_rows:
@@ -4299,31 +5213,28 @@ def pending_topic_briefings(
                 if not ts_vals:
                     continue
                 target_wkey = window_key_for_ts(max(ts_vals), window="month")
-            if (tid, target_wkey) in done_keys:
-                continue
             candidates.append((target_wkey, len(links), tid, tr, links))
 
         candidates.sort(key=lambda it: (it[0], it[1], it[2]), reverse=True)
-        if limit is not None and limit >= 0:
-            candidates = candidates[:limit]
         if not candidates:
             return []
 
-        # Preload Stage 3 thread_enrichments for needed (chat_jid, window_key) pairs.
+        # Preload Stage 3 thread_enrichments for needed (chat_jid, window_key) pairs using freshness-aware SSOT.
         stage3_by_cw: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
-        needed_pairs = {
+        all_needed_pairs = {
             (lk["chat_jid"], twk)
             for twk, _, _, _, links in candidates
             for lk in links
         }
-        if needed_pairs and has_thread_enrich_table(reader.enrich_conn):
-            needed_wkeys = sorted({wk for _, wk in needed_pairs})
-            needed_cids = sorted({cj for cj, _ in needed_pairs})
+        if all_needed_pairs and has_thread_enrich_table(reader.enrich_conn):
+            needed_wkeys = sorted({wk for _, wk in all_needed_pairs})
+            needed_cids = sorted({cj for cj, _ in all_needed_pairs})
             ph_w = ",".join("?" for _ in needed_wkeys)
             ph_c = ",".join("?" for _ in needed_cids)
             t_rows = reader.enrich_conn.execute(
                 f"""
-                SELECT chat_jid, window_key, task, engine, text, data_json
+                SELECT chat_jid, window_key, task, engine, text, data_json,
+                       created_at, source_max_ts, source_sig
                 FROM thread_enrichments
                 WHERE task IN ('minutes', 'actions', 'receipt')
                   AND window_key IN ({ph_w})
@@ -4331,29 +5242,69 @@ def pending_topic_briefings(
                 """,
                 (*needed_wkeys, *needed_cids),
             ).fetchall()
-            best_ranks: dict[tuple[str, str, str], tuple[int, str]] = {}
+            grouped_t: dict[tuple[str, str, str], list[sqlite3.Row]] = {}
             for r in t_rows:
                 key = (str(r["chat_jid"]), str(r["window_key"]))
-                if key not in needed_pairs:
+                if key not in all_needed_pairs:
                     continue
-                tname = str(r["task"])
-                eng = str(r["engine"])
-                rank = preferred_engine_rank(tname, eng)
-                rkey = (key[0], key[1], tname)
-                if rkey in best_ranks and rank >= best_ranks[rkey]:
+                grouped_t.setdefault((key[0], key[1], str(r["task"])), []).append(r)
+            for (cj, wk, tname), group in grouped_t.items():
+                best = pick_best_enrichment_row(group, tname)
+                if best is None:
                     continue
-                best_ranks[rkey] = rank
                 try:
-                    data_obj = json.loads(r["data_json"]) if r["data_json"] else {}
+                    data_obj = json.loads(best["data_json"]) if best["data_json"] else {}
                     if not isinstance(data_obj, dict):
                         data_obj = {}
                 except (TypeError, json.JSONDecodeError):
                     data_obj = {}
-                stage3_by_cw.setdefault(key, {})[tname] = {
-                    "engine": eng,
-                    "text": str(r["text"] or ""),
+                stage3_by_cw.setdefault((cj, wk), {})[tname] = {
+                    "engine": str(best["engine"]),
+                    "text": str(best["text"] or ""),
                     "data": data_obj,
+                    "source_max_ts": _parse_source_max_ts(best["source_max_ts"]),
+                    "source_sig": str(best["source_sig"] or ""),
                 }
+
+        stale_candidates: list[
+            tuple[str, str, sqlite3.Row, list[dict[str, Any]], float, str, str]
+        ] = []
+        for target_wkey, _, tid, tr, links in candidates:
+            if limit is not None and limit >= 0 and len(stale_candidates) >= limit:
+                break
+            max_annot_updated_at, user_notes = _topic_annotations_info(reader.enrich_conn, tid)
+            member_entries: list[tuple[str, str, str, str, float]] = []
+            topic_max_ts = 0.0
+            for lk in links:
+                cj = lk["chat_jid"]
+                trows = stage3_by_cw.get((cj, target_wkey), {})
+                min_sig = str(trows["minutes"]["source_sig"]) if "minutes" in trows else ""
+                act_sig = str(trows["actions"]["source_sig"]) if "actions" in trows else ""
+                msg_cw_ts = float(cw_max_ts.get((cj, target_wkey), 0.0))
+                s3_ts = max(
+                    (float(v.get("source_max_ts") or 0.0) for v in trows.values()),
+                    default=0.0,
+                )
+                cw_ts = max(msg_cw_ts, s3_ts)
+                topic_max_ts = max(topic_max_ts, cw_ts)
+                member_entries.append((cj, lk["role"], min_sig, act_sig, cw_ts))
+            source_sig = topic_briefing_source_sig(member_entries, max_annot_updated_at)
+            if not refresh:
+                existing = existing_briefings.get((tid, target_wkey))
+                if existing is not None and not is_enrichment_stale(existing, topic_max_ts, source_sig):
+                    continue
+            stale_candidates.append(
+                (target_wkey, tid, tr, links, topic_max_ts, source_sig, user_notes)
+            )
+
+        if not stale_candidates:
+            return []
+
+        needed_pairs = {
+            (lk["chat_jid"], twk)
+            for twk, _, _, links, _, _, _ in stale_candidates
+            for lk in links
+        }
 
         # Preload fallback messages only for (chat_jid, window_key) lacking Stage 3 minutes.
         fallback_pairs = {
@@ -4433,7 +5384,7 @@ def pending_topic_briefings(
                     )
 
         payloads: list[dict[str, Any]] = []
-        for target_wkey, _, tid, tr, links in candidates:
+        for target_wkey, tid, tr, links, topic_max_ts, source_sig, user_notes in stale_candidates:
             try:
                 parsed_ent = json.loads(tr["entities_json"] or "[]")
                 t_entities = [str(e).strip() for e in parsed_ent if str(e).strip()] if isinstance(parsed_ent, list) else []
@@ -4488,23 +5439,26 @@ def pending_topic_briefings(
                     }
                 )
 
-            payloads.append(
-                {
-                    "task": "topic_briefing",
-                    "topic_id": tid,
-                    "window_key": target_wkey,
-                    "engine": engine,
-                    "lang_hint": "auto",
-                    "topic": {
-                        "name": str(tr["name"] or ""),
-                        "kind": str(tr["kind"] or "other"),
-                        "summary": str(tr["summary"] or ""),
-                        "entities": t_entities,
-                    },
-                    "chats": chat_entries,
-                    "ref_map": ref_map,
-                }
-            )
+            payload: dict[str, Any] = {
+                "task": "topic_briefing",
+                "topic_id": tid,
+                "window_key": target_wkey,
+                "engine": engine,
+                "lang_hint": "auto",
+                "topic": {
+                    "name": str(tr["name"] or ""),
+                    "kind": str(tr["kind"] or "other"),
+                    "summary": str(tr["summary"] or ""),
+                    "entities": t_entities,
+                },
+                "chats": chat_entries,
+                "ref_map": ref_map,
+                "_source_max_ts": topic_max_ts,
+                "_source_sig": source_sig,
+            }
+            if user_notes:
+                payload["user_notes"] = user_notes
+            payloads.append(payload)
     return payloads
 
 
@@ -4578,6 +5532,7 @@ def run_topic_briefings(
         cmd, extra_env = [engine], {}
         exec_runner = runner
 
+    meta_by_key = {(r["topic_id"], r["window_key"]): r for r in reqs}
     written = 0
     pending_commit = 0
     econn = connect_enrich(vault_dir, readonly=False)
@@ -4588,6 +5543,12 @@ def run_topic_briefings(
                 return
             merged = dict(obj)
             merged.setdefault("engine", engine)
+            meta = meta_by_key.get(
+                (str(merged.get("topic_id") or ""), str(merged.get("window_key") or ""))
+            )
+            if meta is not None:
+                merged["source_max_ts"] = meta["_source_max_ts"]
+                merged["source_sig"] = meta["_source_sig"]
             if not str(merged.get("text") or "").strip():
                 raw_data = merged.get("data_json")
                 data_obj: Any = raw_data

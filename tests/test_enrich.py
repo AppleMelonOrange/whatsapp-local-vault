@@ -24,37 +24,51 @@ from wa_vault.enrich import (
     DEFAULT_LLM_ENGINE,
     DEFAULT_THREAD_MAX_CHARS,
     DEFAULT_THREAD_MAX_TOKENS,
+    FAST_PROFILE_MAX_CHARS,
+    FAST_TOPICS_DIR_MAX_CHARS,
     THREAD_ENGINE_ID,
     _estimate_prompt_tokens,
     _parse_iso_epoch,
     _parse_source_max_ts,
+    assign_topics_source_sig,
     build_topic_candidate_graph,
+    chat_profile_source_sig,
     compute_chat_temporal_stats,
+    compute_source_sig,
     connect_enrich,
+    create_user_annotation,
     enrich_db_path,
     enrich_status,
     enrichment_tier,
     find_receipt_anchor_indices,
     format_time_aware_transcript,
+    format_topic_directory,
     group_enrichments_by_sha,
     has_topic_briefings_table,
     init_enrich_db,
     is_enrichment_stale,
+    pending_assign_topics,
     pending_blobs,
     pending_profile_chats,
     pending_thread_windows,
     pending_topic_briefings,
     pick_best_enrichment_row,
     replace_topics_for_engine,
+    run_assign_topics,
     run_enrich,
     run_profile_chats,
     run_thread_enrich,
     run_topic_briefings,
     run_topic_clustering,
+    should_full_recluster,
     should_run_vlm_on_blob,
+    thread_window_source_sig,
+    topic_briefing_source_sig,
+    update_user_annotation,
     upsert_chat_profile,
     upsert_enrichment,
     upsert_thread_enrichment,
+    upsert_topic_assignments,
     upsert_topic_briefing,
     window_key_for_ts,
 )
@@ -1000,7 +1014,7 @@ class TestEnrichSlice3(unittest.TestCase):
                         "text": "Voice note confirming Friday delivery",
                     },
                 )
-                # Mark (dm, 2025-01) already processed for minutes/apple-fm-26
+                # Mark (dm, 2025-01) already processed for minutes/apple-fm-26 (legacy watermark at ts_jan_2)
                 upsert_thread_enrichment(
                     econn,
                     {
@@ -1009,6 +1023,7 @@ class TestEnrichSlice3(unittest.TestCase):
                         "task": "minutes",
                         "engine": "apple-fm-26",
                         "text": "Existing Jan minutes",
+                        "source_max_ts": 1736071500.0,
                     },
                 )
                 econn.commit()
@@ -4023,6 +4038,1118 @@ class TestEnrichIncrementalSlice5A(unittest.TestCase):
                 )
             finally:
                 econn.close()
+
+
+class TestEnrichIncrementalSlice5B(unittest.TestCase):
+    def test_canonical_source_sigs_deterministic_and_sensitive(self) -> None:
+        self.assertEqual(len(compute_source_sig({"b": 2, "a": 1})), 16)
+        self.assertEqual(compute_source_sig({"b": 2, "a": 1}), compute_source_sig({"a": 1, "b": 2}))
+
+        base_prof = chat_profile_source_sig(10, 1736000000.1234, 1, "2025-01-01T00:00:00Z")
+        self.assertEqual(base_prof, chat_profile_source_sig(10, 1736000000.1231, 1, "2025-01-01T00:00:00Z"))
+        self.assertNotEqual(base_prof, chat_profile_source_sig(11, 1736000000.1234, 1, "2025-01-01T00:00:00Z"))
+        self.assertNotEqual(base_prof, chat_profile_source_sig(10, 1736000001.1234, 1, "2025-01-01T00:00:00Z"))
+        self.assertNotEqual(base_prof, chat_profile_source_sig(10, 1736000000.1234, 2, "2025-01-01T00:00:00Z"))
+        self.assertNotEqual(base_prof, chat_profile_source_sig(10, 1736000000.1234, 1, "2025-01-02T00:00:00Z"))
+
+        win_min = thread_window_source_sig(5, 1000.0, 0, "", task="minutes", anchor_stanza_ids=["S1"])
+        self.assertEqual(win_min, thread_window_source_sig(5, 1000.0, 0, "", task="minutes", anchor_stanza_ids=["S2"]))
+        win_rcpt_a = thread_window_source_sig(5, 1000.0, 0, "", task="receipt", anchor_stanza_ids=["S2", "S1"])
+        win_rcpt_b = thread_window_source_sig(5, 1000.0, 0, "", task="receipt", anchor_stanza_ids=["S1", "S2", "S1"])
+        win_rcpt_c = thread_window_source_sig(5, 1000.0, 0, "", task="receipt", anchor_stanza_ids=["S1", "S3"])
+        self.assertEqual(win_rcpt_a, win_rcpt_b)
+        self.assertNotEqual(win_rcpt_a, win_rcpt_c)
+        self.assertNotEqual(win_min, win_rcpt_a)
+
+        tb_a = topic_briefing_source_sig(
+            [("b@g.us", "Site", "m2", "a2", 200.0), ("a@g.us", "Design", "m1", "a1", 100.0)],
+            "2025-01-01T00:00:00Z",
+        )
+        tb_b = topic_briefing_source_sig(
+            [("a@g.us", "Design", "m1", "a1", 100.0), ("b@g.us", "Site", "m2", "a2", 200.0)],
+            "2025-01-01T00:00:00Z",
+        )
+        tb_c = topic_briefing_source_sig(
+            [("a@g.us", "Design", "m1-new", "a1", 100.0), ("b@g.us", "Site", "m2", "a2", 200.0)],
+            "2025-01-01T00:00:00Z",
+        )
+        self.assertEqual(tb_a, tb_b)
+        self.assertNotEqual(tb_a, tb_c)
+
+        at_a = assign_topics_source_sig("psig1", ["t2", "t1", "t2"])
+        at_b = assign_topics_source_sig("psig1", ["t1", "t2"])
+        at_c = assign_topics_source_sig("psig2", ["t1", "t2"])
+        at_d = assign_topics_source_sig("psig1", ["t1", "t2", "t3"])
+        self.assertEqual(at_a, at_b)
+        self.assertNotEqual(at_a, at_c)
+        self.assertNotEqual(at_a, at_d)
+
+    def test_watermark_pending_profile_chats_fast_deep_legacy_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            db_path = init_enrich_db(vault_dir)
+
+            chat_a = "710001@g.us"
+            chat_legacy = "710002@s.whatsapp.net"
+            chat_err = "710003@s.whatsapp.net"
+            ts0 = datetime(2025, 4, 1, 9, 0, tzinfo=timezone.utc).timestamp()
+
+            conn = connect_vault(vault_dir)
+            try:
+                for cj, name, ctype in (
+                    (chat_a, "Alpha Ops", "group"),
+                    (chat_legacy, "Legacy Peer", "dm"),
+                    (chat_err, "Error Peer", "dm"),
+                ):
+                    conn.execute(
+                        "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, ?, ?)",
+                        (cj, name, ctype, ts0 + 60),
+                    )
+                for i in range(4):
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                        (chat_a, f"SA-{i}", ts0 + i * 60, "Alex", f"Update message {i} " + ("x" * 200)),
+                    )
+                # Make chat_a transcript well over FAST_PROFILE_MAX_CHARS
+                for i in range(4, 29):
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                        (chat_a, f"SA-{i}", ts0 + i * 60, "Alex", f"Long message {i} " + ("y" * 220)),
+                    )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_legacy, "SL-0", ts0, "Sam", "Old note"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_err, "SE-0", ts0, "Lee", "Trigger non-fatal error"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Seed legacy row (source_sig == '') for chat_legacy
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": chat_legacy,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "personal",
+                        "relevance": "medium",
+                        "summary": "Legacy profile",
+                        "source_max_ts": ts0,
+                        "source_sig": "",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            # Add annotation on chat_legacy: legacy row with unchanged max_ts must stay skipped!
+            create_user_annotation(
+                vault_dir,
+                target_type="chat",
+                target_key=chat_legacy,
+                chat_jid=chat_legacy,
+                kind="correction",
+                note_text="Legacy user note",
+            )
+            self.assertEqual(
+                pending_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_legacy),
+                [],
+            )
+
+            # Fast transcript cap <= FAST_PROFILE_MAX_CHARS
+            fast_reqs = pending_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a)
+            self.assertEqual(len(fast_reqs), 1)
+            self.assertLessEqual(len(fast_reqs[0]["transcript"]), FAST_PROFILE_MAX_CHARS)
+
+            # Non-fatal error writes no row and leaves watermark stale
+            def err_runner(cmd, reqs, extra_env=None, on_result=None):
+                err = {
+                    "chat_jid": chat_err,
+                    "task": "profile_chat",
+                    "engine": THREAD_ENGINE_ID,
+                    "error": "exceededContextWindowSize: mock",
+                    "non_fatal": True,
+                }
+                if on_result:
+                    on_result(err)
+                return [], [err]
+
+            res_err = run_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_err, runner=err_runner)
+            self.assertEqual(res_err["written"], 0)
+            self.assertEqual(res_err["errors"], 1)
+            self.assertEqual(len(pending_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_err)), 1)
+
+            # Profile chat_a on both Fast and Deep
+            def ok_prof_runner(engine_id: str):
+                def _run(cmd, reqs, extra_env=None, on_result=None):
+                    out = []
+                    for r in reqs:
+                        row = {
+                            "chat_jid": r["chat_jid"],
+                            "task": "profile_chat",
+                            "engine": engine_id,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "summary": f"Profile by {engine_id}",
+                            "entities": ["Alpha"],
+                            "data_json": {"extract_hints": {"has_actions": True}, "rationale": "Active"},
+                            "elapsed_ms": 15,
+                        }
+                        if on_result:
+                            on_result(row)
+                        out.append(row)
+                    return out, []
+                return _run
+
+            run_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a, runner=ok_prof_runner(THREAD_ENGINE_ID))
+            run_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a, runner=ok_prof_runner(DEFAULT_LLM_ENGINE))
+            self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+            self.assertEqual(pending_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a), [])
+            self.assertEqual(pending_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a), [])
+
+            # Add 4 new msgs (within 1 hour): both Fast (<10) and Deep (<5) skip
+            latest_a = ts0 + 28 * 60
+            conn = connect_vault(vault_dir)
+            try:
+                for i in range(4):
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                        (chat_a, f"SA-NEW-{i}", latest_a + (i + 1) * 60, "Alex", f"Small burst {i}"),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertEqual(pending_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a), [])
+            self.assertEqual(pending_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a), [])
+
+            # Add 2 more msgs (total +6 new): Fast skips (<10), Deep picks up (>=5)
+            conn = connect_vault(vault_dir)
+            try:
+                for i in range(4, 6):
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                        (chat_a, f"SA-NEW-{i}", latest_a + (i + 1) * 60, "Alex", f"Small burst {i}"),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertEqual(pending_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a), [])
+            self.assertEqual(len(pending_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a)), 1)
+
+            # Add 4 more msgs (total +10 new): Fast picks up (>=10)
+            conn = connect_vault(vault_dir)
+            try:
+                for i in range(6, 10):
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                        (chat_a, f"SA-NEW-{i}", latest_a + (i + 1) * 60, "Alex", f"Burst {i}"),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertEqual(len(pending_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a)), 1)
+
+            # Re-sync both, then test >7d gap with 1 msg
+            run_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a, runner=ok_prof_runner(THREAD_ENGINE_ID))
+            run_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a, runner=ok_prof_runner(DEFAULT_LLM_ENGINE))
+            conn = connect_vault(vault_dir)
+            try:
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (chat_a, "SA-GAP", latest_a + 10 * 60 + 8 * 86400, "Alex", "Back after 8 days"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertEqual(len(pending_profile_chats(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=chat_a)), 1)
+            self.assertEqual(len(pending_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a)), 1)
+
+            # Re-sync Deep, then add user annotation -> Deep picks up & includes user_notes
+            run_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a, runner=ok_prof_runner(DEFAULT_LLM_ENGINE))
+            create_user_annotation(
+                vault_dir,
+                target_type="profile",
+                target_key=chat_a,
+                chat_jid=chat_a,
+                kind="correction",
+                note_text="Actually high-priority vendor audit",
+            )
+            deep_after_annot = pending_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a)
+            self.assertEqual(len(deep_after_annot), 1)
+            self.assertIn("Actually high-priority vendor audit", deep_after_annot[0]["user_notes"])
+
+            # Re-sync Deep with annotation, verify no longer pending
+            run_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a, runner=ok_prof_runner(DEFAULT_LLM_ENGINE))
+            self.assertEqual(pending_profile_chats(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a), [])
+
+            # Check DEFAULT_PREFERRED_ENGINES ordering picks Deep over Fast at equal watermark
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                winner = pick_best_enrichment_row(
+                    [
+                        {"engine": THREAD_ENGINE_ID, "source_max_ts": 500.0, "source_sig": "s1", "created_at": "2025-04-02T00:00:00Z"},
+                        {"engine": DEFAULT_LLM_ENGINE, "source_max_ts": 500.0, "source_sig": "s1", "created_at": "2025-04-01T00:00:00Z"},
+                    ],
+                    "profile_chat",
+                )
+                self.assertEqual(winner["engine"], DEFAULT_LLM_ENGINE)
+            finally:
+                econn.close()
+
+    def test_incremental_assign_topics_and_thresholded_recluster(self) -> None:
+        # format_topic_directory budget enforcement
+        big_topics = [
+            {
+                "topic_id": f"topic-{i:02d}",
+                "name": f"Topic {i:02d}",
+                "kind": "project",
+                "summary": "A" * 200,
+            }
+            for i in range(20)
+        ]
+        compact, allowed = format_topic_directory(big_topics, max_chars=FAST_TOPICS_DIR_MAX_CHARS)
+        self.assertLessEqual(len(json.dumps(compact, ensure_ascii=False)), FAST_TOPICS_DIR_MAX_CHARS)
+        self.assertEqual(allowed, {t["topic_id"] for t in compact})
+        self.assertGreater(len(compact), 0)
+        self.assertLess(len(compact), 20)
+
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            db_path = init_enrich_db(vault_dir)
+            ts0 = datetime(2025, 4, 1, 10, 0, tzinfo=timezone.utc).timestamp()
+
+            cids = [f"72000{i}@g.us" for i in range(1, 7)]
+            conn = connect_vault(vault_dir)
+            try:
+                for i, cj in enumerate(cids):
+                    conn.execute(
+                        "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, 'group', ?)",
+                        (cj, f"Stream {i + 1}", ts0 + i * 60),
+                    )
+                    conn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, ?, ?, 0, 'Pat', 0, ?)",
+                        (cj, f"ST-{i}", ts0 + i * 60, f"Topic chat {i + 1}"),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Bootstrap profile for chat 1 only on Fast -> 0 Deep clusters exist -> Fast assign_topics skips gracefully
+            econn = connect_enrich(vault_dir)
+            try:
+                self.assertEqual(should_full_recluster(econn, engine=DEFAULT_LLM_ENGINE), (True, "bootstrap"))
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": cids[0],
+                        "engine": THREAD_ENGINE_ID,
+                        "category": "work_project",
+                        "relevance": "high",
+                        "summary": "Core build chat",
+                        "entities": ["Harbour"],
+                        "source_max_ts": ts0,
+                        "source_sig": "fsig-0",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(pending_assign_topics(vault_dir, engine=THREAD_ENGINE_ID), [])
+
+            # Seed Deep profile for chat 1 and bootstrap 1 Deep cluster
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": cids[0],
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "work_project",
+                        "relevance": "high",
+                        "summary": "Core build chat",
+                        "entities": ["Harbour"],
+                        "source_max_ts": ts0,
+                        "source_sig": "dsig-0",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            cluster_calls = []
+
+            def full_cluster_runner(cmd, reqs, extra_env=None):
+                cluster_calls.append(reqs)
+                return (
+                    [
+                        {
+                            "task": "cluster_topics",
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "elapsed_ms": 50,
+                            "topics": [
+                                {
+                                    "topic_id": "harbour",
+                                    "name": "Harbour Build",
+                                    "kind": "project",
+                                    "summary": "Harbour site coordination",
+                                    "entities": ["Harbour"],
+                                    "chats": [{"chat_jid": cids[0], "role": "Core", "confidence": 0.9}],
+                                }
+                            ],
+                        }
+                    ],
+                    [],
+                )
+
+            boot_res = run_topic_clustering(
+                vault_dir, engine=DEFAULT_LLM_ENGINE, incremental=True, runner=full_cluster_runner
+            )
+            self.assertEqual(boot_res["mode"], "full")
+            self.assertEqual(boot_res["reason"], "bootstrap")
+            self.assertEqual(len(cluster_calls), 1)
+
+            # Add chat 2 Fast + Deep profiles; Fast assigns provisionally with assigned_by='apple-fm-26'
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": cids[1],
+                        "engine": THREAD_ENGINE_ID,
+                        "category": "work_project",
+                        "relevance": "high",
+                        "summary": "Harbour electrical",
+                        "entities": ["Harbour"],
+                        "source_max_ts": ts0 + 60,
+                        "source_sig": "dsig-1",
+                    },
+                )
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": cids[1],
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "work_project",
+                        "relevance": "high",
+                        "summary": "Harbour electrical",
+                        "entities": ["Harbour"],
+                        "source_max_ts": ts0 + 60,
+                        "source_sig": "dsig-1",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            def fast_assign_runner(cmd, reqs, extra_env=None, on_result=None):
+                out = []
+                for r in reqs:
+                    row = {
+                        "chat_jid": r["chat_jid"],
+                        "task": "assign_topics",
+                        "engine": THREAD_ENGINE_ID,
+                        "assignments": [
+                            {"topic_id": "harbour", "role": "Electrical", "confidence": 0.8},
+                            {"topic_id": "hallucinated", "role": "Bad", "confidence": 0.9},
+                        ],
+                    }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            fa_res = run_assign_topics(
+                vault_dir, engine=THREAD_ENGINE_ID, chat_jid=cids[1], runner=fast_assign_runner
+            )
+            self.assertEqual(fa_res["assigned"], 1)
+            self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                tc_fast = econn.execute(
+                    "SELECT engine, topic_id, assigned_by, role FROM topic_chats WHERE chat_jid = ?",
+                    (cids[1],),
+                ).fetchall()
+                self.assertEqual(
+                    [(r["engine"], r["topic_id"], r["assigned_by"], r["role"]) for r in tc_fast],
+                    [(DEFAULT_LLM_ENGINE, "harbour", THREAD_ENGINE_ID, "Electrical")],
+                )
+                self.assertEqual(should_full_recluster(econn, engine=DEFAULT_LLM_ENGINE), (False, "incremental"))
+            finally:
+                econn.close()
+
+            # Deep re-evaluates provisional Fast row, promotes assigned_by=DEFAULT_LLM_ENGINE, sets new_topic_candidate
+            deep_assign_calls = []
+
+            def deep_assign_runner(cmd, reqs, extra_env=None, on_result=None):
+                deep_assign_calls.extend(r["chat_jid"] for r in reqs)
+                out = []
+                for r in reqs:
+                    row = {
+                        "chat_jid": r["chat_jid"],
+                        "task": "assign_topics",
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "assignments": [{"topic_id": "harbour", "role": "MEP Lead", "confidence": 0.92}],
+                        "new_topic_candidate": True,
+                    }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            inc_res = run_topic_clustering(
+                vault_dir,
+                engine=DEFAULT_LLM_ENGINE,
+                incremental=True,
+                runner=full_cluster_runner,
+                assign_runner=deep_assign_runner,
+            )
+            self.assertEqual(inc_res["mode"], "incremental")
+            self.assertEqual(inc_res["reason"], "incremental")
+            self.assertEqual(deep_assign_calls, [cids[1]])
+            self.assertEqual(len(cluster_calls), 1)
+
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                tc_deep = econn.execute(
+                    "SELECT assigned_by, role FROM topic_chats WHERE engine = ? AND chat_jid = ?",
+                    (DEFAULT_LLM_ENGINE, cids[1]),
+                ).fetchall()
+                self.assertEqual([(r["assigned_by"], r["role"]) for r in tc_deep], [(DEFAULT_LLM_ENGINE, "MEP Lead")])
+                prof_data = json.loads(
+                    econn.execute(
+                        "SELECT data_json FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                        (DEFAULT_LLM_ENGINE, cids[1]),
+                    ).fetchone()["data_json"]
+                )
+                self.assertTrue(prof_data["new_topic_candidate"])
+            finally:
+                econn.close()
+
+            # Add 4 more unassigned Deep profiles -> total trigger_count = 1 (new_topic_candidate) + 4 = 5 -> threshold_reached!
+            econn = connect_enrich(vault_dir)
+            try:
+                for i in range(2, 6):
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": cids[i],
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "medium",
+                            "summary": f"Unassigned stream {i}",
+                            "entities": [f"E{i}"],
+                            "source_max_ts": ts0 + i * 60,
+                            "source_sig": f"dsig-{i}",
+                        },
+                    )
+                econn.commit()
+                self.assertEqual(
+                    should_full_recluster(econn, engine=DEFAULT_LLM_ENGINE),
+                    (True, "threshold_reached"),
+                )
+            finally:
+                econn.close()
+
+            thresh_res = run_topic_clustering(
+                vault_dir, engine=DEFAULT_LLM_ENGINE, incremental=True, runner=full_cluster_runner
+            )
+            self.assertEqual(thresh_res["mode"], "full")
+            self.assertEqual(thresh_res["reason"], "threshold_reached")
+            self.assertEqual(len(cluster_calls), 2)
+
+            # new_topic_candidate cleared after full re-cluster
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                raw_d = econn.execute(
+                    "SELECT data_json FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                    (DEFAULT_LLM_ENGINE, cids[1]),
+                ).fetchone()["data_json"]
+                parsed_d = json.loads(raw_d) if raw_d else {}
+                self.assertFalse(parsed_d.get("new_topic_candidate", False))
+            finally:
+                econn.close()
+
+            # force_recluster=True overrides incremental mode even below threshold
+            forced_res = run_topic_clustering(
+                vault_dir,
+                engine=DEFAULT_LLM_ENGINE,
+                incremental=True,
+                force_recluster=True,
+                runner=full_cluster_runner,
+            )
+            self.assertEqual(forced_res["mode"], "full")
+            self.assertEqual(forced_res["reason"], "forced")
+            self.assertEqual(len(cluster_calls), 3)
+
+            # Bug #4 regression: Fast must skip chats with active or legacy Deep assignments;
+            # Deep skips legacy rows with empty updated_at or updated_at >= profile.source_max_ts,
+            # and re-evaluates legacy rows when profile.source_max_ts > updated_at.
+            self.assertEqual(
+                pending_assign_topics(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=cids[0]),
+                [],
+            )
+            econn = connect_enrich(vault_dir)
+            try:
+                econn.execute(
+                    "UPDATE chat_profiles SET source_sig = 'changed-fast-sig' WHERE chat_jid = ? AND engine = ?",
+                    (cids[0], THREAD_ENGINE_ID),
+                )
+                econn.execute(
+                    "UPDATE topic_chats SET source_sig = '', updated_at = '' WHERE engine = ? AND chat_jid = ?",
+                    (DEFAULT_LLM_ENGINE, cids[0]),
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(
+                pending_assign_topics(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=cids[0]),
+                [],
+            )
+            self.assertEqual(
+                pending_assign_topics(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=cids[0]),
+                [],
+            )
+            econn = connect_enrich(vault_dir)
+            try:
+                econn.execute(
+                    "UPDATE topic_chats SET source_sig = '', updated_at = '2025-04-02T00:00:00Z' WHERE engine = ? AND chat_jid = ?",
+                    (DEFAULT_LLM_ENGINE, cids[0]),
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(
+                pending_assign_topics(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=cids[0]),
+                [],
+            )
+            econn = connect_enrich(vault_dir)
+            try:
+                econn.execute(
+                    "UPDATE topic_chats SET source_sig = '', updated_at = '2025-03-01T00:00:00Z' WHERE engine = ? AND chat_jid = ?",
+                    (DEFAULT_LLM_ENGINE, cids[0]),
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(
+                len(pending_assign_topics(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=cids[0])),
+                1,
+            )
+
+            # Bug #5 regression: evaluated empty assignments=[] persists topic_assign_sig / fast_topic_assign_sig
+            # without sentinel rows in topic_chats, does not re-queue or trigger full recluster,
+            # and re-queues when topic directory changes or new_topic_candidate=True.
+            empty_cids = [f"72100{i}@g.us" for i in range(1, 6)]
+            econn = connect_enrich(vault_dir)
+            try:
+                for i, ecj in enumerate(empty_cids):
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": ecj,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "personal",
+                            "relevance": "medium",
+                            "summary": f"Standalone chat {i}",
+                            "entities": [],
+                            "source_max_ts": ts0 + 500 + i,
+                            "source_sig": f"esig-{i}",
+                        },
+                    )
+                econn.commit()
+            finally:
+                econn.close()
+
+            def empty_assign_runner(cmd, reqs, extra_env=None, on_result=None):
+                out = []
+                for r in reqs:
+                    row = {
+                        "chat_jid": r["chat_jid"],
+                        "task": "assign_topics",
+                        "engine": r.get("engine", DEFAULT_LLM_ENGINE),
+                        "assignments": [],
+                        "new_topic_candidate": False,
+                    }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            # Run Deep empty assignments for all 5 standalone chats
+            for ecj in empty_cids:
+                res_empty = run_assign_topics(
+                    vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=ecj, runner=empty_assign_runner
+                )
+                self.assertEqual(res_empty["assigned"], 0)
+            self.assertEqual(
+                [r["chat_jid"] for r in pending_assign_topics(vault_dir, engine=DEFAULT_LLM_ENGINE) if r["chat_jid"] in empty_cids],
+                [],
+            )
+            # Fast empty evaluation also persists fast_topic_assign_sig cleanly
+            run_assign_topics(
+                vault_dir, engine=THREAD_ENGINE_ID, chat_jid=empty_cids[0], runner=empty_assign_runner
+            )
+            self.assertEqual(
+                pending_assign_topics(vault_dir, engine=THREAD_ENGINE_ID, chat_jid=empty_cids[0]),
+                [],
+            )
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                sentinel_rows = econn.execute(
+                    f"SELECT COUNT(*) FROM topic_chats WHERE chat_jid IN ({','.join('?' for _ in empty_cids)})",
+                    empty_cids,
+                ).fetchone()[0]
+                self.assertEqual(sentinel_rows, 0)
+                self.assertEqual(
+                    should_full_recluster(econn, engine=DEFAULT_LLM_ENGINE),
+                    (False, "incremental"),
+                )
+                ecj0_data = json.loads(
+                    econn.execute(
+                        "SELECT data_json FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                        (DEFAULT_LLM_ENGINE, empty_cids[0]),
+                    ).fetchone()["data_json"]
+                )
+                self.assertTrue(ecj0_data.get("topic_assign_sig"))
+                self.assertTrue(ecj0_data.get("fast_topic_assign_sig"))
+            finally:
+                econn.close()
+
+            # A new topic in the directory changes target_sig and re-queues evaluated 0-topic chats
+            econn = connect_enrich(vault_dir)
+            try:
+                econn.execute(
+                    "INSERT INTO topic_clusters (topic_id, engine, name, kind, summary, entities_json, created_at) VALUES ('new-dir-topic', ?, 'New Dir', 'project', 'Added', '[]', '2025-04-03T00:00:00Z')",
+                    (DEFAULT_LLM_ENGINE,),
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(
+                len(pending_assign_topics(vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=empty_cids[0])),
+                1,
+            )
+
+            # Assigning a real topic clears the empty-eval marker
+            def single_assign_runner(cmd, reqs, extra_env=None, on_result=None):
+                row = {
+                    "chat_jid": empty_cids[0],
+                    "task": "assign_topics",
+                    "engine": DEFAULT_LLM_ENGINE,
+                    "assignments": [{"topic_id": "new-dir-topic", "role": "Member", "confidence": 0.88}],
+                    "new_topic_candidate": False,
+                }
+                if on_result:
+                    on_result(row)
+                return [row], []
+
+            run_assign_topics(
+                vault_dir, engine=DEFAULT_LLM_ENGINE, chat_jid=empty_cids[0], runner=single_assign_runner
+            )
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                ecj0_after = json.loads(
+                    econn.execute(
+                        "SELECT data_json FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                        (DEFAULT_LLM_ENGINE, empty_cids[0]),
+                    ).fetchone()["data_json"]
+                )
+                self.assertNotIn("topic_assign_sig", ecj0_after)
+            finally:
+                econn.close()
+
+            # Setting new_topic_candidate=True triggers threshold check even when evaluated
+            econn = connect_enrich(vault_dir)
+            try:
+                for ecj in empty_cids:
+                    raw = econn.execute(
+                        "SELECT data_json FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                        (DEFAULT_LLM_ENGINE, ecj),
+                    ).fetchone()["data_json"]
+                    d = json.loads(raw) if raw else {}
+                    d["new_topic_candidate"] = True
+                    econn.execute(
+                        "UPDATE chat_profiles SET data_json = ? WHERE engine = ? AND chat_jid = ?",
+                        (json.dumps(d), DEFAULT_LLM_ENGINE, ecj),
+                    )
+                econn.commit()
+                self.assertEqual(
+                    should_full_recluster(econn, engine=DEFAULT_LLM_ENGINE),
+                    (True, "threshold_reached"),
+                )
+            finally:
+                econn.close()
+
+            # Full re-cluster clears new_topic_candidate and stamps topic_assign_sig on unassigned profiles
+            run_topic_clustering(
+                vault_dir, engine=DEFAULT_LLM_ENGINE, incremental=True, runner=full_cluster_runner
+            )
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                self.assertEqual(
+                    should_full_recluster(econn, engine=DEFAULT_LLM_ENGINE),
+                    (False, "incremental"),
+                )
+                ecj1_full = json.loads(
+                    econn.execute(
+                        "SELECT data_json FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                        (DEFAULT_LLM_ENGINE, empty_cids[1]),
+                    ).fetchone()["data_json"]
+                )
+                self.assertNotIn("new_topic_candidate", ecj1_full)
+                self.assertTrue(ecj1_full.get("topic_assign_sig"))
+                c0_raw = econn.execute(
+                    "SELECT data_json FROM chat_profiles WHERE engine = ? AND chat_jid = ?",
+                    (DEFAULT_LLM_ENGINE, cids[0]),
+                ).fetchone()["data_json"]
+                c0_full = json.loads(c0_raw) if c0_raw else {}
+                self.assertNotIn("topic_assign_sig", c0_full)
+            finally:
+                econn.close()
+
+    def test_watermark_thread_windows_and_topic_briefings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            init_enrich_db(vault_dir)
+
+            chat_a = "730001@g.us"
+            chat_b = "730002@g.us"
+            chat_no_anchor = "730003@g.us"
+            img_sha = "e" * 64
+            ts_jan = datetime(2025, 1, 15, 10, 0, tzinfo=timezone.utc).timestamp()
+
+            conn = connect_vault(vault_dir)
+            try:
+                for cj, name in ((chat_a, "Build A"), (chat_b, "Build B"), (chat_no_anchor, "Chatty")):
+                    conn.execute(
+                        "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, 'group', ?)",
+                        (cj, name, ts_jan + 60),
+                    )
+                conn.execute(
+                    "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', 100, ?)",
+                    (img_sha, f"ee/{img_sha}.jpg"),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text, media_sha256, media_mime) VALUES (?, 'WA-1', ?, 0, 'Alice', 1, 'Check this photo', ?, 'image/jpeg')",
+                    (chat_a, ts_jan, img_sha),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, 'WB-1', ?, 0, 'Bob', 0, 'Confirm delivery Friday')",
+                    (chat_b, ts_jan + 30),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, sender_name, msg_type, text) VALUES (?, 'WC-1', ?, 0, 'Eve', 0, 'Nice weather today')",
+                    (chat_no_anchor, ts_jan + 10),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Zero-anchor receipt skip writes watermarked empty row on BOTH Fast and Deep
+            with patch("wa_vault.enrich.resolve_adapter_command", return_value=(["/bin/echo"], {}, None)):
+                for eng in (THREAD_ENGINE_ID, DEFAULT_LLM_ENGINE):
+                    calls = []
+
+                    def _no_call(cmd, reqs, extra_env=None, on_result=None):
+                        calls.append(reqs)
+                        return [], []
+
+                    res = run_thread_enrich(
+                        vault_dir, engines=[eng], tasks=["receipt"], chat_jid=chat_no_anchor, runner=_no_call
+                    )
+                    self.assertEqual(calls, [])
+                    self.assertEqual(res["engines"][eng]["skipped_no_anchors"], 1)
+                    self.assertEqual(
+                        pending_thread_windows(vault_dir, task="receipt", engine=eng, chat_jid=chat_no_anchor),
+                        [],
+                    )
+
+            # Seed legacy minutes row (source_sig == '') for chat_b -> skipped when max_ts unchanged
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_thread_enrichment(
+                    econn,
+                    {
+                        "chat_jid": chat_b,
+                        "window_key": "2025-01",
+                        "task": "minutes",
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "text": "Legacy minutes",
+                        "source_max_ts": ts_jan + 30,
+                        "source_sig": "",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(
+                pending_thread_windows(vault_dir, task="minutes", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_b),
+                [],
+            )
+
+            # Run Deep minutes & receipt on chat_a
+            def _win_runner(cmd, reqs, extra_env=None, on_result=None):
+                out = []
+                for r in reqs:
+                    row = {
+                        "chat_jid": r["chat_jid"],
+                        "window_key": r["window_key"],
+                        "task": r["task"],
+                        "engine": r["engine"],
+                        "text": f"{r['task']} ok",
+                        "data_json": {"receipts": []} if r["task"] == "receipt" else {"title": "T", "summary": "S"},
+                    }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            run_thread_enrich(vault_dir, engines=[DEFAULT_LLM_ENGINE], tasks=["minutes", "receipt"], chat_jid=chat_a, runner=_win_runner)
+            self.assertEqual(pending_thread_windows(vault_dir, task="minutes", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a), [])
+            self.assertEqual(pending_thread_windows(vault_dir, task="receipt", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a), [])
+
+            # Late OCR adds media_text AND becomes a new receipt anchor -> re-queues both minutes & receipt
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_enrichment(
+                    econn,
+                    {
+                        "sha256": img_sha,
+                        "task": "ocr",
+                        "engine": "apple-vision-26",
+                        "text": "RECEIPT TOTAL HK$ 245.00",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(len(pending_thread_windows(vault_dir, task="minutes", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a)), 1)
+            rcpt_requeued = pending_thread_windows(vault_dir, task="receipt", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a)
+            self.assertEqual(len(rcpt_requeued), 1)
+            self.assertEqual(rcpt_requeued[0]["receipt_anchor_count"], 1)
+
+            # Re-run minutes, then add window annotation -> re-queued with user_notes
+            run_thread_enrich(vault_dir, engines=[DEFAULT_LLM_ENGINE], tasks=["minutes"], chat_jid=chat_a, runner=_win_runner)
+            self.assertEqual(pending_thread_windows(vault_dir, task="minutes", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a), [])
+            annot = create_user_annotation(
+                vault_dir,
+                target_type="minutes",
+                target_key=f"{chat_a}|2025-01",
+                chat_jid=chat_a,
+                kind="correction",
+                note_text="Contractor approved stage 1",
+            )
+            min_after_annot = pending_thread_windows(vault_dir, task="minutes", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a)
+            self.assertEqual(len(min_after_annot), 1)
+            self.assertIn("Contractor approved stage 1", min_after_annot[0]["user_notes"])
+
+            # Bug #3 regression: 'action' annotation target_type (not 'actions') triggers window re-queue & user_notes
+            run_thread_enrich(vault_dir, engines=[DEFAULT_LLM_ENGINE], tasks=["actions"], chat_jid=chat_a, runner=_win_runner)
+            self.assertEqual(pending_thread_windows(vault_dir, task="actions", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a), [])
+            create_user_annotation(
+                vault_dir,
+                target_type="action",
+                target_key=f"{chat_a}|2025-01|WA-1|Deliver beams",
+                chat_jid=chat_a,
+                kind="correction",
+                note_text="Owner is Bob not Alice",
+            )
+            act_after_annot = pending_thread_windows(vault_dir, task="actions", engine=DEFAULT_LLM_ENGINE, chat_jid=chat_a)
+            self.assertEqual(len(act_after_annot), 1)
+            self.assertIn("Owner is Bob not Alice", act_after_annot[0]["user_notes"])
+
+            # Topic briefings: pick fresh Fast Stage 3 digest over stale Deep via pick_best_enrichment_row
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_thread_enrichment(
+                    econn,
+                    {
+                        "chat_jid": chat_a,
+                        "window_key": "2025-01",
+                        "task": "minutes",
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "text": "Stale Deep digest",
+                        "data_json": {"title": "Stale", "summary": "Old Deep summary"},
+                        "source_max_ts": ts_jan,
+                        "source_sig": "old-deep-sig",
+                    },
+                )
+                upsert_thread_enrichment(
+                    econn,
+                    {
+                        "chat_jid": chat_a,
+                        "window_key": "2025-01",
+                        "task": "minutes",
+                        "engine": THREAD_ENGINE_ID,
+                        "text": "Fresh Fast digest",
+                        "data_json": {"title": "Fresh", "summary": "New Fast summary"},
+                        "source_max_ts": ts_jan + 600,
+                        "source_sig": "new-fast-sig",
+                    },
+                )
+                replace_topics_for_engine(
+                    econn,
+                    DEFAULT_LLM_ENGINE,
+                    [
+                        {
+                            "topic_id": "build-stream",
+                            "name": "Build Stream",
+                            "kind": "project",
+                            "summary": "Build coordination",
+                            "chats": [{"chat_jid": chat_a, "role": "Main", "confidence": 0.9}],
+                        }
+                    ],
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            tb_reqs = pending_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE)
+            self.assertEqual(len(tb_reqs), 1)
+            self.assertIn("New Fast summary", tb_reqs[0]["chats"][0]["digest"])
+            self.assertNotIn("Old Deep summary", tb_reqs[0]["chats"][0]["digest"])
+
+            def _tb_runner(cmd, reqs, extra_env=None, on_result=None):
+                out = []
+                for r in reqs:
+                    row = {
+                        "topic_id": r["topic_id"],
+                        "window_key": r["window_key"],
+                        "engine": r["engine"],
+                        "text": "Briefing saved",
+                        "data_json": {"title": "B", "summary": "S"},
+                    }
+                    if on_result:
+                        on_result(row)
+                    out.append(row)
+                return out, []
+
+            run_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE, runner=_tb_runner)
+            self.assertEqual(pending_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE), [])
+
+            # Linked chat Stage 3 source_sig change re-queues briefing
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_thread_enrichment(
+                    econn,
+                    {
+                        "chat_jid": chat_a,
+                        "window_key": "2025-01",
+                        "task": "minutes",
+                        "engine": THREAD_ENGINE_ID,
+                        "text": "Newer Fast digest",
+                        "data_json": {"title": "Fresh2", "summary": "Newer Fast summary"},
+                        "source_max_ts": ts_jan + 600,
+                        "source_sig": "new-fast-sig-2",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(len(pending_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE)), 1)
+            run_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE, runner=_tb_runner)
+
+            # Membership change re-queues briefing
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_topic_assignments(
+                    econn,
+                    cluster_engine=DEFAULT_LLM_ENGINE,
+                    assigned_by=DEFAULT_LLM_ENGINE,
+                    chat_jid=chat_b,
+                    assignments=[{"topic_id": "build-stream", "role": "Logistics", "confidence": 0.85}],
+                    source_sig="mem-sig",
+                )
+                econn.commit()
+            finally:
+                econn.close()
+            self.assertEqual(len(pending_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE)), 1)
+            run_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE, runner=_tb_runner)
+
+            # Topic annotation edit re-queues briefing with user_notes
+            t_annot = create_user_annotation(
+                vault_dir,
+                target_type="topic",
+                target_key="build-stream",
+                kind="context",
+                note_text="Deadline moved to May",
+            )
+            tb_after_annot = pending_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE)
+            self.assertEqual(len(tb_after_annot), 1)
+            self.assertIn("Deadline moved to May", tb_after_annot[0]["user_notes"])
+            update_user_annotation(vault_dir, t_annot["id"], note_text="Deadline moved to June")
+            tb_after_edit = pending_topic_briefings(vault_dir, topic_id="build-stream", engine=DEFAULT_LLM_ENGINE)
+            self.assertIn("Deadline moved to June", tb_after_edit[0]["user_notes"])
+            self.assertTrue(annot["id"] > 0)
+
+    def test_mlx_llm_adapter_assign_topics_and_user_notes(self) -> None:
+        raw = {
+            "assignments": [
+                {"topic_id": "t1", "role": "R" * 100, "confidence": 1.7},
+                {"topic_id": "t1", "role": "dup", "confidence": 0.2},
+                {"topic_id": "bogus", "role": "bad", "confidence": 0.9},
+                {"topic_id": "t2", "role": "Support", "confidence": -0.5},
+                {"topic_id": "t3", "role": "Observer", "confidence": True},
+                {"topic_id": "t4", "role": "Overflow", "confidence": 0.8},
+            ],
+            "new_topic_candidate": 1,
+            "reason": "x" * 250,
+        }
+        clean = mlx_llm_adapter._sanitize_assign_topics_output(raw, {"t1", "t2", "t3", "t4"})
+        self.assertEqual(len(clean["assignments"]), 3)
+        self.assertEqual(clean["assignments"][0], {"topic_id": "t1", "role": "R" * 80, "confidence": 1.0})
+        self.assertEqual(clean["assignments"][1], {"topic_id": "t2", "role": "Support", "confidence": 0.0})
+        self.assertEqual(clean["assignments"][2], {"topic_id": "t3", "role": "Observer", "confidence": 0.7})
+        self.assertTrue(clean["new_topic_candidate"])
+        self.assertEqual(len(clean["reason"]), 200)
+
+        nan_clean = mlx_llm_adapter._sanitize_assign_topics_output(
+            {"assignments": [{"topic_id": "t1", "role": "Lead", "confidence": float("nan")}]},
+            {"t1"},
+        )
+        self.assertEqual(nan_clean["assignments"][0]["confidence"], 0.7)
+
+        self.assertEqual(mlx_llm_adapter._format_user_notes_block(""), "")
+        self.assertIn(
+            "=== HIGHEST-PRIORITY USER NOTES & CORRECTIONS ===",
+            mlx_llm_adapter._format_user_notes_block("Fix label"),
+        )
+        for prompt in (
+            mlx_llm_adapter._build_profile_user_prompt({"chat_jid": "a@g.us", "user_notes": "NOTE-P"}),
+            mlx_llm_adapter._build_thread_user_prompt({"chat_jid": "a@g.us", "user_notes": "NOTE-T"}),
+            mlx_llm_adapter._build_briefing_user_prompt({"window_key": "2025-01", "user_notes": "NOTE-B"}),
+            mlx_llm_adapter._build_assign_topics_user_prompt(
+                {"chat_jid": "a@g.us", "topics": [{"topic_id": "t1", "name": "T1"}], "user_notes": "NOTE-A"}
+            ),
+        ):
+            self.assertIn("=== HIGHEST-PRIORITY USER NOTES & CORRECTIONS ===", prompt)
+
+        # Adapter subprocess short-circuits empty topics without importing mlx_lm
+        import subprocess
+        import sys
+
+        adapter_path = Path(mlx_llm_adapter.__file__).resolve()
+        proc = subprocess.run(
+            [sys.executable, str(adapter_path), "--engine-id", DEFAULT_LLM_ENGINE, "--model-path", "/nonexistent"],
+            input=json.dumps({"task": "assign_topics", "chat_jid": "a@g.us", "topics": []}) + "\n",
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["assignments"], [])
+        self.assertFalse(out["new_topic_candidate"])
+        self.assertEqual(out["elapsed_ms"], 0)
 
 
 if __name__ == "__main__":

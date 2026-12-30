@@ -463,6 +463,110 @@ func sanitizeThreadOutput(
     }
 }
 
+let profileCategories: [String] = [
+    "work_project",
+    "family_household",
+    "personal",
+    "vendor_service",
+    "finance_admin",
+    "community_banter",
+    "broadcast_info",
+]
+let profileRelevances: [String] = ["high", "medium", "low", "noise"]
+let fastProfileMaxChars = 4500
+let fastTopicsDirectoryMaxChars = 1500
+
+func formatUserNotesBlock(_ raw: Any?) -> String {
+    let text = (raw as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return "" }
+    return "\n\n=== HIGHEST-PRIORITY USER NOTES & CORRECTIONS ===\n\(text)"
+}
+
+func sanitizeEntities(_ raw: Any?, limit: Int = 12) -> [String] {
+    guard let arr = raw as? [Any] else { return [] }
+    var out: [String] = []
+    var seen = Set<String>()
+    for item in arr {
+        let val = (item as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if val.isEmpty || val.count > 60 { continue }
+        let key = val.lowercased()
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        out.append(val)
+        if out.count >= limit { break }
+    }
+    return out
+}
+
+func sanitizeBool(_ raw: Any?) -> Bool {
+    if let b = raw as? Bool { return b }
+    if let n = raw as? NSNumber {
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+        return n.intValue != 0
+    }
+    return false
+}
+
+func clampConfidence(_ raw: Any?, defaultValue: Double = 0.7) -> Double {
+    let val: Double
+    if let n = raw as? NSNumber {
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return defaultValue }
+        val = n.doubleValue
+    } else if let d = raw as? Double {
+        val = d
+    } else if let s = raw as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        val = d
+    } else {
+        return defaultValue
+    }
+    guard val.isFinite else { return defaultValue }
+    let clamped = max(0.0, min(1.0, val))
+    return (clamped * 1000.0).rounded() / 1000.0
+}
+
+func compactProfileTranscriptTail(_ transcript: String, maxChars: Int) -> String {
+    guard maxChars > 0 else { return "" }
+    let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.count <= maxChars { return cleaned }
+    let lines = cleaned.components(separatedBy: .newlines)
+    var kept: [String] = []
+    var used = 0
+    for line in lines.reversed() {
+        let add = kept.isEmpty ? line.count : (line.count + 1)
+        if used + add <= maxChars {
+            kept.append(line)
+            used += add
+        } else {
+            break
+        }
+    }
+    if !kept.isEmpty {
+        return kept.reversed().joined(separator: "\n")
+    }
+    guard let last = lines.last else { return "" }
+    return String(last.suffix(maxChars))
+}
+
+@available(macOS 26.0, *)
+func isNonFatalFMError(_ genErr: LanguageModelSession.GenerationError) -> Bool {
+    switch genErr {
+    case .exceededContextWindowSize, .guardrailViolation, .rateLimited:
+        return true
+    default:
+        return false
+    }
+}
+
+@available(macOS 26.0, *)
+func emitFMGenerationError(base: [String: Any], genErr: LanguageModelSession.GenerationError) {
+    var payload = base
+    payload["error"] = fmGenerationErrorReason(genErr)
+    if isNonFatalFMError(genErr) {
+        payload["non_fatal"] = true
+    }
+    emitLine(payload)
+}
+
 @available(macOS 26.0, *)
 func fmGenerationErrorReason(_ genErr: LanguageModelSession.GenerationError) -> String {
     switch genErr {
@@ -560,12 +664,10 @@ func handleContextualQA(req: [String: Any], engineId: String) async {
             "elapsed_ms": Int((nowMs() - t0).rounded()),
         ])
     } catch let genErr as LanguageModelSession.GenerationError {
-        emitLine([
-            "task": "contextual_qa",
-            "action": action,
-            "engine": engineId,
-            "error": fmGenerationErrorReason(genErr),
-        ])
+        emitFMGenerationError(
+            base: ["task": "contextual_qa", "action": action, "engine": engineId],
+            genErr: genErr
+        )
     } catch {
         emitLine([
             "task": "contextual_qa",
@@ -577,10 +679,301 @@ func handleContextualQA(req: [String: Any], engineId: String) async {
 }
 
 @available(macOS 26.0, *)
+func handleAppleProfileChat(req: [String: Any], engineId: String) async {
+    let chatJid = (req["chat_jid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let chatName = (req["chat_name"] as? String ?? chatJid).trimmingCharacters(in: .whitespacesAndNewlines)
+    let chatType = (req["chat_type"] as? String ?? "dm").trimmingCharacters(in: .whitespacesAndNewlines)
+    let tzLabel = (req["timezone"] as? String ?? "local").trimmingCharacters(in: .whitespacesAndNewlines)
+
+    guard !chatJid.isEmpty else {
+        emitLine(["chat_jid": chatJid, "task": "profile_chat", "engine": engineId, "error": "Missing chat_jid"])
+        return
+    }
+
+    let model = SystemLanguageModel.default
+    guard case .available = model.availability else {
+        emitLine([
+            "chat_jid": chatJid,
+            "task": "profile_chat",
+            "engine": engineId,
+            "error": "SystemLanguageModel unavailable: \(model.availability)",
+        ])
+        return
+    }
+
+    var statsJson = "{}"
+    if let stats = req["structural_stats"], JSONSerialization.isValidJSONObject(stats),
+       let data = try? JSONSerialization.data(withJSONObject: stats, options: []),
+       let s = String(data: data, encoding: .utf8) {
+        statsJson = s
+    }
+    let memberNames = (req["member_names"] as? [Any] ?? [])
+        .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    let placeholder = "(no text/media messages in sample)"
+    let transcriptHeader = "\nTranscript (newest tail):\n"
+    let fixedBase = [
+        "Chat name: \(chatName)",
+        "Chat type: \(chatType)",
+        "Timezone: \(tzLabel)",
+        "Structural stats: \(statsJson)",
+    ].joined(separator: "\n")
+    let membersLine = memberNames.isEmpty ? "" : "\nMembers (sample): \(memberNames.prefix(16).joined(separator: ", "))"
+    let rawNotes = (req["user_notes"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let notesPrefix = "\n\n=== HIGHEST-PRIORITY USER NOTES & CORRECTIONS ===\n"
+    // Reserve header + transcript header budget so prompt.count <= fastProfileMaxChars strictly by construction.
+    let maxHeaderArea = max(0, fastProfileMaxChars - transcriptHeader.count)
+    let clampedBase = fixedBase.count <= maxHeaderArea ? fixedBase : String(fixedBase.prefix(maxHeaderArea))
+    var userNotesBlock = ""
+    if !rawNotes.isEmpty {
+        let notesBudget = max(0, maxHeaderArea - clampedBase.count - notesPrefix.count)
+        if notesBudget > 0 {
+            userNotesBlock = notesPrefix + String(rawNotes.prefix(notesBudget))
+        }
+    }
+    let headerWithNotes = clampedBase + userNotesBlock
+    let header = (!membersLine.isEmpty && headerWithNotes.count + membersLine.count <= maxHeaderArea)
+        ? (clampedBase + membersLine + userNotesBlock + transcriptHeader)
+        : (headerWithNotes + transcriptHeader)
+    let bodyBudget = max(0, fastProfileMaxChars - header.count)
+    let rawTranscript = (req["transcript"] as? String ?? "")
+    let trimmedTranscript = compactProfileTranscriptTail(rawTranscript, maxChars: bodyBudget)
+    let body = trimmedTranscript.isEmpty ? String(placeholder.prefix(bodyBudget)) : trimmedTranscript
+    let prompt = String((header + body).prefix(fastProfileMaxChars))
+
+    let strSchema = DynamicGenerationSchema(type: String.self)
+    let boolSchema = DynamicGenerationSchema(type: Bool.self)
+    let strArrSchema = DynamicGenerationSchema(arrayOf: strSchema)
+    let catSchema = DynamicGenerationSchema(name: "ProfileCategory", anyOf: profileCategories)
+    let relSchema = DynamicGenerationSchema(name: "ProfileRelevance", anyOf: profileRelevances)
+    let hintsSchema = DynamicGenerationSchema(
+        name: "ExtractHints",
+        properties: [
+            DynamicGenerationSchema.Property(name: "has_actions", schema: boolSchema),
+            DynamicGenerationSchema.Property(name: "has_receipts", schema: boolSchema),
+            DynamicGenerationSchema.Property(name: "has_events", schema: boolSchema),
+        ]
+    )
+    let root = DynamicGenerationSchema(
+        name: "ChatProfileOutput",
+        properties: [
+            DynamicGenerationSchema.Property(name: "category", schema: catSchema),
+            DynamicGenerationSchema.Property(name: "relevance", schema: relSchema),
+            DynamicGenerationSchema.Property(name: "summary", description: "1-2 concise factual sentences describing this chat and Me's role.", schema: strSchema),
+            DynamicGenerationSchema.Property(name: "entities", description: "0-12 concise canonical project, org, building, or topic names.", schema: strArrSchema),
+            DynamicGenerationSchema.Property(name: "extract_hints", schema: hintsSchema),
+            DynamicGenerationSchema.Property(name: "rationale", description: "1 short sentence citing timing, participation, and content clues.", schema: strSchema),
+        ]
+    )
+    let instructions = "You classify a WhatsApp chat for a private, strictly local personal archive using structural stats, members, and transcript. Match Hong Kong Traditional Chinese or English naturally. Menus/promos/newsletters/broadcasts where Me rarely engages must be broadcast_info (noise or low). Casual jokes/memes -> community_banter. Active work/projects -> work_project. Family/household -> family_household. Banks/bills/receipts -> finance_admin. Shops/bookings/clinics -> vendor_service. 1:1 friendships -> personal. Capture distinct ongoing threads and specific entities for multi-topic chats."
+
+    let t0 = nowMs()
+    do {
+        let schema = try GenerationSchema(root: root, dependencies: [])
+        let session = LanguageModelSession(instructions: instructions)
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 700)
+        let response = try await session.respond(
+            to: prompt,
+            schema: schema,
+            includeSchemaInPrompt: true,
+            options: options
+        )
+        guard let jsonData = response.content.jsonString.data(using: .utf8),
+              let parsed = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            emitLine(["chat_jid": chatJid, "task": "profile_chat", "engine": engineId, "error": "Failed to parse generated JSON object"])
+            return
+        }
+        let rawCat = (parsed["category"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let category = profileCategories.contains(rawCat) ? rawCat : "personal"
+        let rawRel = (parsed["relevance"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let relevance = profileRelevances.contains(rawRel) ? rawRel : "low"
+        let summary = (parsed["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let entities = sanitizeEntities(parsed["entities"], limit: 12)
+        let rawHints = parsed["extract_hints"] as? [String: Any] ?? [:]
+        let extractHints: [String: Bool] = [
+            "has_actions": sanitizeBool(rawHints["has_actions"]),
+            "has_receipts": sanitizeBool(rawHints["has_receipts"]),
+            "has_events": sanitizeBool(rawHints["has_events"]),
+        ]
+        let rationale = (parsed["rationale"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        emitLine([
+            "chat_jid": chatJid,
+            "task": "profile_chat",
+            "engine": engineId,
+            "category": category,
+            "relevance": relevance,
+            "summary": summary,
+            "entities": entities,
+            "data_json": [
+                "extract_hints": extractHints,
+                "rationale": rationale,
+            ],
+            "elapsed_ms": Int((nowMs() - t0).rounded()),
+        ])
+    } catch let genErr as LanguageModelSession.GenerationError {
+        emitFMGenerationError(
+            base: ["chat_jid": chatJid, "task": "profile_chat", "engine": engineId],
+            genErr: genErr
+        )
+    } catch {
+        emitLine(["chat_jid": chatJid, "task": "profile_chat", "engine": engineId, "error": "\(error)"])
+    }
+}
+
+@available(macOS 26.0, *)
+func handleAppleAssignTopics(req: [String: Any], engineId: String) async {
+    let chatJid = (req["chat_jid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let chatName = (req["chat_name"] as? String ?? chatJid).trimmingCharacters(in: .whitespacesAndNewlines)
+    let chatType = (req["chat_type"] as? String ?? "dm").trimmingCharacters(in: .whitespacesAndNewlines)
+
+    guard !chatJid.isEmpty else {
+        emitLine(["chat_jid": chatJid, "task": "assign_topics", "engine": engineId, "error": "Missing chat_jid"])
+        return
+    }
+
+    let rawTopics = req["topics"] as? [[String: Any]] ?? []
+    var allowedTopicIds = Set<String>()
+    var dirLines: [String] = []
+    var dirUsed = 0
+    for topic in rawTopics {
+        let tid = (topic["topic_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if tid.isEmpty || allowedTopicIds.contains(tid) { continue }
+        let name = (topic["name"] as? String ?? tid)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = (topic["kind"] as? String ?? "other").trimmingCharacters(in: .whitespacesAndNewlines)
+        var summary = (topic["summary"] as? String ?? "")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if summary.count > 120 {
+            summary = String(summary.prefix(117)) + "..."
+        }
+        let line = summary.isEmpty ? "- \(tid) | \(name) | \(kind)" : "- \(tid) | \(name) | \(kind): \(summary)"
+        let cost = dirLines.isEmpty ? line.count : (line.count + 1)
+        if dirUsed + cost > fastTopicsDirectoryMaxChars { continue }
+        dirLines.append(line)
+        dirUsed += cost
+        allowedTopicIds.insert(tid)
+    }
+
+    if allowedTopicIds.isEmpty {
+        emitLine([
+            "chat_jid": chatJid,
+            "task": "assign_topics",
+            "engine": engineId,
+            "assignments": [],
+            "elapsed_ms": 0,
+        ])
+        return
+    }
+
+    let model = SystemLanguageModel.default
+    guard case .available = model.availability else {
+        emitLine([
+            "chat_jid": chatJid,
+            "task": "assign_topics",
+            "engine": engineId,
+            "error": "SystemLanguageModel unavailable: \(model.availability)",
+        ])
+        return
+    }
+
+    var profileJson = "{}"
+    if let profile = req["profile"], JSONSerialization.isValidJSONObject(profile),
+       let data = try? JSONSerialization.data(withJSONObject: profile, options: []),
+       let s = String(data: data, encoding: .utf8) {
+        profileJson = s
+    }
+    let userNotesBlock = formatUserNotesBlock(req["user_notes"])
+    let prompt = """
+    Chat name: \(chatName)
+    Chat type: \(chatType)
+    Profile: \(profileJson)
+    Topics directory:
+    \(dirLines.joined(separator: "\n"))\(userNotesBlock)
+    """
+
+    let strSchema = DynamicGenerationSchema(type: String.self)
+    let doubleSchema = DynamicGenerationSchema(type: Double.self)
+    let itemSchema = DynamicGenerationSchema(
+        name: "TopicAssignment",
+        properties: [
+            DynamicGenerationSchema.Property(name: "topic_id", description: "Exact topic_id from the directory.", schema: strSchema),
+            DynamicGenerationSchema.Property(name: "role", description: "Short role label for this chat within the topic.", schema: strSchema),
+            DynamicGenerationSchema.Property(name: "confidence", description: "Confidence score from 0.0 to 1.0.", schema: doubleSchema),
+        ]
+    )
+    let root = DynamicGenerationSchema(
+        name: "AssignTopicsOutput",
+        properties: [
+            DynamicGenerationSchema.Property(
+                name: "assignments",
+                description: "0 to 3 matching topics from the directory; empty array if none fit.",
+                schema: DynamicGenerationSchema(arrayOf: itemSchema)
+            ),
+        ]
+    )
+    let instructions = "Match this WhatsApp chat profile to 0-3 existing topics in the directory. Cite ONLY exact topic_id values present in the directory. Do not force unrelated chats into a topic; return assignments: [] when none genuinely match. Multi-topic chats may match multiple topics with specific role labels."
+
+    let t0 = nowMs()
+    do {
+        let schema = try GenerationSchema(root: root, dependencies: [])
+        let session = LanguageModelSession(instructions: instructions)
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 400)
+        let response = try await session.respond(
+            to: prompt,
+            schema: schema,
+            includeSchemaInPrompt: true,
+            options: options
+        )
+        guard let jsonData = response.content.jsonString.data(using: .utf8),
+              let parsed = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            emitLine(["chat_jid": chatJid, "task": "assign_topics", "engine": engineId, "error": "Failed to parse generated JSON object"])
+            return
+        }
+        let rawAssignments = parsed["assignments"] as? [[String: Any]] ?? []
+        var clean: [[String: Any]] = []
+        var seen = Set<String>()
+        for item in rawAssignments {
+            let tid = (item["topic_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !allowedTopicIds.contains(tid) || seen.contains(tid) { continue }
+            seen.insert(tid)
+            let rawRole = (item["role"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let role = String(rawRole.prefix(80))
+            let conf = clampConfidence(item["confidence"], defaultValue: 0.7)
+            clean.append(["topic_id": tid, "role": role, "confidence": conf])
+            if clean.count >= 3 { break }
+        }
+        emitLine([
+            "chat_jid": chatJid,
+            "task": "assign_topics",
+            "engine": engineId,
+            "assignments": clean,
+            "elapsed_ms": Int((nowMs() - t0).rounded()),
+        ])
+    } catch let genErr as LanguageModelSession.GenerationError {
+        emitFMGenerationError(
+            base: ["chat_jid": chatJid, "task": "assign_topics", "engine": engineId],
+            genErr: genErr
+        )
+    } catch {
+        emitLine(["chat_jid": chatJid, "task": "assign_topics", "engine": engineId, "error": "\(error)"])
+    }
+}
+
+@available(macOS 26.0, *)
 func handleFoundationModels(req: [String: Any], engineId: String) async {
+    let task = (req["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if task == "profile_chat" {
+        await handleAppleProfileChat(req: req, engineId: engineId)
+        return
+    }
+    if task == "assign_topics" {
+        await handleAppleAssignTopics(req: req, engineId: engineId)
+        return
+    }
     let chatJid = (req["chat_jid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let windowKey = (req["window_key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let task = (req["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let langHint = (req["lang_hint"] as? String ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
     let chatName = (req["chat_name"] as? String ?? chatJid).trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -650,7 +1043,7 @@ func handleFoundationModels(req: [String: Any], engineId: String) async {
         Window: \(windowKey)
         Transcript:
         \(lines.joined(separator: "\n"))
-        """
+        """ + formatUserNotesBlock(req["user_notes"])
         let session = LanguageModelSession(instructions: instructions)
         let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 1200)
         let response = try await session.respond(
@@ -683,13 +1076,15 @@ func handleFoundationModels(req: [String: Any], engineId: String) async {
             "elapsed_ms": Int((nowMs() - t0).rounded()),
         ])
     } catch let genErr as LanguageModelSession.GenerationError {
-        emitLine([
-            "chat_jid": chatJid,
-            "window_key": windowKey,
-            "task": task,
-            "engine": engineId,
-            "error": fmGenerationErrorReason(genErr),
-        ])
+        emitFMGenerationError(
+            base: [
+                "chat_jid": chatJid,
+                "window_key": windowKey,
+                "task": task,
+                "engine": engineId,
+            ],
+            genErr: genErr
+        )
     } catch {
         emitLine([
             "chat_jid": chatJid,
