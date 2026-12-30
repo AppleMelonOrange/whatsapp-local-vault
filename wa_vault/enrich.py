@@ -467,6 +467,77 @@ CREATE TRIGGER IF NOT EXISTS user_annotations_au AFTER UPDATE ON user_annotation
 END;
 """
 
+FACE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS media_face_scans (
+    sha256      TEXT NOT NULL,
+    engine      TEXT NOT NULL,
+    face_count  INTEGER NOT NULL DEFAULT 0,
+    elapsed_ms  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (sha256, engine)
+);
+
+CREATE TABLE IF NOT EXISTS media_faces (
+    sha256        TEXT NOT NULL,
+    engine        TEXT NOT NULL,
+    face_idx      INTEGER NOT NULL,
+    x             REAL NOT NULL,
+    y             REAL NOT NULL,
+    w             REAL NOT NULL,
+    h             REAL NOT NULL,
+    det_score     REAL NOT NULL,
+    embedding_f16 BLOB NOT NULL,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY (sha256, engine, face_idx),
+    FOREIGN KEY (sha256, engine) REFERENCES media_face_scans(sha256, engine) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_media_faces_engine ON media_faces(engine, sha256);
+
+CREATE TABLE IF NOT EXISTS photos_people (
+    person_uuid  TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    full_name    TEXT NOT NULL DEFAULT '',
+    person_uri   TEXT NOT NULL DEFAULT '',
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    centroid_f16 BLOB NOT NULL,
+    engine       TEXT NOT NULL,
+    synced_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS photos_person_seeds (
+    person_uuid   TEXT NOT NULL,
+    seed_idx      INTEGER NOT NULL,
+    embedding_f16 BLOB NOT NULL,
+    quality       REAL NOT NULL DEFAULT 0,
+    source_kind   TEXT NOT NULL,
+    PRIMARY KEY (person_uuid, seed_idx),
+    FOREIGN KEY (person_uuid) REFERENCES photos_people(person_uuid) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS media_face_matches (
+    sha256      TEXT NOT NULL,
+    engine      TEXT NOT NULL,
+    face_idx    INTEGER NOT NULL,
+    person_uuid TEXT NOT NULL,
+    score       REAL NOT NULL,
+    margin      REAL NOT NULL,
+    matched_at  TEXT NOT NULL,
+    PRIMARY KEY (sha256, engine, face_idx),
+    FOREIGN KEY (sha256, engine, face_idx) REFERENCES media_faces(sha256, engine, face_idx) ON DELETE CASCADE,
+    FOREIGN KEY (person_uuid) REFERENCES photos_people(person_uuid) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_face_matches_person ON media_face_matches(person_uuid, sha256);
+CREATE INDEX IF NOT EXISTS idx_face_matches_sha ON media_face_matches(sha256);
+"""
+
+_FACE_TABLES: tuple[str, ...] = (
+    "media_face_scans",
+    "media_faces",
+    "photos_people",
+    "photos_person_seeds",
+    "media_face_matches",
+)
+
 
 _WATERMARK_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "chat_profiles": (
@@ -582,8 +653,17 @@ def pick_best_enrichment_row(
     )
 
 
+def _apply_face_schema(conn: sqlite3.Connection) -> None:
+    """Execute FACE_SCHEMA_SQL statements individually so BEGIN IMMEDIATE stays intact."""
+    for stmt in FACE_SCHEMA_SQL.split(";"):
+        sql = stmt.strip()
+        if sql:
+            conn.execute(sql)
+
+
 def _migrate_enrich_db(conn: sqlite3.Connection) -> None:
-    """Idempotently add watermark columns and backfill legacy enrich.sqlite rows without thundering herd."""
+    """Idempotently add watermark columns, face schema tables, and backfill legacy enrich.sqlite rows."""
+    _apply_face_schema(conn)
     existing_tables: set[str] = set()
     for table, cols in _WATERMARK_MIGRATIONS.items():
         existing = {
@@ -627,7 +707,7 @@ def _migrate_enrich_db(conn: sqlite3.Connection) -> None:
 
 
 def ensure_enrich_migrated(vault_dir: Path) -> bool:
-    """Fast-path read-only check; migrate legacy enrich.sqlite watermark columns if missing."""
+    """Fast-path read-only check; migrate legacy enrich.sqlite watermark columns or missing face tables."""
     if not has_enrich_db(vault_dir):
         return False
     ro_conn = connect_enrich(vault_dir, readonly=True)
@@ -640,6 +720,14 @@ def ensure_enrich_migrated(vault_dir: Path) -> bool:
             if existing and any(col not in existing for col, _ in cols):
                 needs_migration = True
                 break
+        if not needs_migration:
+            placeholders = ",".join("?" for _ in _FACE_TABLES)
+            present_rows = ro_conn.execute(
+                f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+                _FACE_TABLES,
+            ).fetchall()
+            if len({str(r[0]) for r in present_rows}) < len(_FACE_TABLES):
+                needs_migration = True
     finally:
         ro_conn.close()
     if not needs_migration:
@@ -673,6 +761,7 @@ def init_enrich_db(vault_dir: Path) -> Path:
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(ENRICH_SCHEMA_SQL)
+        conn.executescript(FACE_SCHEMA_SQL)
         _migrate_enrich_db(conn)
         conn.commit()
     finally:
@@ -2362,6 +2451,25 @@ def _collect_blobs_from_db(
         conn.close()
 
 
+def collect_merged_blobs(
+    vault_dir: Path,
+    *,
+    mime_prefixes: tuple[str, ...],
+    chat_jid: str | None = None,
+    overlay_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Merge disk-present media blobs across base vault and live desktop overlay."""
+    odir = resolve_overlay_dir(vault_dir, overlay_dir)
+    merged = _collect_blobs_from_db(vault_dir, mime_prefixes=mime_prefixes, chat_jid=chat_jid)
+    for sha, info in _collect_blobs_from_db(odir, mime_prefixes=mime_prefixes, chat_jid=chat_jid).items():
+        existing = merged.get(sha)
+        if existing is None:
+            merged[sha] = info
+        elif info["latest_ts"] > existing["latest_ts"]:
+            existing["latest_ts"] = info["latest_ts"]
+    return merged
+
+
 def pending_blobs(
     vault_dir: Path,
     *,
@@ -2375,14 +2483,12 @@ def pending_blobs(
     min_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Derive pending blobs by LEFT JOIN logic: missing at least one requested (task, engine)."""
-    odir = resolve_overlay_dir(vault_dir, overlay_dir)
-    merged = _collect_blobs_from_db(vault_dir, mime_prefixes=mime_prefixes, chat_jid=chat_jid)
-    for sha, info in _collect_blobs_from_db(odir, mime_prefixes=mime_prefixes, chat_jid=chat_jid).items():
-        existing = merged.get(sha)
-        if existing is None:
-            merged[sha] = info
-        elif info["latest_ts"] > existing["latest_ts"]:
-            existing["latest_ts"] = info["latest_ts"]
+    merged = collect_merged_blobs(
+        vault_dir,
+        mime_prefixes=mime_prefixes,
+        chat_jid=chat_jid,
+        overlay_dir=overlay_dir,
+    )
 
     if not merged:
         return []
