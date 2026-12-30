@@ -24,21 +24,27 @@ from wa_vault.enrich import (
     DEFAULT_LLM_ENGINE,
     DEFAULT_THREAD_MAX_CHARS,
     DEFAULT_THREAD_MAX_TOKENS,
+    THREAD_ENGINE_ID,
     _estimate_prompt_tokens,
+    _parse_iso_epoch,
+    _parse_source_max_ts,
     build_topic_candidate_graph,
     compute_chat_temporal_stats,
     connect_enrich,
     enrich_db_path,
     enrich_status,
+    enrichment_tier,
     find_receipt_anchor_indices,
     format_time_aware_transcript,
     group_enrichments_by_sha,
     has_topic_briefings_table,
     init_enrich_db,
+    is_enrichment_stale,
     pending_blobs,
     pending_profile_chats,
     pending_thread_windows,
     pending_topic_briefings,
+    pick_best_enrichment_row,
     replace_topics_for_engine,
     run_enrich,
     run_profile_chats,
@@ -3330,6 +3336,693 @@ class TestEnrichStagedStage3(unittest.TestCase):
         # PyInstaller spec bundles wa_vault/adapters
         spec_text = (Path(__file__).resolve().parent.parent / "packaging" / "macos" / "WhatsAppVault.spec").read_text("utf-8")
         self.assertIn("wa_vault/adapters", spec_text)
+
+
+class TestEnrichIncrementalSlice5A(unittest.TestCase):
+    def test_legacy_migration_idempotent_zero_thundering_herd_and_fts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            db_path = enrich_db_path(vault_dir)
+
+            # Build a synthetic pre-5A enrich.sqlite without watermark columns, with FTS5 + triggers.
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE chat_profiles (
+                        chat_jid      TEXT NOT NULL,
+                        engine        TEXT NOT NULL,
+                        category      TEXT NOT NULL,
+                        relevance     TEXT NOT NULL,
+                        summary       TEXT NOT NULL,
+                        entities_json TEXT NOT NULL,
+                        data_json     TEXT,
+                        elapsed_ms    INTEGER,
+                        created_at    TEXT NOT NULL,
+                        PRIMARY KEY (chat_jid, engine)
+                    );
+                    CREATE VIRTUAL TABLE chat_profiles_fts USING fts5(
+                        summary, entities_json, content='chat_profiles', content_rowid='rowid', tokenize='trigram'
+                    );
+                    CREATE TRIGGER chat_profiles_ai AFTER INSERT ON chat_profiles BEGIN
+                        INSERT INTO chat_profiles_fts(rowid, summary, entities_json)
+                        VALUES (new.rowid, COALESCE(new.summary, ''), COALESCE(new.entities_json, ''));
+                    END;
+
+                    CREATE TABLE thread_enrichments (
+                        chat_jid   TEXT NOT NULL,
+                        window_key TEXT NOT NULL,
+                        task       TEXT NOT NULL,
+                        engine     TEXT NOT NULL,
+                        lang       TEXT,
+                        text       TEXT,
+                        data_json  TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (chat_jid, window_key, task, engine)
+                    );
+                    CREATE VIRTUAL TABLE thread_enrichments_fts USING fts5(
+                        text, content='thread_enrichments', content_rowid='rowid', tokenize='trigram'
+                    );
+                    CREATE TRIGGER thread_enrichments_ai AFTER INSERT ON thread_enrichments BEGIN
+                        INSERT INTO thread_enrichments_fts(rowid, text)
+                        VALUES (new.rowid, COALESCE(new.text, ''));
+                    END;
+
+                    CREATE TABLE topic_clusters (
+                        topic_id      TEXT NOT NULL,
+                        engine        TEXT NOT NULL,
+                        name          TEXT NOT NULL,
+                        kind          TEXT NOT NULL,
+                        summary       TEXT NOT NULL,
+                        entities_json TEXT NOT NULL,
+                        data_json     TEXT,
+                        elapsed_ms    INTEGER,
+                        created_at    TEXT NOT NULL,
+                        PRIMARY KEY (topic_id, engine)
+                    );
+                    CREATE TABLE topic_chats (
+                        topic_id   TEXT NOT NULL,
+                        engine     TEXT NOT NULL,
+                        chat_jid   TEXT NOT NULL,
+                        role       TEXT,
+                        confidence REAL,
+                        PRIMARY KEY (topic_id, engine, chat_jid)
+                    );
+                    CREATE TABLE topic_briefings (
+                        topic_id   TEXT NOT NULL,
+                        window_key TEXT NOT NULL,
+                        engine     TEXT NOT NULL,
+                        lang       TEXT,
+                        text       TEXT,
+                        data_json  TEXT,
+                        elapsed_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (topic_id, window_key, engine)
+                    );
+                    CREATE VIRTUAL TABLE topic_briefings_fts USING fts5(
+                        text, content='topic_briefings', content_rowid='rowid', tokenize='trigram'
+                    );
+                    CREATE TRIGGER topic_briefings_ai AFTER INSERT ON topic_briefings BEGIN
+                        INSERT INTO topic_briefings_fts(rowid, text)
+                        VALUES (new.rowid, COALESCE(new.text, ''));
+                    END;
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO chat_profiles
+                        (chat_jid, engine, category, relevance, summary, entities_json, data_json, elapsed_ms, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "syn-1@s.whatsapp.net",
+                        DEFAULT_LLM_ENGINE,
+                        "work_project",
+                        "high",
+                        "Legacy facade review chat",
+                        "[]",
+                        json.dumps({"latest_msg_ts": 1700000500}),
+                        120,
+                        "2025-01-10T00:00:00Z",
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO thread_enrichments
+                        (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "syn-1@s.whatsapp.net",
+                        "2025-01",
+                        "minutes",
+                        DEFAULT_LLM_ENGINE,
+                        "en",
+                        "Legacy minutes alpha",
+                        json.dumps({"summary": "Legacy minutes alpha"}),
+                        210,
+                        "2025-01-15T12:30:00Z",
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO topic_clusters
+                        (topic_id, engine, name, kind, summary, entities_json, data_json, elapsed_ms, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("syn-topic", DEFAULT_LLM_ENGINE, "Syn Topic", "project", "Topic sum", "[]", None, 50, "2025-01-15T00:00:00Z"),
+                )
+                conn.execute(
+                    "INSERT INTO topic_chats (topic_id, engine, chat_jid, role, confidence) VALUES (?, ?, ?, ?, ?)",
+                    ("syn-topic", DEFAULT_LLM_ENGINE, "syn-1@s.whatsapp.net", "primary", 0.9),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO topic_briefings
+                        (topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "syn-topic",
+                        "2025-01",
+                        DEFAULT_LLM_ENGINE,
+                        "en",
+                        "Legacy briefing milestone",
+                        json.dumps({"latest_msg_ts": 1700000900.5}),
+                        300,
+                        "2025-01-16T08:00:00+08:00",
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            db_path.chmod(0o600)
+
+            # Idempotent migration via two init_enrich_db() calls
+            init_enrich_db(vault_dir)
+            init_enrich_db(vault_dir)
+            self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+
+            econn = connect_enrich(vault_dir, readonly=True)
+            try:
+                cp = econn.execute(
+                    "SELECT source_max_ts, source_sig, summary FROM chat_profiles WHERE chat_jid = ?",
+                    ("syn-1@s.whatsapp.net",),
+                ).fetchone()
+                self.assertEqual(cp["source_max_ts"], 1700000500.0)
+                self.assertEqual(cp["source_sig"], "")
+
+                te = econn.execute(
+                    "SELECT source_max_ts, source_sig, created_at FROM thread_enrichments WHERE chat_jid = ?",
+                    ("syn-1@s.whatsapp.net",),
+                ).fetchone()
+                self.assertAlmostEqual(te["source_max_ts"], _parse_iso_epoch("2025-01-15T12:30:00Z"))
+                self.assertEqual(te["source_sig"], "")
+
+                tb = econn.execute(
+                    "SELECT source_max_ts, source_sig FROM topic_briefings WHERE topic_id = ?",
+                    ("syn-topic",),
+                ).fetchone()
+                self.assertEqual(tb["source_max_ts"], 1700000900.5)
+                self.assertEqual(tb["source_sig"], "")
+
+                tc = econn.execute(
+                    "SELECT engine, assigned_by, source_sig, updated_at FROM topic_chats WHERE topic_id = ?",
+                    ("syn-topic",),
+                ).fetchone()
+                self.assertEqual(tc["assigned_by"], DEFAULT_LLM_ENGINE)
+                self.assertEqual(tc["source_sig"], "")
+                self.assertEqual(tc["updated_at"], "")
+
+                # FTS search preserved
+                fts_cp = econn.execute(
+                    "SELECT count(*) FROM chat_profiles_fts WHERE chat_profiles_fts MATCH 'facade'"
+                ).fetchone()[0]
+                fts_te = econn.execute(
+                    "SELECT count(*) FROM thread_enrichments_fts WHERE thread_enrichments_fts MATCH 'minutes'"
+                ).fetchone()[0]
+                fts_tb = econn.execute(
+                    "SELECT count(*) FROM topic_briefings_fts WHERE topic_briefings_fts MATCH 'milestone'"
+                ).fetchone()[0]
+                self.assertEqual((fts_cp, fts_te, fts_tb), (1, 1, 1))
+
+                # Zero-thundering-herd staleness rules
+                self.assertFalse(is_enrichment_stale(cp, 1700000500.0, "new-sig-v1"))
+                self.assertFalse(is_enrichment_stale(cp, 1700000400.0, "new-sig-v1"))
+                self.assertTrue(is_enrichment_stale(cp, 1700000501.0, "new-sig-v1"))
+                self.assertTrue(is_enrichment_stale(None, 0.0, ""))
+
+                non_empty_row = {"source_max_ts": 1700000500.0, "source_sig": "sig-a"}
+                self.assertFalse(is_enrichment_stale(non_empty_row, 1700000500.0, "sig-a"))
+                self.assertTrue(is_enrichment_stale(non_empty_row, 1700000500.0, "sig-b"))
+            finally:
+                econn.close()
+
+            # Quick helper checks
+            self.assertEqual(_parse_source_max_ts(True), 0.0)
+            self.assertEqual(_parse_source_max_ts(float("nan")), 0.0)
+            self.assertEqual(_parse_source_max_ts(42), 42.0)
+            self.assertEqual(enrichment_tier(THREAD_ENGINE_ID), "fast")
+            self.assertEqual(enrichment_tier(DEFAULT_LLM_ENGINE), "deep")
+
+    def test_stale_deep_vs_fresh_fast_and_catchup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            init_enrich_db(vault_dir)
+
+            chat_jid = "syn-chat@s.whatsapp.net"
+            vconn = connect_vault(vault_dir)
+            try:
+                vconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES (?, ?, ?, ?)",
+                    (chat_jid, "Syn Chat", "group", 1700002000.0),
+                )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            econn = connect_enrich(vault_dir)
+            try:
+                # Stale Deep vs fresh Fast on chat_profiles
+                self.assertTrue(
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": chat_jid,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "summary": "Stale deep profile",
+                            "source_max_ts": 1000.0,
+                            "source_sig": "sig-1",
+                        },
+                    )
+                )
+                self.assertTrue(
+                    upsert_chat_profile(
+                        econn,
+                        {
+                            "chat_jid": chat_jid,
+                            "engine": THREAD_ENGINE_ID,
+                            "category": "work_project",
+                            "relevance": "high",
+                            "summary": "Fresh fast profile",
+                            "source_max_ts": 2000.0,
+                            "source_sig": "sig-2",
+                        },
+                    )
+                )
+
+                # Stale Deep vs fresh Fast on thread_enrichments (minutes, actions, receipt)
+                for task, fast_data, deep_data in (
+                    ("minutes", {"summary": "Fast mins"}, {"summary": "Deep mins"}),
+                    (
+                        "actions",
+                        {"items": [{"kind": "task", "title": "Fast task", "due_or_start": "2025-02-01"}]},
+                        {"items": [{"kind": "task", "title": "Deep task", "due_or_start": "2025-02-01"}]},
+                    ),
+                    (
+                        "receipt",
+                        {"receipts": [{"merchant": "Fast Cafe", "amount": 10, "currency": "HKD", "date": "2025-02-01"}]},
+                        {"receipts": [{"merchant": "Deep Cafe", "amount": 20, "currency": "HKD", "date": "2025-02-01"}]},
+                    ),
+                ):
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_jid,
+                            "window_key": "2025-02",
+                            "task": task,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "text": f"deep {task}",
+                            "data_json": deep_data,
+                            "source_max_ts": 1000.0,
+                            "source_sig": "sig-1",
+                        },
+                    )
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_jid,
+                            "window_key": "2025-02",
+                            "task": task,
+                            "engine": THREAD_ENGINE_ID,
+                            "text": f"fast {task}",
+                            "data_json": fast_data,
+                            "source_max_ts": 2000.0,
+                            "source_sig": "sig-2",
+                        },
+                    )
+
+                # Topic + stale Deep vs fresh Fast briefing
+                replace_topics_for_engine(
+                    econn,
+                    DEFAULT_LLM_ENGINE,
+                    [
+                        {
+                            "topic_id": "topic-1",
+                            "name": "Topic One",
+                            "kind": "project",
+                            "summary": "Summary",
+                            "chats": [{"chat_jid": chat_jid, "role": "primary", "confidence": 0.9}],
+                        }
+                    ],
+                )
+                upsert_topic_briefing(
+                    econn,
+                    {
+                        "topic_id": "topic-1",
+                        "window_key": "2025-02",
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "text": "Deep stale briefing",
+                        "data_json": {"summary": "Deep stale"},
+                        "source_max_ts": 1000.0,
+                        "source_sig": "sig-1",
+                    },
+                )
+                upsert_topic_briefing(
+                    econn,
+                    {
+                        "topic_id": "topic-1",
+                        "window_key": "2025-02",
+                        "engine": THREAD_ENGINE_ID,
+                        "text": "Fast fresh briefing",
+                        "data_json": {"summary": "Fast fresh"},
+                        "source_max_ts": 2000.0,
+                        "source_sig": "sig-2",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            reader = LayeredVaultReader(vault_dir)
+            try:
+                profs = reader.list_chat_profiles()["items"]
+                self.assertEqual(len(profs), 1)
+                self.assertEqual(profs[0]["engine"], THREAD_ENGINE_ID)
+                self.assertEqual(profs[0]["enrichment_tier"], "fast")
+                self.assertTrue(profs[0]["deep_pending"])
+
+                mins = reader.list_minutes()["items"]
+                self.assertEqual(mins[0]["engine"], THREAD_ENGINE_ID)
+                self.assertEqual(mins[0]["enrichment_tier"], "fast")
+                self.assertTrue(mins[0]["deep_pending"])
+
+                acts = reader.list_actions()["items"]
+                self.assertEqual(acts[0]["title"], "Fast task")
+                self.assertEqual(acts[0]["enrichment_tier"], "fast")
+                self.assertTrue(acts[0]["deep_pending"])
+
+                rcpts = reader.list_receipts()["items"]
+                self.assertEqual(rcpts[0]["merchant"], "Fast Cafe")
+                self.assertEqual(rcpts[0]["enrichment_tier"], "fast")
+                self.assertTrue(rcpts[0]["deep_pending"])
+
+                te = reader.get_thread_enrichments(chat_jid)
+                mins_entries = te["windows"][0]["tasks"]["minutes"]
+                self.assertEqual([e["engine"] for e in mins_entries], [THREAD_ENGINE_ID, DEFAULT_LLM_ENGINE])
+                self.assertEqual(mins_entries[0]["enrichment_tier"], "fast")
+                self.assertTrue(mins_entries[0]["deep_pending"])
+                self.assertEqual(mins_entries[1]["enrichment_tier"], "deep")
+                self.assertFalse(mins_entries[1]["deep_pending"])
+
+                detail = reader.get_topic_detail("topic-1")
+                assert detail is not None
+                self.assertEqual(detail["briefings"][0]["engine"], THREAD_ENGINE_ID)
+                self.assertEqual(detail["briefings"][0]["enrichment_tier"], "fast")
+                self.assertTrue(detail["briefings"][0]["deep_pending"])
+            finally:
+                reader.close()
+
+            # Now Deep catches up to source_max_ts=2000.0, source_sig='sig-2'
+            econn = connect_enrich(vault_dir)
+            try:
+                upsert_chat_profile(
+                    econn,
+                    {
+                        "chat_jid": chat_jid,
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "category": "work_project",
+                        "relevance": "high",
+                        "summary": "Caught-up deep profile",
+                        "source_max_ts": 2000.0,
+                        "source_sig": "sig-2",
+                    },
+                )
+                for task, deep_data in (
+                    ("minutes", {"summary": "Deep mins caught up"}),
+                    ("actions", {"items": [{"kind": "task", "title": "Deep task", "due_or_start": "2025-02-01"}]}),
+                    ("receipt", {"receipts": [{"merchant": "Deep Cafe", "amount": 20, "currency": "HKD", "date": "2025-02-01"}]}),
+                ):
+                    upsert_thread_enrichment(
+                        econn,
+                        {
+                            "chat_jid": chat_jid,
+                            "window_key": "2025-02",
+                            "task": task,
+                            "engine": DEFAULT_LLM_ENGINE,
+                            "text": f"deep {task} caught up",
+                            "data_json": deep_data,
+                            "source_max_ts": 2000.0,
+                            "source_sig": "sig-2",
+                        },
+                    )
+                upsert_topic_briefing(
+                    econn,
+                    {
+                        "topic_id": "topic-1",
+                        "window_key": "2025-02",
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "text": "Deep caught up briefing",
+                        "data_json": {"summary": "Deep caught up"},
+                        "source_max_ts": 2000.0,
+                        "source_sig": "sig-2",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            reader = LayeredVaultReader(vault_dir)
+            try:
+                profs = reader.list_chat_profiles()["items"]
+                self.assertEqual(profs[0]["engine"], DEFAULT_LLM_ENGINE)
+                self.assertEqual(profs[0]["enrichment_tier"], "deep")
+                self.assertFalse(profs[0]["deep_pending"])
+
+                mins = reader.list_minutes()["items"]
+                self.assertEqual(mins[0]["engine"], DEFAULT_LLM_ENGINE)
+                self.assertEqual(mins[0]["enrichment_tier"], "deep")
+                self.assertFalse(mins[0]["deep_pending"])
+
+                acts = reader.list_actions()["items"]
+                self.assertEqual(acts[0]["title"], "Deep task")
+                self.assertEqual(acts[0]["enrichment_tier"], "deep")
+                self.assertFalse(acts[0]["deep_pending"])
+
+                rcpts = reader.list_receipts()["items"]
+                self.assertEqual(rcpts[0]["merchant"], "Deep Cafe")
+                self.assertEqual(rcpts[0]["enrichment_tier"], "deep")
+                self.assertFalse(rcpts[0]["deep_pending"])
+
+                te = reader.get_thread_enrichments(chat_jid)
+                mins_entries = te["windows"][0]["tasks"]["minutes"]
+                self.assertEqual([e["engine"] for e in mins_entries], [DEFAULT_LLM_ENGINE, THREAD_ENGINE_ID])
+                self.assertEqual(mins_entries[0]["enrichment_tier"], "deep")
+                self.assertFalse(mins_entries[0]["deep_pending"])
+
+                detail = reader.get_topic_detail("topic-1")
+                assert detail is not None
+                self.assertEqual(detail["briefings"][0]["engine"], DEFAULT_LLM_ENGINE)
+                self.assertEqual(detail["briefings"][0]["enrichment_tier"], "deep")
+                self.assertFalse(detail["briefings"][0]["deep_pending"])
+            finally:
+                reader.close()
+
+    def test_equal_max_ts_distinct_source_sig_cross_timezone_and_deep_tiebreak(self) -> None:
+        rows = [
+            {
+                "engine": DEFAULT_LLM_ENGINE,
+                "source_max_ts": 5000.0,
+                "source_sig": "sig-old",
+                # 10:00+08:00 == 02:00Z
+                "created_at": "2026-03-01T10:00:00+08:00",
+            },
+            {
+                "engine": THREAD_ENGINE_ID,
+                "source_max_ts": 5000.0,
+                "source_sig": "sig-new",
+                # 02:05Z > 02:00Z even though string '02:05' < '10:00'
+                "created_at": "2026-03-01T02:05:00Z",
+            },
+        ]
+        winner = pick_best_enrichment_row(rows, "minutes")
+        assert winner is not None
+        self.assertEqual(winner["engine"], THREAD_ENGINE_ID)
+        self.assertEqual(winner["source_sig"], "sig-new")
+
+        # Once Deep also runs on sig-new with latest created_at, Deep supersedes Fast
+        rows.append(
+            {
+                "engine": DEFAULT_LLM_ENGINE,
+                "source_max_ts": 5000.0,
+                "source_sig": "sig-new",
+                "created_at": "2026-03-01T10:06:00+08:00",
+            }
+        )
+        winner2 = pick_best_enrichment_row(rows, "minutes")
+        assert winner2 is not None
+        self.assertEqual(winner2["engine"], DEFAULT_LLM_ENGINE)
+        self.assertEqual(winner2["source_sig"], "sig-new")
+
+    def test_replace_topics_prunes_orphan_briefings_and_rolls_back_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td) / "vault"
+            init_vault_db(vault_dir)
+            init_enrich_db(vault_dir)
+
+            econn = connect_enrich(vault_dir)
+            try:
+                replace_topics_for_engine(
+                    econn,
+                    DEFAULT_LLM_ENGINE,
+                    [
+                        {
+                            "topic_id": "t-keep",
+                            "name": "Keep Topic",
+                            "kind": "project",
+                            "summary": "Keep",
+                            "chats": [{"chat_jid": "c1@s.whatsapp.net", "role": "primary", "confidence": 0.9}],
+                        },
+                        {
+                            "topic_id": "t-drop",
+                            "name": "Drop Topic",
+                            "kind": "project",
+                            "summary": "Drop",
+                            "chats": [{"chat_jid": "c2@s.whatsapp.net", "role": "primary", "confidence": 0.8}],
+                        },
+                    ],
+                )
+                replace_topics_for_engine(
+                    econn,
+                    "other-engine",
+                    [
+                        {
+                            "topic_id": "t-drop",
+                            "name": "Other Engine Topic",
+                            "kind": "project",
+                            "summary": "Other",
+                            "chats": [{"chat_jid": "c3@s.whatsapp.net", "role": "primary", "confidence": 0.7}],
+                        }
+                    ],
+                )
+                upsert_topic_briefing(
+                    econn,
+                    {
+                        "topic_id": "t-keep",
+                        "window_key": "2025-03",
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "text": "Keep briefing uniquetokenkeep",
+                        "source_max_ts": 100.0,
+                        "source_sig": "s1",
+                    },
+                )
+                upsert_topic_briefing(
+                    econn,
+                    {
+                        "topic_id": "t-drop",
+                        "window_key": "2025-03",
+                        "engine": DEFAULT_LLM_ENGINE,
+                        "text": "Orphan briefing uniquetokendrop",
+                        "source_max_ts": 100.0,
+                        "source_sig": "s1",
+                    },
+                )
+                upsert_topic_briefing(
+                    econn,
+                    {
+                        "topic_id": "t-drop",
+                        "window_key": "2025-03",
+                        "engine": "other-engine",
+                        "text": "Other engine briefing uniquetokenother",
+                        "source_max_ts": 100.0,
+                        "source_sig": "s1",
+                    },
+                )
+                econn.commit()
+
+                # Rollback atomicity: failing BEFORE INSERT trigger on topic_chats preserves old clusters, chats, and orphan briefing
+                econn.execute(
+                    """
+                    CREATE TRIGGER abort_topic_chats_insert BEFORE INSERT ON topic_chats
+                    BEGIN
+                        SELECT RAISE(ABORT, 'synthetic trigger abort');
+                    END;
+                    """
+                )
+                with self.assertRaises(sqlite3.DatabaseError):
+                    replace_topics_for_engine(
+                        econn,
+                        DEFAULT_LLM_ENGINE,
+                        [
+                            {
+                                "topic_id": "t-keep",
+                                "name": "Keep Topic Updated",
+                                "kind": "project",
+                                "summary": "Updated",
+                                "chats": [{"chat_jid": "c1@s.whatsapp.net", "role": "primary", "confidence": 0.95}],
+                            }
+                        ],
+                    )
+                clusters_after_fail = {
+                    r["topic_id"]
+                    for r in econn.execute(
+                        "SELECT topic_id FROM topic_clusters WHERE engine = ?",
+                        (DEFAULT_LLM_ENGINE,),
+                    ).fetchall()
+                }
+                self.assertEqual(clusters_after_fail, {"t-keep", "t-drop"})
+                chats_after_fail = {
+                    r["chat_jid"]
+                    for r in econn.execute(
+                        "SELECT chat_jid FROM topic_chats WHERE engine = ?",
+                        (DEFAULT_LLM_ENGINE,),
+                    ).fetchall()
+                }
+                self.assertEqual(chats_after_fail, {"c1@s.whatsapp.net", "c2@s.whatsapp.net"})
+                drop_briefing_still_there = econn.execute(
+                    "SELECT count(*) FROM topic_briefings WHERE topic_id = 't-drop' AND engine = ?",
+                    (DEFAULT_LLM_ENGINE,),
+                ).fetchone()[0]
+                self.assertEqual(drop_briefing_still_there, 1)
+
+                # Remove trigger and perform real replacement dropping t-drop
+                econn.execute("DROP TRIGGER abort_topic_chats_insert")
+                replace_topics_for_engine(
+                    econn,
+                    DEFAULT_LLM_ENGINE,
+                    [
+                        {
+                            "topic_id": "t-keep",
+                            "name": "Keep Topic Updated",
+                            "kind": "project",
+                            "summary": "Updated",
+                            "chats": [{"chat_jid": "c1@s.whatsapp.net", "role": "primary", "confidence": 0.95}],
+                        }
+                    ],
+                )
+                remaining_briefings = {
+                    (r["topic_id"], r["engine"])
+                    for r in econn.execute("SELECT topic_id, engine FROM topic_briefings").fetchall()
+                }
+                self.assertEqual(
+                    remaining_briefings,
+                    {("t-keep", DEFAULT_LLM_ENGINE), ("t-drop", "other-engine")},
+                )
+                self.assertEqual(
+                    econn.execute(
+                        "SELECT count(*) FROM topic_briefings_fts WHERE topic_briefings_fts MATCH 'uniquetokendrop'"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    econn.execute(
+                        "SELECT count(*) FROM topic_briefings_fts WHERE topic_briefings_fts MATCH 'uniquetokenkeep'"
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    econn.execute(
+                        "SELECT count(*) FROM topic_briefings_fts WHERE topic_briefings_fts MATCH 'uniquetokenother'"
+                    ).fetchone()[0],
+                    1,
+                )
+            finally:
+                econn.close()
 
 
 if __name__ == "__main__":

@@ -1663,7 +1663,11 @@ class LayeredVaultReader:
         preferred: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         """Return per-chat thread enrichments grouped by window_key (newest first) and task."""
-        from wa_vault.enrich import effective_preferred_engines, preferred_engine_rank
+        from wa_vault.enrich import (
+            effective_preferred_engines,
+            enrichment_tier,
+            pick_best_enrichment_row,
+        )
 
         eff_pref = effective_preferred_engines(preferred)
         if not self._has_thread_enrich():
@@ -1686,30 +1690,43 @@ class LayeredVaultReader:
 
         rows = self.enrich_conn.execute(
             f"""
-            SELECT window_key, task, engine, lang, text, data_json, elapsed_ms, created_at
+            SELECT window_key, task, engine, lang, text, data_json, elapsed_ms, created_at,
+                   source_max_ts, source_sig
             FROM thread_enrichments
             WHERE {' AND '.join(clauses)}
             """,
             params,
         ).fetchall()
 
-        windows_map: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        grouped_rows: dict[str, dict[str, list[sqlite3.Row]]] = {}
         for r in rows:
-            wk = str(r["window_key"])
-            t = str(r["task"])
-            entry = {
-                "engine": str(r["engine"]),
-                "lang": r["lang"],
-                "text": r["text"] or "",
-                "data": _parse_json_obj(r["data_json"]),
-                "elapsed_ms": r["elapsed_ms"],
-                "created_at": r["created_at"],
-            }
-            windows_map.setdefault(wk, {}).setdefault(t, []).append(entry)
+            grouped_rows.setdefault(str(r["window_key"]), {}).setdefault(str(r["task"]), []).append(r)
 
-        for tasks_map in windows_map.values():
-            for t, entries in tasks_map.items():
-                entries.sort(key=lambda e: preferred_engine_rank(t, e["engine"], eff_pref))
+        windows_map: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for wk, tasks_rows in grouped_rows.items():
+            for t, raw_list in tasks_rows.items():
+                remaining = list(raw_list)
+                ordered_entries: list[dict[str, Any]] = []
+                while remaining:
+                    best = pick_best_enrichment_row(remaining, t, eff_pref)
+                    if best is None:
+                        break
+                    remaining = [x for x in remaining if x is not best]
+                    eng = str(best["engine"])
+                    tier = enrichment_tier(eng)
+                    ordered_entries.append(
+                        {
+                            "engine": eng,
+                            "lang": best["lang"],
+                            "text": best["text"] or "",
+                            "data": _parse_json_obj(best["data_json"]),
+                            "elapsed_ms": best["elapsed_ms"],
+                            "created_at": best["created_at"],
+                            "enrichment_tier": tier,
+                            "deep_pending": tier == "fast",
+                        }
+                    )
+                windows_map.setdefault(wk, {})[t] = ordered_entries
 
         windows = [
             {"window_key": wk, "tasks": windows_map[wk]}
@@ -1732,11 +1749,11 @@ class LayeredVaultReader:
         limit: int = 200,
         preferred: dict[str, list[str]] | None = None,
     ) -> list[dict[str, Any]]:
-        """List thread enrichments for one task, deduplicated to the top preferred engine per (chat_jid, window_key)."""
+        """List thread enrichments for one task, deduplicated to the freshest/top-preferred engine per (chat_jid, window_key)."""
         if not self._has_thread_enrich():
             return []
         assert self.enrich_conn is not None
-        from wa_vault.enrich import preferred_engine_rank
+        from wa_vault.enrich import enrichment_tier, pick_best_enrichment_row
 
         clauses = ["task = ?"]
         params: list[Any] = [task]
@@ -1749,27 +1766,27 @@ class LayeredVaultReader:
 
         raw_rows = self.enrich_conn.execute(
             f"""
-            SELECT chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at
+            SELECT chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at,
+                   source_max_ts, source_sig
             FROM thread_enrichments
             WHERE {' AND '.join(clauses)}
             """,
             params,
         ).fetchall()
 
-        best_by_key: dict[tuple[str, str], tuple[tuple[int, str], sqlite3.Row]] = {}
+        grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
         for r in raw_rows:
-            key = (str(r["chat_jid"]), str(r["window_key"]))
-            rank = preferred_engine_rank(task, str(r["engine"]), preferred)
-            prev = best_by_key.get(key)
-            if prev is None or rank < prev[0]:
-                best_by_key[key] = (rank, r)
+            grouped.setdefault((str(r["chat_jid"]), str(r["window_key"])), []).append(r)
 
         q_norm = (q or "").strip().lower()
         selected: list[sqlite3.Row] = []
-        for _, r in best_by_key.values():
-            if q_norm and q_norm not in str(r["text"] or "").lower():
+        for group in grouped.values():
+            best = pick_best_enrichment_row(group, task, preferred)
+            if best is None:
                 continue
-            selected.append(r)
+            if q_norm and q_norm not in str(best["text"] or "").lower():
+                continue
+            selected.append(best)
 
         selected.sort(key=lambda r: str(r["chat_jid"]))
         selected.sort(key=lambda r: str(r["window_key"]), reverse=True)
@@ -1780,18 +1797,22 @@ class LayeredVaultReader:
         out: list[dict[str, Any]] = []
         for r in selected:
             cjid = str(r["chat_jid"])
+            eng = str(r["engine"])
+            tier = enrichment_tier(eng)
             out.append(
                 {
                     "chat_jid": cjid,
                     "chat_name": chat_names.get(cjid, cjid),
                     "window_key": str(r["window_key"]),
                     "task": str(r["task"]),
-                    "engine": str(r["engine"]),
+                    "engine": eng,
                     "lang": r["lang"],
                     "text": r["text"] or "",
                     "data": _parse_json_obj(r["data_json"]),
                     "elapsed_ms": r["elapsed_ms"],
                     "created_at": r["created_at"],
+                    "enrichment_tier": tier,
+                    "deep_pending": tier == "fast",
                 }
             )
         return out
@@ -1856,6 +1877,8 @@ class LayeredVaultReader:
                 item["window_key"] = row["window_key"]
                 item["engine"] = row["engine"]
                 item["created_at"] = row["created_at"]
+                item["enrichment_tier"] = row["enrichment_tier"]
+                item["deep_pending"] = row["deep_pending"]
                 item["topics"] = [dict(t) for t in chat_topics]
                 chats_map[cjid] = cname
                 cur = str(item.get("currency") or "").strip()
@@ -1994,6 +2017,8 @@ class LayeredVaultReader:
                 item["window_key"] = row["window_key"]
                 item["engine"] = row["engine"]
                 item["created_at"] = row["created_at"]
+                item["enrichment_tier"] = row["enrichment_tier"]
+                item["deep_pending"] = row["deep_pending"]
                 item["topics"] = [dict(t) for t in chat_topics]
                 chats_map[cjid] = cname
                 if q_norm:
@@ -2100,6 +2125,8 @@ class LayeredVaultReader:
                     "window_key": r["window_key"],
                     "engine": r["engine"],
                     "created_at": r["created_at"],
+                    "enrichment_tier": r["enrichment_tier"],
+                    "deep_pending": r["deep_pending"],
                     "text": r["text"],
                     "data": r["data"],
                 }
@@ -2115,7 +2142,7 @@ class LayeredVaultReader:
         preferred: dict[str, list[str]] | None = None,
     ) -> dict[str, sqlite3.Row]:
         assert self.enrich_conn is not None
-        from .enrich import effective_preferred_engines, preferred_engine_rank
+        from .enrich import effective_preferred_engines, pick_best_enrichment_row
 
         eff_pref = effective_preferred_engines(preferred)
         eng_filter = (engine or "").strip()
@@ -2123,7 +2150,8 @@ class LayeredVaultReader:
             rows = self.enrich_conn.execute(
                 """
                 SELECT chat_jid, engine, category, relevance, summary,
-                       entities_json, data_json, elapsed_ms, created_at
+                       entities_json, data_json, elapsed_ms, created_at,
+                       source_max_ts, source_sig
                 FROM chat_profiles
                 WHERE engine = ?
                 """,
@@ -2134,18 +2162,19 @@ class LayeredVaultReader:
         rows = self.enrich_conn.execute(
             """
             SELECT chat_jid, engine, category, relevance, summary,
-                   entities_json, data_json, elapsed_ms, created_at
+                   entities_json, data_json, elapsed_ms, created_at,
+                   source_max_ts, source_sig
             FROM chat_profiles
             """
         ).fetchall()
-        best_by_chat: dict[str, tuple[tuple[int, str], sqlite3.Row]] = {}
+        grouped: dict[str, list[sqlite3.Row]] = {}
         for r in rows:
-            cjid = str(r["chat_jid"])
-            rank = preferred_engine_rank("profile_chat", str(r["engine"]), eff_pref)
-            prev = best_by_chat.get(cjid)
-            if prev is None or rank < prev[0]:
-                best_by_chat[cjid] = (rank, r)
-        return {cjid: pair[1] for cjid, pair in best_by_chat.items()}
+            grouped.setdefault(str(r["chat_jid"]), []).append(r)
+        return {
+            cjid: best
+            for cjid, group in grouped.items()
+            if (best := pick_best_enrichment_row(group, "profile_chat", eff_pref)) is not None
+        }
 
     def _pick_cluster_engine(
         self,
@@ -2365,7 +2394,7 @@ class LayeredVaultReader:
         preferred: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         """List Stage 1 per-chat profiles with resolved chat metadata, topic links, and facet counts."""
-        from .enrich import PROFILE_RELEVANCES
+        from .enrich import PROFILE_RELEVANCES, enrichment_tier
 
         empty_rel_counts = {rel: 0 for rel in PROFILE_RELEVANCES}
         if not self._has_chat_profiles():
@@ -2428,6 +2457,8 @@ class LayeredVaultReader:
                     "last_post_ts": cinfo["last_post_ts"],
                     "message_count": cinfo["message_count"],
                     "engine": str(r["engine"]),
+                    "enrichment_tier": enrichment_tier(str(r["engine"])),
+                    "deep_pending": enrichment_tier(str(r["engine"])) == "fast",
                     "category": cat_val,
                     "relevance": rel_val,
                     "summary": summary_val,
@@ -2726,27 +2757,26 @@ class LayeredVaultReader:
 
         briefings: list[dict[str, Any]] = []
         if self._has_topic_briefings():
-            from .enrich import preferred_engine_rank
+            from .enrich import enrichment_tier, pick_best_enrichment_row
 
             b_rows = self.enrich_conn.execute(
                 """
-                SELECT topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at
+                SELECT topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at,
+                       source_max_ts, source_sig
                 FROM topic_briefings
                 WHERE topic_id = ?
                 """,
                 (tid,),
             ).fetchall()
-            best_by_window: dict[str, tuple[tuple[int, str], sqlite3.Row]] = {}
+            by_window: dict[str, list[sqlite3.Row]] = {}
             for br in b_rows:
-                wk = str(br["window_key"])
-                rank = preferred_engine_rank("topic_briefing", str(br["engine"]), preferred)
-                prev = best_by_window.get(wk)
-                if prev is None or rank < prev[0]:
-                    best_by_window[wk] = (rank, br)
+                by_window.setdefault(str(br["window_key"]), []).append(br)
 
             ref_jids: set[str] = set()
-            for wk in sorted(best_by_window.keys(), reverse=True):
-                br = best_by_window[wk][1]
+            for wk in sorted(by_window.keys(), reverse=True):
+                br = pick_best_enrichment_row(by_window[wk], "topic_briefing", preferred)
+                if br is None:
+                    continue
                 bdata_raw = _parse_json_obj(br["data_json"])
                 bdata = bdata_raw if isinstance(bdata_raw, dict) else {}
                 for sec in ("key_updates", "decisions", "open_questions"):
@@ -2754,11 +2784,15 @@ class LayeredVaultReader:
                         bdata.get(sec),
                         lambda ref: ref_jids.add(str(ref["chat_jid"]).strip()),
                     )
+                eng = str(br["engine"])
+                tier = enrichment_tier(eng)
                 briefings.append(
                     {
                         "topic_id": str(br["topic_id"]),
                         "window_key": wk,
-                        "engine": str(br["engine"]),
+                        "engine": eng,
+                        "enrichment_tier": tier,
+                        "deep_pending": tier == "fast",
                         "lang": br["lang"],
                         "text": br["text"] or "",
                         "data": bdata,

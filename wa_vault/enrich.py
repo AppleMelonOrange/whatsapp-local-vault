@@ -234,15 +234,17 @@ CREATE TRIGGER IF NOT EXISTS media_enrichments_au AFTER UPDATE ON media_enrichme
 END;
 
 CREATE TABLE IF NOT EXISTS thread_enrichments (
-    chat_jid   TEXT NOT NULL,
-    window_key TEXT NOT NULL,
-    task       TEXT NOT NULL,
-    engine     TEXT NOT NULL,
-    lang       TEXT,
-    text       TEXT,
-    data_json  TEXT,
-    elapsed_ms INTEGER,
-    created_at TEXT NOT NULL,
+    chat_jid      TEXT NOT NULL,
+    window_key    TEXT NOT NULL,
+    task          TEXT NOT NULL,
+    engine        TEXT NOT NULL,
+    lang          TEXT,
+    text          TEXT,
+    data_json     TEXT,
+    elapsed_ms    INTEGER,
+    created_at    TEXT NOT NULL,
+    source_max_ts REAL NOT NULL DEFAULT 0,
+    source_sig    TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (chat_jid, window_key, task, engine)
 );
 
@@ -286,6 +288,8 @@ CREATE TABLE IF NOT EXISTS chat_profiles (
     data_json     TEXT,
     elapsed_ms    INTEGER,
     created_at    TEXT NOT NULL,
+    source_max_ts REAL NOT NULL DEFAULT 0,
+    source_sig    TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (chat_jid, engine)
 );
 
@@ -336,6 +340,9 @@ CREATE TABLE IF NOT EXISTS topic_chats (
     chat_jid   TEXT NOT NULL,
     role       TEXT,
     confidence REAL,
+    assigned_by TEXT NOT NULL DEFAULT '',
+    source_sig  TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (topic_id, engine, chat_jid)
 );
 
@@ -369,14 +376,16 @@ CREATE TRIGGER IF NOT EXISTS topic_clusters_au AFTER UPDATE ON topic_clusters BE
 END;
 
 CREATE TABLE IF NOT EXISTS topic_briefings (
-    topic_id   TEXT NOT NULL,
-    window_key TEXT NOT NULL,
-    engine     TEXT NOT NULL,
-    lang       TEXT,
-    text       TEXT,
-    data_json  TEXT,
-    elapsed_ms INTEGER,
-    created_at TEXT NOT NULL,
+    topic_id      TEXT NOT NULL,
+    window_key    TEXT NOT NULL,
+    engine        TEXT NOT NULL,
+    lang          TEXT,
+    text          TEXT,
+    data_json     TEXT,
+    elapsed_ms    INTEGER,
+    created_at    TEXT NOT NULL,
+    source_max_ts REAL NOT NULL DEFAULT 0,
+    source_sig    TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (topic_id, window_key, engine)
 );
 
@@ -452,6 +461,157 @@ END;
 """
 
 
+_WATERMARK_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "chat_profiles": (
+        ("source_max_ts", "REAL NOT NULL DEFAULT 0"),
+        ("source_sig", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "thread_enrichments": (
+        ("source_max_ts", "REAL NOT NULL DEFAULT 0"),
+        ("source_sig", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "topic_briefings": (
+        ("source_max_ts", "REAL NOT NULL DEFAULT 0"),
+        ("source_sig", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "topic_chats": (
+        ("assigned_by", "TEXT NOT NULL DEFAULT ''"),
+        ("source_sig", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ),
+}
+
+
+def _parse_iso_epoch(raw: str) -> float:
+    """Parse an ISO-8601 timestamp string (naive assumed UTC) into UTC epoch seconds, else 0.0."""
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return float(dt.timestamp())
+    except (OSError, OverflowError, ValueError):
+        return 0.0
+
+
+def _parse_source_max_ts(raw: Any) -> float:
+    """Parse a finite numeric watermark timestamp (excluding bool) as float, else 0.0."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val):
+            return val
+    return 0.0
+
+
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    """Read a field from a sqlite3.Row or dict, returning default if missing."""
+    if row is None:
+        return default
+    if isinstance(row, sqlite3.Row):
+        return row[key] if key in row.keys() else default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return getattr(row, key, default)
+
+
+def enrichment_tier(engine: str) -> str:
+    """Return 'fast' for Apple FM on-device engine, otherwise 'deep'."""
+    return "fast" if str(engine or "").strip() == THREAD_ENGINE_ID else "deep"
+
+
+def is_enrichment_stale(row: Any, current_max_ts: float, current_sig: str) -> bool:
+    """Return True if an enrichment row is missing, behind current_max_ts, or mismatched on non-empty source_sig."""
+    if row is None:
+        return True
+    if float(current_max_ts or 0.0) > float(_row_get(row, "source_max_ts") or 0.0):
+        return True
+    row_sig = str(_row_get(row, "source_sig") or "")
+    if row_sig and str(current_sig or "") != row_sig:
+        return True
+    return False
+
+
+def pick_best_enrichment_row(
+    rows: list[Any],
+    task: str,
+    preferred: dict[str, list[str]] | None = None,
+) -> Any | None:
+    """Select the freshest (highest source_max_ts, latest non-empty source_sig), then best-ranked row."""
+    if not rows:
+        return None
+    max_ts = max(_parse_source_max_ts(_row_get(r, "source_max_ts")) for r in rows)
+    candidates = [
+        r for r in rows if _parse_source_max_ts(_row_get(r, "source_max_ts")) == max_ts
+    ]
+    non_empty_sigs = {
+        sig for r in candidates if (sig := str(_row_get(r, "source_sig") or ""))
+    }
+    if len(non_empty_sigs) > 1:
+        sig_rows = [r for r in candidates if str(_row_get(r, "source_sig") or "")]
+        latest_row = max(
+            sig_rows,
+            key=lambda r: (
+                _parse_iso_epoch(str(_row_get(r, "created_at") or "")),
+                str(_row_get(r, "created_at") or ""),
+            ),
+        )
+        winning_sig = str(_row_get(latest_row, "source_sig") or "")
+        candidates = [
+            r for r in candidates if str(_row_get(r, "source_sig") or "") == winning_sig
+        ]
+    return min(
+        candidates,
+        key=lambda r: preferred_engine_rank(task, str(_row_get(r, "engine") or ""), preferred),
+    )
+
+
+def _migrate_enrich_db(conn: sqlite3.Connection) -> None:
+    """Idempotently add watermark columns and backfill legacy enrich.sqlite rows without thundering herd."""
+    for table, cols in _WATERMARK_MIGRATIONS.items():
+        existing = {
+            str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for col, ddl in cols:
+            if col not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    for table in ("chat_profiles", "thread_enrichments", "topic_briefings"):
+        rows = conn.execute(
+            f"SELECT rowid, data_json, created_at FROM {table} WHERE source_max_ts = 0"
+        ).fetchall()
+        updates: list[tuple[float, int]] = []
+        for rowid, data_json_raw, created_at_raw in rows:
+            ts = 0.0
+            if data_json_raw:
+                try:
+                    parsed = json.loads(data_json_raw)
+                    if isinstance(parsed, dict):
+                        ts = _parse_source_max_ts(parsed.get("latest_msg_ts"))
+                except (TypeError, json.JSONDecodeError):
+                    pass
+            if ts <= 0.0:
+                ts = _parse_iso_epoch(str(created_at_raw or ""))
+            if ts > 0.0:
+                updates.append((ts, int(rowid)))
+        if updates:
+            conn.executemany(
+                f"UPDATE {table} SET source_max_ts = ? WHERE rowid = ?",
+                updates,
+            )
+
+    conn.execute("UPDATE topic_chats SET assigned_by = engine WHERE assigned_by = ''")
+
+
 def enrich_db_path(vault_dir: Path) -> Path:
     return vault_dir / ENRICH_DB_NAME
 
@@ -469,6 +629,7 @@ def init_enrich_db(vault_dir: Path) -> Path:
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(ENRICH_SCHEMA_SQL)
+        _migrate_enrich_db(conn)
         conn.commit()
     finally:
         conn.close()
@@ -843,6 +1004,10 @@ def upsert_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
     return True
 
 
+def _watermark_fields(row: dict[str, Any]) -> tuple[float, str]:
+    return _parse_source_max_ts(row.get("source_max_ts")), str(row.get("source_sig") or "")
+
+
 def upsert_thread_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
     """Persist one thread-window enrichment row. Returns False if row is an error or invalid."""
     if row.get("error"):
@@ -854,20 +1019,35 @@ def upsert_thread_enrichment(conn: sqlite3.Connection, row: dict[str, Any]) -> b
     if not chat_jid or not window_key or not task or not engine:
         return False
     lang_str, text_str, data_json, elapsed_ms, created_at = _normalize_enrichment_fields(row)
+    source_max_ts, source_sig = _watermark_fields(row)
 
     conn.execute(
         """
         INSERT INTO thread_enrichments
-            (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (chat_jid, window_key, task, engine, lang, text, data_json, elapsed_ms, created_at, source_max_ts, source_sig)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(chat_jid, window_key, task, engine) DO UPDATE SET
             lang = excluded.lang,
             text = excluded.text,
             data_json = excluded.data_json,
             elapsed_ms = excluded.elapsed_ms,
-            created_at = excluded.created_at
+            created_at = excluded.created_at,
+            source_max_ts = excluded.source_max_ts,
+            source_sig = excluded.source_sig
         """,
-        (chat_jid, window_key, task, engine, lang_str, text_str, data_json, elapsed_ms, created_at),
+        (
+            chat_jid,
+            window_key,
+            task,
+            engine,
+            lang_str,
+            text_str,
+            data_json,
+            elapsed_ms,
+            created_at,
+            source_max_ts,
+            source_sig,
+        ),
     )
     return True
 
@@ -882,20 +1062,34 @@ def upsert_topic_briefing(conn: sqlite3.Connection, row: dict[str, Any]) -> bool
     if not topic_id or not window_key or not engine:
         return False
     lang_str, text_str, data_json, elapsed_ms, created_at = _normalize_enrichment_fields(row)
+    source_max_ts, source_sig = _watermark_fields(row)
 
     conn.execute(
         """
         INSERT INTO topic_briefings
-            (topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (topic_id, window_key, engine, lang, text, data_json, elapsed_ms, created_at, source_max_ts, source_sig)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(topic_id, window_key, engine) DO UPDATE SET
             lang = excluded.lang,
             text = excluded.text,
             data_json = excluded.data_json,
             elapsed_ms = excluded.elapsed_ms,
-            created_at = excluded.created_at
+            created_at = excluded.created_at,
+            source_max_ts = excluded.source_max_ts,
+            source_sig = excluded.source_sig
         """,
-        (topic_id, window_key, engine, lang_str, text_str, data_json, elapsed_ms, created_at),
+        (
+            topic_id,
+            window_key,
+            engine,
+            lang_str,
+            text_str,
+            data_json,
+            elapsed_ms,
+            created_at,
+            source_max_ts,
+            source_sig,
+        ),
     )
     return True
 
@@ -953,12 +1147,13 @@ def upsert_chat_profile(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
     elapsed_raw = row.get("elapsed_ms")
     elapsed_ms = int(elapsed_raw) if isinstance(elapsed_raw, (int, float)) else None
     created_at = str(row.get("created_at") or _now_iso())
+    source_max_ts, source_sig = _watermark_fields(row)
 
     conn.execute(
         """
         INSERT INTO chat_profiles
-            (chat_jid, engine, category, relevance, summary, entities_json, data_json, elapsed_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (chat_jid, engine, category, relevance, summary, entities_json, data_json, elapsed_ms, created_at, source_max_ts, source_sig)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(chat_jid, engine) DO UPDATE SET
             category = excluded.category,
             relevance = excluded.relevance,
@@ -966,9 +1161,23 @@ def upsert_chat_profile(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
             entities_json = excluded.entities_json,
             data_json = excluded.data_json,
             elapsed_ms = excluded.elapsed_ms,
-            created_at = excluded.created_at
+            created_at = excluded.created_at,
+            source_max_ts = excluded.source_max_ts,
+            source_sig = excluded.source_sig
         """,
-        (chat_jid, engine, category, relevance, summary, entities_json, data_json, elapsed_ms, created_at),
+        (
+            chat_jid,
+            engine,
+            category,
+            relevance,
+            summary,
+            entities_json,
+            data_json,
+            elapsed_ms,
+            created_at,
+            source_max_ts,
+            source_sig,
+        ),
     )
     return True
 
@@ -1038,7 +1247,12 @@ def replace_topics_for_engine(
                     conf = round(max(0.0, min(1.0, float(conf_raw))), 4)
                 else:
                     conf = None
-                chat_rows.append((topic_id, eng, cj, role, conf))
+                assigned_by = str(ch.get("assigned_by") or eng)
+                tc_source_sig = str(ch.get("source_sig") or "")
+                tc_updated_at = str(ch.get("updated_at") or created_at)
+                chat_rows.append(
+                    (topic_id, eng, cj, role, conf, assigned_by, tc_source_sig, tc_updated_at)
+                )
 
         prepared.append(
             (
@@ -1065,11 +1279,19 @@ def replace_topics_for_engine(
                 conn.executemany(
                     """
                     INSERT INTO topic_chats
-                        (topic_id, engine, chat_jid, role, confidence)
-                    VALUES (?, ?, ?, ?, ?)
+                        (topic_id, engine, chat_jid, role, confidence, assigned_by, source_sig, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     chat_rows,
                 )
+        conn.execute(
+            """
+            DELETE FROM topic_briefings
+            WHERE engine = ?
+              AND topic_id NOT IN (SELECT topic_id FROM topic_clusters WHERE engine = ?)
+            """,
+            (eng, eng),
+        )
         conn.execute("RELEASE SAVEPOINT replace_topics_sp")
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT replace_topics_sp")
