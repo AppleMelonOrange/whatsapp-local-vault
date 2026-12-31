@@ -21,6 +21,7 @@ from PIL import Image
 
 from wa_vault.adapters.face_onnx_adapter import (
     ARCFACE_DST_112,
+    _handle_request,
     _pick_primary_crop_face,
     align_face_112,
     decode_emb_f16_b64,
@@ -730,6 +731,99 @@ class TestMatchingAndSync(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(model_dir.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((model_dir / DET_MODEL_NAME).stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((model_dir / REC_MODEL_NAME).stat().st_mode), 0o600)
+
+    def test_pending_face_scan_blobs_allowlists_raster_mimes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir, shas = _make_face_vault(Path(td))
+            (vault_dir / "media" / "ee").mkdir(parents=True, exist_ok=True)
+            sha_dwg = "e" * 64
+            sha_svg = "f" * 64
+            rel_dwg = f"ee/{sha_dwg}.dwg"
+            rel_svg = f"ee/{sha_svg}.svg"
+            (vault_dir / "media" / rel_dwg).write_bytes(b"AC1032dummy-dwg")
+            (vault_dir / "media" / rel_svg).write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+
+            conn = connect_vault(vault_dir)
+            try:
+                for sha, ext, mime, rel, ts, stz in (
+                    (sha_dwg, ".dwg", "image/vnd.dwg", rel_dwg, 1737000500.0, "STZ-5"),
+                    (sha_svg, ".svg", "image/svg+xml", rel_svg, 1737000600.0, "STZ-6"),
+                ):
+                    conn.execute(
+                        "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, ?, ?, 32, ?)",
+                        (sha, ext, mime, rel),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO messages
+                            (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path)
+                        VALUES ('10000001@s.whatsapp.net', ?, ?, 0, 1, ?, ?, ?)
+                        """,
+                        (stz, ts, sha, mime, rel),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            pending = pending_face_scan_blobs(vault_dir)
+            self.assertEqual([item["sha256"] for item in pending], [shas["jpg"], shas["png"]])
+
+    def test_scan_image_handles_truncated_jpeg_and_unreadable_bytes(self) -> None:
+        import io
+
+        class _FakeDetector:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def detect_rgb(self, rgb_img, *, min_det_score=0.5, min_face_px=28):
+                self.calls += 1
+                return []
+
+        class _FakeEmbedder:
+            def embed_aligned_b64(self, aligned_img):
+                raise AssertionError("No face should be embedded")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Truncated JPEG (strip trailing FF D9 EOI marker) decodes cleanly.
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (120, 160, 200)).save(buf, format="JPEG", quality=90)
+            raw_jpg = buf.getvalue()
+            if raw_jpg.endswith(b"\xff\xd9"):
+                raw_jpg = raw_jpg[:-2]
+            trunc_path = root / "truncated.jpg"
+            trunc_path.write_bytes(raw_jpg)
+
+            det = _FakeDetector()
+            resp_trunc = _handle_request(
+                {"op": "scan_image", "id": "trunc-1", "path": str(trunc_path)},
+                det,
+                _FakeEmbedder(),
+            )
+            self.assertEqual(det.calls, 1)
+            self.assertEqual(resp_trunc["faces"], [])
+            self.assertNotIn("error", resp_trunc)
+            self.assertNotIn("skipped_unreadable", resp_trunc)
+
+            # 2. Permanently corrupt non-image bytes return faces=[] + skipped_unreadable=True.
+            corrupt_path = root / "corrupt.jpg"
+            corrupt_path.write_bytes(b"not-a-valid-image-at-all")
+            resp_corrupt = _handle_request(
+                {"op": "scan_image", "id": "corrupt-1", "path": str(corrupt_path)},
+                det,
+                _FakeEmbedder(),
+            )
+            self.assertEqual(resp_corrupt["faces"], [])
+            self.assertTrue(resp_corrupt.get("skipped_unreadable"))
+            self.assertNotIn("error", resp_corrupt)
+
+            # 3. Missing path still raises FileNotFoundError (transient I/O not watermarked).
+            with self.assertRaises(FileNotFoundError):
+                _handle_request(
+                    {"op": "scan_image", "id": "missing-1", "path": str(root / "missing.jpg")},
+                    det,
+                    _FakeEmbedder(),
+                )
 
 
 if __name__ == "__main__":

@@ -54,6 +54,18 @@ BUFFALO_L_URL = "https://github.com/deepinsight/insightface/releases/download/v0
 
 EMBEDDING_DIM = 512
 EMBEDDING_BYTES = EMBEDDING_DIM * 2
+FACE_SCAN_IMAGE_MIMES: frozenset[str] = frozenset(
+    {
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/heic",
+        "image/heif",
+        "image/tiff",
+        "image/bmp",
+        "image/gif",
+    }
+)
 
 
 def default_face_model_dir() -> Path:
@@ -286,7 +298,8 @@ def pending_face_scan_blobs(
 
     items: list[dict[str, Any]] = []
     for sha, info in merged.items():
-        if str(info.get("mime") or "").lower() == "image/webp":
+        mime = str(info.get("mime") or "").strip().lower()
+        if mime not in FACE_SCAN_IMAGE_MIMES:
             continue
         if sha in scanned_shas:
             continue

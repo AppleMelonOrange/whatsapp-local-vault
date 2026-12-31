@@ -16,7 +16,10 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageFile, ImageOps
+
+# WhatsApp archives contain truncated JPEGs missing trailing EOI bytes that still decode cleanly.
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 ARCFACE_DST_112 = np.array(
     [
@@ -421,8 +424,20 @@ def _handle_request(
         path = Path(str(req["path"]))
         min_det_score = float(req.get("min_det_score", 0.50))
         min_face_px = int(req.get("min_face_px", 28))
-        with Image.open(path) as raw_img:
-            rgb_img = prepare_rgb_image(raw_img)
+        try:
+            with Image.open(path) as raw_img:
+                rgb_img = prepare_rgb_image(raw_img)
+        except (FileNotFoundError, PermissionError):
+            raise
+        except (Image.UnidentifiedImageError, OSError):
+            # Permanently unreadable/corrupt bytes: return 0 faces so media_face_scans watermarks it once.
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return {
+                "id": req_id,
+                "faces": [],
+                "elapsed_ms": elapsed_ms,
+                "skipped_unreadable": True,
+            }
         w, h = rgb_img.size
         detections = detector.detect_rgb(
             rgb_img,
