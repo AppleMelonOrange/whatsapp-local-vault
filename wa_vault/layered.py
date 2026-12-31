@@ -1247,6 +1247,7 @@ class LayeredVaultReader:
                             m.stanza_id,
                             m.sent_ts,
                             COALESCE(NULLIF(m.media_mime, ''), b.mime, '') AS mime,
+                            m.msg_type,
                             m.caption
                         FROM messages m
                         LEFT JOIN media_blobs b ON b.sha256 = m.media_sha256
@@ -1272,6 +1273,7 @@ class LayeredVaultReader:
                             m.stanza_id,
                             m.sent_ts,
                             COALESCE(NULLIF(m.media_mime, ''), b.mime, '') AS mime,
+                            m.msg_type,
                             m.caption
                         FROM {tbl} m
                         LEFT JOIN {blob_tbl} b ON b.sha256 = m.media_sha256
@@ -1309,6 +1311,7 @@ class LayeredVaultReader:
                     "sent_ts": sent_ts,
                     "ts": sent_ts,
                     "mime": str(row.get("mime") or ""),
+                    "msg_type": row.get("msg_type"),
                     "caption": row.get("caption"),
                     "score": meta.get("score"),
                     "box": meta.get("box"),

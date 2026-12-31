@@ -212,7 +212,7 @@ class TestFaceSchemaMigration(unittest.TestCase):
                     (sha, DEFAULT_FACE_ENGINE, now),
                 )
                 conn.execute(
-                    "INSERT INTO media_faces VALUES (?, ?, 0, 0.1, 0.1, 0.2, 0.2, 0.99, ?, ?)",
+                    "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.1, 0.1, 0.2, 0.2, 0.99, ?, ?)",
                     (sha, DEFAULT_FACE_ENGINE, emb, now),
                 )
                 conn.execute(
@@ -467,7 +467,7 @@ class TestMatchingAndSync(unittest.TestCase):
                     )
                     for idx, vec in enumerate(faces):
                         conn.execute(
-                            "INSERT INTO media_faces VALUES (?, ?, ?, 0.1, 0.1, 0.2, 0.2, 0.99, ?, ?)",
+                            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, ?, 0.1, 0.1, 0.2, 0.2, 0.99, ?, ?)",
                             (sha, DEFAULT_FACE_ENGINE, idx, encode_embedding_f16(vec), now),
                         )
                 # Use chunk_size=1 to verify multi-face photos are never split across chunks.
@@ -504,7 +504,7 @@ class TestMatchingAndSync(unittest.TestCase):
                         (sha, DEFAULT_FACE_ENGINE, now),
                     )
                     conn.execute(
-                        "INSERT INTO media_faces VALUES (?, ?, 0, 0.2, 0.2, 0.3, 0.3, 0.98, ?, ?)",
+                        "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.2, 0.2, 0.3, 0.3, 0.98, ?, ?)",
                         (sha, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec), now),
                     )
                 conn.commit()
@@ -699,7 +699,7 @@ class TestMatchingAndSync(unittest.TestCase):
                     (shas["jpg"], DEFAULT_FACE_ENGINE, now),
                 )
                 econn.execute(
-                    "INSERT INTO media_faces VALUES (?, ?, 0, 0.1, 0.1, 0.2, 0.2, 0.99, ?, ?)",
+                    "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.1, 0.1, 0.2, 0.2, 0.99, ?, ?)",
                     (shas["jpg"], DEFAULT_FACE_ENGINE, encode_embedding_f16(b0), now),
                 )
                 res = rematch_faces(econn, threshold=0.42, margin=0.05)

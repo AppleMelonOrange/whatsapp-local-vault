@@ -152,29 +152,29 @@ def _build_layered_face_fixture(root: Path) -> dict[str, object]:
             )
         # Single-face photos of Alice
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 0, 0.1, 0.2, 0.3, 0.4, 0.98, ?, ?)",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.1, 0.2, 0.3, 0.4, 0.98, ?, ?)",
             (sha_a1, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec_alice), now),
         )
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 0, 0.2, 0.2, 0.25, 0.35, 0.97, ?, ?)",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.2, 0.2, 0.25, 0.35, 0.97, ?, ?)",
             (sha_a2, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec_alice), now),
         )
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 0, 0.15, 0.15, 0.3, 0.3, 0.96, ?, ?)",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.15, 0.15, 0.3, 0.3, 0.96, ?, ?)",
             (sha_live, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec_alice), now),
         )
         # Group photo with Alice (face 0) and Bob (face 1)
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 0, 0.1, 0.1, 0.2, 0.2, 0.95, ?, ?)",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.1, 0.1, 0.2, 0.2, 0.95, ?, ?)",
             (sha_ab, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec_alice), now),
         )
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 1, 0.6, 0.1, 0.2, 0.2, 0.94, ?, ?)",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 1, 0.6, 0.1, 0.2, 0.2, 0.94, ?, ?)",
             (sha_ab, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec_bob), now),
         )
         # Unmatched face
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 0, 0.3, 0.3, 0.2, 0.2, 0.90, ?, ?)",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.3, 0.3, 0.2, 0.2, 0.90, ?, ?)",
             (sha_unmatched, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec_unknown), now),
         )
         # Also add an OCR enrichment on sha_a1 to test contextual_ai side-by-side output

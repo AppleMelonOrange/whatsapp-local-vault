@@ -31,6 +31,7 @@ try:
 except ImportError:  # Frozen .app omits numpy; use stdlib + face-python scorer.
     np = None  # type: ignore[assignment]
 
+from wa_vault.adapters.video_frames import DEFAULT_VIDEO_KEYFRAMES
 from wa_vault.crypto import chmod_private
 from wa_vault.enrich import (
     _adapter_file,
@@ -73,6 +74,17 @@ FACE_SCAN_IMAGE_MIMES: frozenset[str] = frozenset(
         "image/gif",
     }
 )
+FACE_SCAN_VIDEO_MIMES: frozenset[str] = frozenset(
+    {
+        "video/mp4",
+        "video/quicktime",
+        "video/x-m4v",
+        "video/webm",
+        "video/3gpp",
+        "video/x-matroska",
+    }
+)
+FACE_SCAN_MIMES: frozenset[str] = FACE_SCAN_IMAGE_MIMES | FACE_SCAN_VIDEO_MIMES
 
 
 def default_face_model_dir() -> Path:
@@ -349,10 +361,10 @@ def pending_face_scan_blobs(
     limit: int | None = None,
     overlay_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Derive pending vault photos via LEFT JOIN against media_face_scans(sha256, engine), newest-first."""
+    """Derive pending vault photos/videos via LEFT JOIN against media_face_scans(sha256, engine), newest-first."""
     merged = collect_merged_blobs(
         vault_dir,
-        mime_prefixes=("image/",),
+        mime_prefixes=("image/", "video/"),
         overlay_dir=overlay_dir,
     )
     if not merged:
@@ -382,7 +394,7 @@ def pending_face_scan_blobs(
     items: list[dict[str, Any]] = []
     for sha, info in merged.items():
         mime = str(info.get("mime") or "").strip().lower()
-        if mime not in FACE_SCAN_IMAGE_MIMES:
+        if mime not in FACE_SCAN_MIMES:
             continue
         if sha in scanned_shas:
             continue
@@ -584,8 +596,13 @@ def rematch_faces(
         span_start = 0
         while span_start < m:
             cur_sha = str(buf[span_start]["sha256"])
+            cur_frame = buf[span_start]["frame_idx"]
             span_end = span_start + 1
-            while span_end < m and str(buf[span_end]["sha256"]) == cur_sha:
+            while (
+                span_end < m
+                and str(buf[span_end]["sha256"]) == cur_sha
+                and buf[span_end]["frame_idx"] == cur_frame
+            ):
                 span_end += 1
             face_indices = [int(buf[k]["face_idx"]) for k in range(span_start, span_end)]
             out_rows.extend(
@@ -631,7 +648,7 @@ def rematch_faces(
     def _run_all_queries(flush_fn: Callable[[list[sqlite3.Row]], None]) -> None:
         if target_shas is None:
             _stream_query(
-                "SELECT sha256, face_idx, embedding_f16 FROM media_faces WHERE engine = ? ORDER BY sha256, face_idx",
+                "SELECT sha256, face_idx, frame_idx, embedding_f16 FROM media_faces WHERE engine = ? ORDER BY sha256, frame_idx, face_idx",
                 (engine,),
                 flush_fn,
             )
@@ -641,10 +658,10 @@ def rematch_faces(
                 placeholders = ",".join("?" for _ in batch)
                 _stream_query(
                     f"""
-                    SELECT sha256, face_idx, embedding_f16
+                    SELECT sha256, face_idx, frame_idx, embedding_f16
                     FROM media_faces
                     WHERE engine = ? AND sha256 IN ({placeholders})
-                    ORDER BY sha256, face_idx
+                    ORDER BY sha256, frame_idx, face_idx
                     """,
                     (engine, *batch),
                     flush_fn,
@@ -1041,16 +1058,30 @@ def scan_vault_faces(
     else:
         cmd = ["fake-face-adapter"]
 
-    reqs = [
-        {
-            "op": "scan_image",
-            "id": item["sha256"],
-            "path": item["path"],
-            "min_det_score": float(min_det_score),
-            "min_face_px": int(min_face_px),
-        }
-        for item in todo
-    ]
+    reqs: list[dict[str, Any]] = []
+    for item in todo:
+        mime = str(item.get("mime") or "").strip().lower()
+        if mime.startswith("video/"):
+            reqs.append(
+                {
+                    "op": "scan_video",
+                    "id": item["sha256"],
+                    "path": item["path"],
+                    "num_frames": DEFAULT_VIDEO_KEYFRAMES,
+                    "min_det_score": float(min_det_score),
+                    "min_face_px": int(min_face_px),
+                }
+            )
+        else:
+            reqs.append(
+                {
+                    "op": "scan_image",
+                    "id": item["sha256"],
+                    "path": item["path"],
+                    "min_det_score": float(min_det_score),
+                    "min_face_px": int(min_face_px),
+                }
+            )
 
     scanned = 0
     faces_detected = 0
@@ -1090,16 +1121,21 @@ def scan_vault_faces(
             elapsed_ms = int(obj.get("elapsed_ms") or 0)
             now = _now_iso()
 
-            face_rows: list[tuple[str, str, int, float, float, float, float, float, bytes, str]] = []
+            face_rows: list[
+                tuple[str, str, int, int | None, float, float, float, float, float, bytes, str]
+            ] = []
             for face_idx, f in enumerate(faces):
                 emb_raw = base64.b64decode(str(f["emb_f16_b64"]))
                 if len(emb_raw) != EMBEDDING_BYTES:
                     raise ValueError(f"Invalid embedding length for {sha}#{face_idx}: {len(emb_raw)}")
+                raw_frame_idx = f.get("frame_idx")
+                frame_idx_val = int(raw_frame_idx) if raw_frame_idx is not None else None
                 face_rows.append(
                     (
                         sha,
                         engine,
                         face_idx,
+                        frame_idx_val,
                         float(f["x"]),
                         float(f["y"]),
                         float(f["w"]),
@@ -1129,8 +1165,8 @@ def scan_vault_faces(
                 econn.executemany(
                     """
                     INSERT INTO media_faces
-                        (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (sha256, engine, face_idx, frame_idx, x, y, w, h, det_score, embedding_f16, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     face_rows,
                 )
@@ -1375,6 +1411,7 @@ def get_faces_for_shas(
                 SELECT
                     f.sha256,
                     f.face_idx,
+                    f.frame_idx,
                     f.x,
                     f.y,
                     f.w,
@@ -1401,6 +1438,7 @@ def get_faces_for_shas(
                 out.setdefault(sha, []).append(
                     {
                         "face_idx": int(r["face_idx"]),
+                        "frame_idx": int(r["frame_idx"]) if r["frame_idx"] is not None else None,
                         "x": float(r["x"]),
                         "y": float(r["y"]),
                         "w": float(r["w"]),

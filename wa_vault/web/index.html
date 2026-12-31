@@ -583,7 +583,7 @@
               </div>
               <div class="header-actions">
                 <button id="face-test-btn" type="button" class="btn btn-sm">Test Connection</button>
-                <button id="face-scan-btn" type="button" class="btn btn-sm">Scan Vault Photos</button>
+                <button id="face-scan-btn" type="button" class="btn btn-sm">Scan Vault Media</button>
                 <button id="face-sync-btn" type="button" class="btn btn-sm btn-primary">Sync People from Photos</button>
                 <button id="face-cancel-btn" type="button" class="btn btn-sm hidden">Cancel</button>
               </div>
@@ -627,7 +627,7 @@
               <div class="row-between face-settings-footer">
                 <label class="inline-check checkbox-line" style="margin-top:0">
                   <input type="checkbox" id="face-enrich-enabled">
-                  Auto-scan new Vault photos for faces
+                  Auto-scan new Vault photos &amp; videos for faces
                 </label>
                 <button id="face-settings-save-btn" type="submit" class="btn btn-sm">Save Face Settings</button>
               </div>
@@ -902,7 +902,7 @@
           <header class="panel-header">
             <div>
               <h1>People</h1>
-              <p class="muted">Read-only Apple Photos identities matched locally across your WhatsApp photos. Select one or more people to filter.</p>
+              <p class="muted">Read-only Apple Photos identities matched locally across your WhatsApp photos &amp; videos. Select one or more people to filter.</p>
             </div>
             <div class="header-actions">
               <button id="people-refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
@@ -919,8 +919,8 @@
               </div>
               <div id="people-multi-controls" class="people-multi-controls hidden">
                 <div class="people-match-toggle" role="group" aria-label="People filter mode">
-                  <button id="people-match-all" type="button" class="btn btn-xs active" data-people-match="all" title="Photos containing all selected people together">All (AND)</button>
-                  <button id="people-match-any" type="button" class="btn btn-xs" data-people-match="any" title="Photos containing any selected person">Any (OR)</button>
+                  <button id="people-match-all" type="button" class="btn btn-xs active" data-people-match="all" title="Media containing all selected people together">All (AND)</button>
+                  <button id="people-match-any" type="button" class="btn btn-xs" data-people-match="any" title="Media containing any selected person">Any (OR)</button>
                 </div>
                 <button id="people-clear-btn" type="button" class="btn btn-ghost btn-xs">Clear</button>
               </div>
@@ -1057,12 +1057,13 @@
     </div>
   </div>
 
-  <!-- Lightbox Modal for Photos -->
+  <!-- Lightbox Modal for Photos & Videos -->
   <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
     <button id="lightbox-close" class="lightbox-close" title="Close (Esc)">✕</button>
     <img id="lightbox-img" alt="">
+    <video id="lightbox-video" class="hidden" controls playsinline preload="metadata"></video>
     <div id="lightbox-caption" class="lightbox-caption"></div>
-    <div id="lightbox-people" class="lightbox-people hidden" aria-label="People in this photo"></div>
+    <div id="lightbox-people" class="lightbox-people hidden" aria-label="People in this media"></div>
     <div class="lightbox-actions">
       <button id="lightbox-jump" class="btn btn-sm btn-ghost lightbox-jump hidden" title="Jump to message in chat">Jump to message ↗</button>
       <button type="button" id="lightbox-ai-btn" class="card-ai-btn lightbox-ai-btn hidden" title="Ask AI &amp; Notes">AI</button>

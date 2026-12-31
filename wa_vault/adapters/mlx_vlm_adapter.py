@@ -14,13 +14,30 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import argparse
 import contextlib
 import json
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+_ADAPTER_DIR = str(Path(__file__).resolve().parent)
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
+
+try:
+    from wa_vault.adapters.video_frames import (
+        DEFAULT_VIDEO_KEYFRAMES,
+        extract_raw_video_keyframes,
+        probe_video_duration,
+    )
+except ImportError:
+    from video_frames import (
+        DEFAULT_VIDEO_KEYFRAMES,
+        extract_raw_video_keyframes,
+        probe_video_duration,
+    )
+
+_probe_video_duration = probe_video_duration
 
 IMAGE_PROMPTS: dict[str, str] = {
     "describe": (
@@ -87,7 +104,8 @@ def draw_face_markers(img: Any, faces: list[dict[str, Any]]) -> list[tuple[str, 
     meta: list[tuple[str, str]] = []
     for idx, face in enumerate(faces):
         tag = str(face.get("tag") or f"P{idx + 1}")
-        color = _FACE_MARKER_COLORS[idx % len(_FACE_MARKER_COLORS)]
+        color_idx = max(0, int(tag[1:]) - 1) if (tag.startswith("P") and tag[1:].isdigit()) else idx
+        color = _FACE_MARKER_COLORS[color_idx % len(_FACE_MARKER_COLORS)]
         fx = float(face.get("x") or 0.0)
         fy = float(face.get("y") or 0.0)
         fw = float(face.get("w") or 0.0)
@@ -161,6 +179,51 @@ def build_image_prompts(
     }
 
 
+def build_video_prompts(
+    faces: list[dict[str, Any]] | None,
+    total_faces: int = 0,
+) -> dict[str, str]:
+    """Return video prompts for default, single-face text-only, or multi-face SoM modes."""
+    if not faces:
+        return dict(VIDEO_PROMPTS)
+    eff_total = max(int(total_faces or 0), len(faces))
+    if len(faces) == 1 and eff_total <= 1:
+        tag = str(faces[0].get("tag") or "P1")
+        return {
+            "describe": (
+                f"These evenly spaced keyframes come from a single video clip featuring [{tag}]. "
+                f"Always refer to them as [{tag}] instead of generic terms like 'a person', "
+                "'a man', 'a woman', or 'a child', and never invent real names. "
+                "Describe the setting, what [{tag}] is doing, and key objects in 1-2 concise factual sentences."
+            ).replace("[{tag}]", f"[{tag}]"),
+            "action": (
+                f"These evenly spaced keyframes show a sequence from a single video clip featuring [{tag}]. "
+                f"Always refer to them as [{tag}] instead of generic terms like 'a person', "
+                "'a man', 'a woman', or 'a child', and never invent real names. "
+                f"In 1-2 concise sentences, describe what [{tag}] does or what changes across the frames."
+            ),
+        }
+    tags = ", ".join(f"[{f.get('tag') or f'P{i + 1}'}]" for i, f in enumerate(faces))
+    return {
+        "describe": (
+            f"These evenly spaced keyframes come from a single video clip. Colored boxes with tags {tags} "
+            "mark specific people across frames (the same tag always refers to the same person). "
+            "Refer to each tagged person by their exact bracketed tag (e.g. [P1]) instead of generic terms "
+            "like 'a person', 'a man', or 'a woman', refer to any untagged people generically, and never invent "
+            "real names. Describe the setting, subjects, and visual scene in 1-2 concise factual sentences. "
+            "Do not mention boxes, borders, colors, or labels."
+        ),
+        "action": (
+            f"These evenly spaced keyframes show a sequence from a single video clip. Colored boxes with tags {tags} "
+            "mark specific people across frames (the same tag always refers to the same person). "
+            "Refer to each tagged person by their exact bracketed tag (e.g. [P1]) instead of generic terms "
+            "like 'a person', 'a man', or 'a woman', refer to any untagged people generically, and never invent "
+            "real names. In 1-2 concise sentences, describe what happens or changes across the frames. "
+            "Do not mention boxes, borders, colors, or labels."
+        ),
+    }
+
+
 def prepare_image_path(
     src_path: str | Path,
     tmp_dir: str | Path,
@@ -193,103 +256,56 @@ def prepare_image_path(
     return str(out_path), [orig_w, orig_h], [new_w, new_h]
 
 
-def _probe_video_duration(src_path: Path) -> float | None:
-    ffprobe_bin = shutil.which("ffprobe")
-    if not ffprobe_bin:
-        return None
-    proc = subprocess.run(
-        [
-            ffprobe_bin,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(src_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    if proc.returncode != 0:
-        return None
-    try:
-        dur = float(proc.stdout.strip())
-    except ValueError:
-        return None
-    return round(dur, 3) if dur > 0 else None
-
-
 def extract_video_keyframes(
     src_path: str | Path,
     tmp_dir: str | Path,
-    num_frames: int = 4,
+    num_frames: int = DEFAULT_VIDEO_KEYFRAMES,
     max_side: int = 1024,
+    *,
+    faces: list[dict[str, Any]] | None = None,
+    total_faces: int = 0,
 ) -> tuple[list[str], float | None]:
     """Extract 3..5 evenly spaced video keyframes and normalize each via prepare_image_path."""
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin:
-        raise RuntimeError("ffmpeg not found")
-
-    n = max(3, min(int(num_frames), 5))
-    src = Path(src_path)
     out_dir = Path(tmp_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    duration_s = _probe_video_duration(src)
-
-    raw_frames: list[Path] = []
-    if duration_s is not None and duration_s > 0:
-        for idx in range(n):
-            ts = duration_s * (idx + 0.5) / n
-            raw_path = out_dir / f"raw_{idx:02d}.jpg"
-            subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-y",
-                    "-ss",
-                    f"{ts:.3f}",
-                    "-i",
-                    str(src),
-                    "-frames:v",
-                    "1",
-                    "-q:v",
-                    "2",
-                    str(raw_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if raw_path.is_file() and raw_path.stat().st_size > 0:
-                raw_frames.append(raw_path)
-
-    if not raw_frames:
-        pattern = out_dir / "raw_%02d.jpg"
-        subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                str(src),
-                "-frames:v",
-                str(n),
-                "-q:v",
-                "2",
-                str(pattern),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
+    raw_dir = out_dir / "raw"
+    try:
+        raw_files, duration_s = extract_raw_video_keyframes(
+            src_path,
+            raw_dir,
+            num_frames=num_frames,
         )
-        raw_frames = sorted(p for p in out_dir.glob("raw_*.jpg") if p.is_file() and p.stat().st_size > 0)
+    except FileNotFoundError as exc:
+        raise RuntimeError(str(exc)) from exc
 
-    if not raw_frames:
-        raise RuntimeError(f"Failed to extract keyframes from video: {src}")
+    if not raw_files:
+        raise RuntimeError(f"Failed to extract keyframes from video: {src_path}")
 
+    should_draw = bool(faces and (int(total_faces or 0) > 1 or len(faces) > 1))
     prepared: list[str] = []
-    for rf in raw_frames:
-        prep_path, _, _ = prepare_image_path(rf, out_dir, max_side=max_side)
+    for idx, rf in enumerate(raw_files):
+        frame_faces: list[dict[str, Any]] = []
+        if should_draw and faces:
+            for f in faces:
+                tag = f.get("tag")
+                for fb in f.get("frame_boxes") or ():
+                    if isinstance(fb, dict) and fb.get("frame_idx") == idx:
+                        frame_faces.append(
+                            {
+                                "tag": tag,
+                                "x": fb["x"],
+                                "y": fb["y"],
+                                "w": fb["w"],
+                                "h": fb["h"],
+                            }
+                        )
+                        break
+        prep_path, _, _ = prepare_image_path(
+            rf,
+            out_dir,
+            max_side=max_side,
+            faces=frame_faces or None,
+            total_faces=max(int(total_faces or 0), 2) if frame_faces else 0,
+        )
         prepared.append(prep_path)
     return prepared, duration_s
 
@@ -358,8 +374,10 @@ def main() -> None:
                     images, duration_s = extract_video_keyframes(
                         path,
                         tmp_dir,
-                        num_frames=args.video_frames,
+                        num_frames=int(req.get("num_frames") or args.video_frames),
                         max_side=args.max_side,
+                        faces=req_faces,
+                        total_faces=total_faces,
                     )
                     base_data: dict[str, Any] = {
                         "max_side": args.max_side,
@@ -386,7 +404,11 @@ def main() -> None:
                     emit({"sha256": sha, "task": task, "engine": args.engine_id, "error": str(exc)})
                 continue
 
-            prompts = VIDEO_PROMPTS if is_video else build_image_prompts(req_faces, total_faces=total_faces)
+            prompts = (
+                build_video_prompts(req_faces, total_faces=total_faces)
+                if is_video
+                else build_image_prompts(req_faces, total_faces=total_faces)
+            )
             for task in req_tasks:
                 if task not in prompts:
                     emit(

@@ -234,11 +234,11 @@ def _make_vault_with_faces(root: Path) -> tuple[Path, str]:
         vec1[2] = 0.55
         vec1[4] = float(np.sqrt(1.0 - 0.55**2))
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 0, 0.1, 0.1, 0.3, 0.3, 0.98, ?, '2026-01-01T00:00:00Z')",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, 0.1, 0.1, 0.3, 0.3, 0.98, ?, '2026-01-01T00:00:00Z')",
             (sha, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec0)),
         )
         econn.execute(
-            "INSERT INTO media_faces VALUES (?, ?, 1, 0.5, 0.1, 0.3, 0.3, 0.95, ?, '2026-01-01T00:00:00Z')",
+            "INSERT INTO media_faces (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 1, 0.5, 0.1, 0.3, 0.3, 0.95, ?, '2026-01-01T00:00:00Z')",
             (sha, DEFAULT_FACE_ENGINE, encode_embedding_f16(vec1)),
         )
         econn.commit()

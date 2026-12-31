@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from wa_vault.adapters import mlx_llm_adapter, mlx_vlm_adapter
+from wa_vault.adapters import mlx_llm_adapter, mlx_vlm_adapter, video_frames
 from wa_vault.enrich import (
     DEFAULT_LLM_ENGINE,
     DEFAULT_THREAD_MAX_CHARS,
@@ -370,13 +370,13 @@ class TestEnrichSlice2(unittest.TestCase):
             vid = tmp / "clip.mp4"
             vid.write_bytes(b"fake-mp4")
 
-            with patch.object(shutil, "which", return_value=None):
+            with patch.object(video_frames, "find_ffmpeg_binary", return_value=None):
                 with self.assertRaisesRegex(RuntimeError, "ffmpeg not found"):
                     mlx_vlm_adapter.extract_video_keyframes(vid, tmp / "out")
 
             from PIL import Image
 
-            def fake_which(name: str) -> str | None:
+            def fake_which(name: str = "ffmpeg") -> str | None:
                 if name == "ffmpeg":
                     return "/usr/bin/ffmpeg"
                 if name == "ffprobe":
@@ -406,8 +406,8 @@ class TestEnrichSlice2(unittest.TestCase):
                 return _Proc(0, "")
 
             with (
-                patch.object(shutil, "which", side_effect=fake_which),
-                patch.object(mlx_vlm_adapter.subprocess, "run", side_effect=fake_run),
+                patch.object(video_frames, "find_ffmpeg_binary", side_effect=fake_which),
+                patch.object(video_frames.subprocess, "run", side_effect=fake_run),
             ):
                 frames, dur = mlx_vlm_adapter.extract_video_keyframes(vid, tmp / "frames_low", num_frames=1, max_side=1024)
                 self.assertEqual(dur, 12.0)

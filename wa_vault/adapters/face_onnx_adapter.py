@@ -12,12 +12,30 @@ import json
 import math
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 from PIL import Image, ImageFile, ImageOps
+
+_ADAPTER_DIR = str(Path(__file__).resolve().parent)
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
+
+try:
+    from wa_vault.adapters.video_frames import (
+        DEFAULT_VIDEO_KEYFRAMES,
+        extract_raw_video_keyframes,
+        find_ffmpeg_binary,
+    )
+except ImportError:
+    from video_frames import (
+        DEFAULT_VIDEO_KEYFRAMES,
+        extract_raw_video_keyframes,
+        find_ffmpeg_binary,
+    )
 
 # WhatsApp archives contain truncated JPEGs missing trailing EOI bytes that still decode cleanly.
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -409,6 +427,41 @@ def _pick_primary_crop_face(
     return max(detections, key=_rank)
 
 
+def _detect_and_embed_rgb(
+    rgb_img: Image.Image,
+    detector: SCRFDDetector,
+    embedder: ArcFaceEmbedder,
+    *,
+    min_det_score: float,
+    min_face_px: int,
+    frame_idx: int | None = None,
+) -> list[dict[str, Any]]:
+    """Detect faces on an EXIF-transposed RGB image and return normalized boxes + embeddings."""
+    w, h = rgb_img.size
+    detections = detector.detect_rgb(
+        rgb_img,
+        min_det_score=min_det_score,
+        min_face_px=min_face_px,
+    )
+    faces_out: list[dict[str, Any]] = []
+    for box, det_score, kps in detections:
+        aligned = align_face_112(rgb_img, kps)
+        emb_b64 = embedder.embed_aligned_b64(aligned)
+        x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+        entry: dict[str, Any] = {
+            "x": x1 / float(w),
+            "y": y1 / float(h),
+            "w": (x2 - x1) / float(w),
+            "h": (y2 - y1) / float(h),
+            "det_score": float(det_score),
+            "emb_f16_b64": emb_b64,
+        }
+        if frame_idx is not None:
+            entry["frame_idx"] = frame_idx
+        faces_out.append(entry)
+    return faces_out
+
+
 def _handle_request(
     req: dict[str, Any],
     detector: SCRFDDetector,
@@ -439,29 +492,67 @@ def _handle_request(
                 "elapsed_ms": elapsed_ms,
                 "skipped_unreadable": True,
             }
-        w, h = rgb_img.size
-        detections = detector.detect_rgb(
+        faces_out = _detect_and_embed_rgb(
             rgb_img,
+            detector,
+            embedder,
             min_det_score=min_det_score,
             min_face_px=min_face_px,
         )
-        faces_out: list[dict[str, Any]] = []
-        for box, det_score, kps in detections:
-            aligned = align_face_112(rgb_img, kps)
-            emb_b64 = embedder.embed_aligned_b64(aligned)
-            x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-            faces_out.append(
-                {
-                    "x": x1 / float(w),
-                    "y": y1 / float(h),
-                    "w": (x2 - x1) / float(w),
-                    "h": (y2 - y1) / float(h),
-                    "det_score": float(det_score),
-                    "emb_f16_b64": emb_b64,
-                }
-            )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         return {"id": req_id, "faces": faces_out, "elapsed_ms": elapsed_ms}
+
+    if op == "scan_video":
+        t0 = time.monotonic()
+        path = str(req["path"])
+        num_frames = int(req.get("num_frames") or DEFAULT_VIDEO_KEYFRAMES)
+        min_det_score = float(req.get("min_det_score", 0.50))
+        min_face_px = int(req.get("min_face_px", 28))
+        if find_ffmpeg_binary("ffmpeg") is None:
+            return {"id": req_id, "error": "ffmpeg not found"}
+        faces_out = []
+        frame_count = 0
+        with tempfile.TemporaryDirectory(prefix="wa_face_vid_") as tmp_dir:
+            try:
+                frame_paths, _ = extract_raw_video_keyframes(
+                    path,
+                    tmp_dir,
+                    num_frames=num_frames,
+                )
+            except Exception:
+                frame_paths = []
+            if not frame_paths:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                return {
+                    "id": req_id,
+                    "faces": [],
+                    "elapsed_ms": elapsed_ms,
+                    "skipped_unreadable": True,
+                }
+            frame_count = len(frame_paths)
+            for frame_idx, frame_path in enumerate(frame_paths):
+                try:
+                    with Image.open(frame_path) as raw_img:
+                        rgb_img = prepare_rgb_image(raw_img)
+                except (Image.UnidentifiedImageError, OSError):
+                    continue
+                faces_out.extend(
+                    _detect_and_embed_rgb(
+                        rgb_img,
+                        detector,
+                        embedder,
+                        min_det_score=min_det_score,
+                        min_face_px=min_face_px,
+                        frame_idx=frame_idx,
+                    )
+                )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "id": req_id,
+            "faces": faces_out,
+            "elapsed_ms": elapsed_ms,
+            "frame_count": frame_count,
+        }
 
     if op == "embed_crop_b64":
         t0 = time.monotonic()

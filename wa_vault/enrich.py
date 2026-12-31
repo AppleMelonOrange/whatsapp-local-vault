@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -219,7 +219,7 @@ def select_vlm_faces_by_sha(
         placeholders = ",".join("?" for _ in chunk)
         rows = enrich_conn.execute(
             f"""
-            SELECT f.sha256, f.face_idx, f.x, f.y, f.w, f.h, f.det_score,
+            SELECT f.sha256, f.face_idx, f.frame_idx, f.x, f.y, f.w, f.h, f.det_score,
                    m.person_uuid, m.score, p.display_name
             FROM media_faces f
             LEFT JOIN media_face_matches m
@@ -236,53 +236,183 @@ def select_vlm_faces_by_sha(
 
     out: dict[str, dict[str, Any]] = {}
     for sha, frows in rows_by_sha.items():
-        total_faces = len(frows)
-        matched = [
-            r
-            for r in frows
-            if r["person_uuid"] is not None and str(r["display_name"] or "").strip()
-        ]
-        if not matched:
-            continue
-        if total_faces == 1 and len(matched) == 1:
-            kept = matched
-        else:
-            kept = [r for r in matched if max(float(r["w"] or 0.0), float(r["h"] or 0.0)) >= min_size]
-        if not kept:
-            continue
-        if len(kept) > max_faces:
-            kept = sorted(
+        is_multiframe = any(r["frame_idx"] is not None for r in frows)
+        if not is_multiframe:
+            total_faces = len(frows)
+            matched = [
+                r
+                for r in frows
+                if r["person_uuid"] is not None and str(r["display_name"] or "").strip()
+            ]
+            if not matched:
+                continue
+            if total_faces == 1 and len(matched) == 1:
+                kept = matched
+            else:
+                kept = [r for r in matched if max(float(r["w"] or 0.0), float(r["h"] or 0.0)) >= min_size]
+            if not kept:
+                continue
+            if len(kept) > max_faces:
+                kept = sorted(
+                    kept,
+                    key=lambda r: (
+                        float(r["w"] or 0.0) * float(r["h"] or 0.0),
+                        float(r["score"] or 0.0),
+                        -int(r["face_idx"]),
+                    ),
+                    reverse=True,
+                )[:max_faces]
+            chosen = sorted(
                 kept,
                 key=lambda r: (
-                    float(r["w"] or 0.0) * float(r["h"] or 0.0),
+                    float(r["x"] or 0.0) + float(r["w"] or 0.0) / 2.0,
+                    float(r["y"] or 0.0) + float(r["h"] or 0.0) / 2.0,
+                    int(r["face_idx"]),
+                ),
+            )
+            out[sha] = {
+                "total_faces": total_faces,
+                "face_engine": engine,
+                "faces": [
+                    {
+                        "tag": f"P{i + 1}",
+                        "face_idx": int(r["face_idx"]),
+                        "x": float(r["x"]),
+                        "y": float(r["y"]),
+                        "w": float(r["w"]),
+                        "h": float(r["h"]),
+                    }
+                    for i, r in enumerate(chosen)
+                ],
+                "face_indices": sorted(int(r["face_idx"]) for r in chosen),
+            }
+            continue
+
+        has_unmatched = any(
+            r["person_uuid"] is None or not str(r["display_name"] or "").strip()
+            for r in frows
+        )
+        frame_counts = Counter(int(r["frame_idx"]) for r in frows if r["frame_idx"] is not None)
+        max_faces_in_frame = max(frame_counts.values(), default=0)
+
+        by_person: dict[str, list[sqlite3.Row]] = {}
+        for r in frows:
+            puuid = r["person_uuid"]
+            if puuid is not None and str(r["display_name"] or "").strip():
+                by_person.setdefault(str(puuid), []).append(r)
+        if not by_person:
+            continue
+
+        is_solo_video = len(by_person) == 1 and not has_unmatched and max_faces_in_frame <= 1
+
+        person_entries: list[dict[str, Any]] = []
+        for prows in by_person.values():
+            if is_solo_video:
+                kept_rows = prows
+            else:
+                kept_rows = [
+                    r
+                    for r in prows
+                    if max(float(r["w"] or 0.0), float(r["h"] or 0.0)) >= min_size
+                ]
+            if not kept_rows:
+                continue
+
+            def _row_rank(r: sqlite3.Row) -> tuple[float, float, int]:
+                return (
                     float(r["score"] or 0.0),
+                    float(r["w"] or 0.0) * float(r["h"] or 0.0),
                     -int(r["face_idx"]),
+                )
+
+            canon = max(kept_rows, key=_row_rank)
+            best_by_frame: dict[int, sqlite3.Row] = {}
+            for r in kept_rows:
+                if r["frame_idx"] is None:
+                    continue
+                fi = int(r["frame_idx"])
+                prev = best_by_frame.get(fi)
+                if prev is None or _row_rank(r) > _row_rank(prev):
+                    best_by_frame[fi] = r
+
+            frame_boxes = sorted(
+                [
+                    {
+                        "frame_idx": fi,
+                        "x": float(r["x"]),
+                        "y": float(r["y"]),
+                        "w": float(r["w"]),
+                        "h": float(r["h"]),
+                    }
+                    for fi, r in best_by_frame.items()
+                ],
+                key=lambda b: b["frame_idx"],
+            )
+            canon_x = float(canon["x"])
+            canon_y = float(canon["y"])
+            canon_w = float(canon["w"])
+            canon_h = float(canon["h"])
+            canon_face_idx = int(canon["face_idx"])
+            person_entries.append(
+                {
+                    "face_idx": canon_face_idx,
+                    "x": canon_x,
+                    "y": canon_y,
+                    "w": canon_w,
+                    "h": canon_h,
+                    "canon_area": canon_w * canon_h,
+                    "canon_score": float(canon["score"] or 0.0),
+                    "min_frame_idx": frame_boxes[0]["frame_idx"] if frame_boxes else 0,
+                    "frame_boxes": frame_boxes,
+                }
+            )
+
+        if not person_entries:
+            continue
+
+        if len(person_entries) > max_faces:
+            person_entries = sorted(
+                person_entries,
+                key=lambda e: (
+                    len(e["frame_boxes"]),
+                    e["canon_area"],
+                    e["canon_score"],
+                    -e["face_idx"],
                 ),
                 reverse=True,
             )[:max_faces]
-        chosen = sorted(
-            kept,
-            key=lambda r: (
-                float(r["x"] or 0.0) + float(r["w"] or 0.0) / 2.0,
-                float(r["y"] or 0.0) + float(r["h"] or 0.0) / 2.0,
-                int(r["face_idx"]),
+
+        chosen_people = sorted(
+            person_entries,
+            key=lambda e: (
+                e["min_frame_idx"],
+                e["x"] + e["w"] / 2.0,
+                e["y"] + e["h"] / 2.0,
+                e["face_idx"],
             ),
         )
+        faces_out = [
+            {
+                "tag": f"P{i + 1}",
+                "face_idx": e["face_idx"],
+                "x": e["x"],
+                "y": e["y"],
+                "w": e["w"],
+                "h": e["h"],
+                "frame_boxes": e["frame_boxes"],
+            }
+            for i, e in enumerate(chosen_people)
+        ]
+        eff_total = (
+            1
+            if is_solo_video
+            else max(2, len(chosen_people) + (1 if has_unmatched else 0), max_faces_in_frame)
+        )
         out[sha] = {
-            "total_faces": total_faces,
+            "total_faces": eff_total,
             "face_engine": engine,
-            "faces": [
-                {
-                    "tag": f"P{i + 1}",
-                    "face_idx": int(r["face_idx"]),
-                    "x": float(r["x"]),
-                    "y": float(r["y"]),
-                    "w": float(r["w"]),
-                    "h": float(r["h"]),
-                }
-                for i, r in enumerate(chosen)
-            ],
-            "face_indices": sorted(int(r["face_idx"]) for r in chosen),
+            "faces": faces_out,
+            "face_indices": sorted(f["face_idx"] for f in faces_out),
         }
     return out
 
@@ -342,7 +472,14 @@ DEFAULT_PREFERRED_ENGINES: dict[str, list[str]] = {
 
 IMAGE_MIMES = ("image/",)
 AUDIO_MIMES = ("audio/",)
-VIDEO_MIMES = ("video/mp4",)
+VIDEO_MIMES = (
+    "video/mp4",
+    "video/quicktime",
+    "video/x-m4v",
+    "video/webm",
+    "video/3gpp",
+    "video/x-matroska",
+)
 
 DEFAULT_TASK_ORDER: tuple[str, ...] = (
     "transcript",
@@ -678,6 +815,7 @@ CREATE TABLE IF NOT EXISTS media_faces (
     sha256        TEXT NOT NULL,
     engine        TEXT NOT NULL,
     face_idx      INTEGER NOT NULL,
+    frame_idx     INTEGER,
     x             REAL NOT NULL,
     y             REAL NOT NULL,
     w             REAL NOT NULL,
@@ -753,6 +891,9 @@ _WATERMARK_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
         ("assigned_by", "TEXT NOT NULL DEFAULT ''"),
         ("source_sig", "TEXT NOT NULL DEFAULT ''"),
         ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "media_faces": (
+        ("frame_idx", "INTEGER"),
     ),
 }
 
@@ -2723,15 +2864,14 @@ def pending_blobs(
                 if is_vlm:
                     data_by_sha_task[(sha_str, task_str)] = r["data_json"]
             if is_vlm:
-                complete_image_shas = [
+                complete_media_shas = [
                     sha
                     for sha, info in merged.items()
                     if (min_ts is None or (info["latest_ts"] or 0.0) >= min_ts)
-                    and not str(info.get("mime") or "").lower().startswith("video/")
                     and all(t in done_by_sha.get(sha, set()) for t in tasks)
                 ]
-                if complete_image_shas:
-                    vlm_faces_map = select_vlm_faces_by_sha(econn, complete_image_shas)
+                if complete_media_shas:
+                    vlm_faces_map = select_vlm_faces_by_sha(econn, complete_media_shas)
         finally:
             econn.close()
 
@@ -3486,13 +3626,9 @@ def run_enrich(
 
             vlm_faces_by_sha: dict[str, dict[str, Any]] = {}
             if engine in VLM_ENGINE_MODELS and todo:
-                image_shas = [
-                    str(item["sha256"])
-                    for item in todo
-                    if not str(item.get("mime") or "").lower().startswith("video/")
-                ]
-                if image_shas:
-                    vlm_faces_by_sha = select_vlm_faces_by_sha(econn, image_shas)
+                media_shas = [str(item["sha256"]) for item in todo]
+                if media_shas:
+                    vlm_faces_by_sha = select_vlm_faces_by_sha(econn, media_shas)
 
             written = 0
             pending_commit = 0

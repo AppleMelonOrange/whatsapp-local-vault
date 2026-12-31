@@ -166,13 +166,44 @@ def _lookup_messages_for_sha(
 
 
 def _matched_people_names(faces: list[dict[str, Any]]) -> list[str]:
-    return sorted(
-        {
-            str(f.get("display_name") or "").strip()
-            for f in faces
-            if str(f.get("display_name") or "").strip()
-        }
-    )
+    by_key: dict[str, str] = {}
+    for f in faces:
+        name = str(f.get("display_name") or "").strip()
+        if not name:
+            continue
+        key = str(f.get("person_uuid") or "").strip() or name
+        by_key.setdefault(key, name)
+    return sorted(set(by_key.values()))
+
+
+def _dedup_matched_faces(faces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate matched faces per person_uuid (keeping best score) while preserving unmatched detections."""
+    best_by_person: dict[str, dict[str, Any]] = {}
+    unmatched: list[dict[str, Any]] = []
+    for f in faces:
+        puuid = str(f.get("person_uuid") or "").strip()
+        if not puuid or not str(f.get("display_name") or "").strip():
+            unmatched.append(f)
+            continue
+        prev = best_by_person.get(puuid)
+        rank = (
+            float(f.get("score") or 0.0),
+            float(f.get("det_score") or 0.0),
+            -int(f.get("face_idx") or 0),
+        )
+        if prev is None:
+            best_by_person[puuid] = f
+        else:
+            prev_rank = (
+                float(prev.get("score") or 0.0),
+                float(prev.get("det_score") or 0.0),
+                -int(prev.get("face_idx") or 0),
+            )
+            if rank > prev_rank:
+                best_by_person[puuid] = f
+    combined = list(best_by_person.values()) + unmatched
+    combined.sort(key=lambda f: int(f.get("face_idx") or 0))
+    return combined
 
 
 def _format_messages_lines(
@@ -441,7 +472,7 @@ def resolve_target_context(
         enrich_map = reader.get_enrichments_for_shas(media_shas)
         sha_enrich = enrich_map.get(primary_sha, {})
         faces_map = get_faces_for_shas(reader.vault_dir, media_shas)
-        sha_faces = faces_map.get(primary_sha, [])
+        sha_faces = _dedup_matched_faces(faces_map.get(primary_sha, []))
         all_faces = [f for s in media_shas for f in (faces_map.get(s) or [])]
         people_names = _matched_people_names(all_faces)
         msg_hits = _lookup_messages_for_sha(reader, primary_sha, resolved_chat)

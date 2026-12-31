@@ -319,6 +319,11 @@
     return t === 2 || t === 11;
   }
 
+  function isVideoMediaItem(item) {
+    if (!item || typeof item !== "object") return false;
+    return isVideoType(item.msgType ?? item.msg_type) || String(item.mime || "").toLowerCase().startsWith("video/");
+  }
+
   function mediaThumbUrlFor(sha256, msgType) {
     if (!sha256) return null;
     if (isVideoType(msgType)) return mediaUrlFor(sha256, "thumb=1");
@@ -1320,7 +1325,7 @@
         } else if (m.msg_type === 2 || m.msg_type === 11) {
           bubbleExtraClass = "bubble-media";
           const posterUrl = mediaUrlFor(m.media_sha256, "thumb=1");
-          bodyHtml += `<video class="media-video" controls playsinline preload="metadata" poster="${escapeHtml(posterUrl)}" src="${escapeHtml(mediaUrl)}"></video>`;
+          bodyHtml += `<div class="media-video-wrap"><video class="media-video" controls playsinline preload="metadata" poster="${escapeHtml(posterUrl)}" src="${escapeHtml(mediaUrl)}"></video><button type="button" class="video-lightbox-btn" title="Open video &amp; people" aria-label="Open video in lightbox" data-video-lightbox="${escapeHtml(mediaUrl)}" data-sha="${escapeHtml(m.media_sha256)}" data-msg-type="${escapeHtml(String(m.msg_type))}" data-mime="${escapeHtml(m.media_mime || "")}" data-caption="${escapeHtml(m.caption || "")}" data-poster="${escapeHtml(posterUrl)}">⤢</button></div>`;
         } else if (m.msg_type === 3) {
           const audioUrl = mediaUrlFor(m.media_sha256, "compat=m4a");
           const dur = m.media_duration_s ? ` <span class="muted small audio-dur">${Math.floor(m.media_duration_s / 60)}:${String(m.media_duration_s % 60).padStart(2, "0")}</span>` : "";
@@ -1517,22 +1522,33 @@
       });
     });
     const msgByStanza = new Map(state.messages.map((m) => [m.stanza_id, m]));
-    const lbEls = Array.from(list.querySelectorAll("[data-lightbox]"));
+    const lbEls = Array.from(list.querySelectorAll("[data-lightbox], [data-video-lightbox]"));
     const lbItems = lbEls.map((el) => {
       const row = el.closest(".msg-row");
       const stanzaId = row ? row.dataset.stanza : null;
       const msg = stanzaId ? msgByStanza.get(stanzaId) : null;
+      const isVidBtn = el.hasAttribute("data-video-lightbox");
       return {
-        src: el.dataset.lightbox,
+        src: isVidBtn ? el.dataset.videoLightbox : el.dataset.lightbox,
         caption: el.dataset.caption || "",
         stanzaId,
-        sha256: msg ? (msg.media_sha256 || null) : null,
+        sha256: el.dataset.sha || (msg ? (msg.media_sha256 || null) : null),
         chatJid: state.activeChatJid || null,
         mentions: msg ? (msg.mentions || null) : null,
+        msgType: isVidBtn ? (el.dataset.msgType ?? (msg ? msg.msg_type : null)) : (msg ? msg.msg_type : 1),
+        mime: isVidBtn ? (el.dataset.mime || (msg ? (msg.media_mime || "") : "")) : (msg ? (msg.media_mime || "") : ""),
+        poster: isVidBtn ? (el.dataset.poster || "") : "",
       };
     });
-    lbEls.forEach((img, idx) => {
-      img.addEventListener("click", () => openLightbox(img.dataset.lightbox, img.dataset.caption, lbItems[idx].stanzaId, lbItems, idx));
+    lbEls.forEach((el, idx) => {
+      el.addEventListener("click", (ev) => {
+        if (el.hasAttribute("data-video-lightbox")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        const item = lbItems[idx];
+        openLightbox(item.src, item.caption, item.stanzaId, lbItems, idx, item);
+      });
     });
   }
 
@@ -2716,7 +2732,35 @@
   let lightboxFacesSeq = 0;
   function applyLightboxItem(src, caption, stanzaId, mentions = null, meta = null) {
     const imgEl = $("#lightbox-img");
-    imgEl.src = src;
+    const videoEl = $("#lightbox-video");
+    const sha = meta && meta.sha256 ? String(meta.sha256).trim() : "";
+    const isVideo = isVideoMediaItem(meta);
+
+    if (videoEl) {
+      videoEl.pause();
+    }
+    if (isVideo && videoEl) {
+      imgEl.classList.add("hidden");
+      imgEl.removeAttribute("src");
+      const poster = (meta && meta.poster) || (sha ? mediaUrlFor(sha, "thumb=1") : "");
+      if (poster) {
+        videoEl.poster = poster;
+      } else {
+        videoEl.removeAttribute("poster");
+      }
+      videoEl.src = src;
+      videoEl.classList.remove("hidden");
+    } else {
+      if (videoEl) {
+        videoEl.classList.add("hidden");
+        videoEl.removeAttribute("src");
+        videoEl.removeAttribute("poster");
+        videoEl.load();
+      }
+      imgEl.src = src;
+      imgEl.classList.remove("hidden");
+    }
+
     $("#lightbox-caption").innerHTML = renderRichText(caption || "", mentions);
     state.lightboxStanzaId = stanzaId || null;
     const cj = (meta && meta.chatJid) || state.activeChatJid || null;
@@ -2724,18 +2768,24 @@
     $("#lightbox-jump").classList.toggle("hidden", !state.lightboxStanzaId);
 
     const aiBtn = $("#lightbox-ai-btn");
-    const sha = meta && meta.sha256 ? String(meta.sha256).trim() : "";
     const lbTarget = sha
-      ? buildMediaAiTarget(sha, { chat_jid: cj, stanza_id: stanzaId || null, label: caption || "Media" })
+      ? buildMediaAiTarget(sha, { chat_jid: cj, stanza_id: stanzaId || null, label: caption || (isVideo ? "Video" : "Media") })
       : (stanzaId && cj ? { target_type: "message", target_key: `${cj}:${stanzaId}`, label: caption || "Message", chat_jid: cj, stanza_id: stanzaId } : null);
     if (lbTarget) {
       const encoded = JSON.stringify(lbTarget);
       aiBtn.dataset.aiTarget = encoded;
-      imgEl.dataset.aiTarget = encoded;
+      if (isVideo && videoEl) {
+        videoEl.dataset.aiTarget = encoded;
+        delete imgEl.dataset.aiTarget;
+      } else {
+        imgEl.dataset.aiTarget = encoded;
+        if (videoEl) delete videoEl.dataset.aiTarget;
+      }
       aiBtn.classList.remove("hidden");
     } else {
       delete aiBtn.dataset.aiTarget;
       delete imgEl.dataset.aiTarget;
+      if (videoEl) delete videoEl.dataset.aiTarget;
       aiBtn.classList.add("hidden");
     }
 
@@ -2802,8 +2852,18 @@
     lightboxFacesSeq++;
     $("#lightbox").classList.add("hidden");
     const imgEl = $("#lightbox-img");
-    imgEl.src = "";
+    imgEl.removeAttribute("src");
+    imgEl.classList.remove("hidden");
     delete imgEl.dataset.aiTarget;
+    const videoEl = $("#lightbox-video");
+    if (videoEl) {
+      videoEl.pause();
+      videoEl.removeAttribute("src");
+      videoEl.removeAttribute("poster");
+      videoEl.load();
+      videoEl.classList.add("hidden");
+      delete videoEl.dataset.aiTarget;
+    }
     const aiBtn = $("#lightbox-ai-btn");
     delete aiBtn.dataset.aiTarget;
     aiBtn.classList.add("hidden");
@@ -2832,15 +2892,23 @@
   $("#lightbox").addEventListener("click", (ev) => {
     if (ev.target.id === "lightbox") closeLightbox();
   });
+  $("#lightbox-video")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+  });
   let lbTouchStartX = 0;
   let lbTouchStartY = 0;
+  let lbTouchIgnoreSwipe = false;
   $("#lightbox").addEventListener("touchstart", (ev) => {
     if (ev.touches.length !== 1) return;
+    lbTouchIgnoreSwipe = Boolean(ev.target && ev.target.closest && ev.target.closest("#lightbox-video"));
     lbTouchStartX = ev.touches[0].clientX;
     lbTouchStartY = ev.touches[0].clientY;
   }, { passive: true });
   $("#lightbox").addEventListener("touchend", (ev) => {
-    if (ev.changedTouches.length !== 1) return;
+    if (lbTouchIgnoreSwipe || ev.changedTouches.length !== 1) {
+      lbTouchIgnoreSwipe = false;
+      return;
+    }
     const dx = ev.changedTouches[0].clientX - lbTouchStartX;
     const dy = ev.changedTouches[0].clientY - lbTouchStartY;
     if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
@@ -4308,8 +4376,8 @@
 
     breakdown.textContent =
       `People: ${peopleCount.toLocaleString()} · ` +
-      `Vault photos: ${scannedPhotos.toLocaleString()} scanned, ${pendingPhotos.toLocaleString()} pending · ` +
-      `Faces: ${detectedFaces.toLocaleString()} detected, ${matchedFaces.toLocaleString()} matched across ${matchedPhotos.toLocaleString()} photos`;
+      `Vault media: ${scannedPhotos.toLocaleString()} scanned, ${pendingPhotos.toLocaleString()} pending · ` +
+      `Faces: ${detectedFaces.toLocaleString()} detected, ${matchedFaces.toLocaleString()} matched across ${matchedPhotos.toLocaleString()} items`;
 
     const testResEl = $("#face-test-result");
     if (busy) {
@@ -6797,7 +6865,7 @@
       listEl.innerHTML = `
         <div class="domain-empty-state">
           <h3>No People Synced Yet</h3>
-          <p>Sync named people from Apple Photos in <strong>AI → Sync People from Photos</strong> to browse matched WhatsApp photos here.</p>
+          <p>Sync named people from Apple Photos in <strong>AI → Sync People from Photos</strong> to browse matched WhatsApp photos &amp; videos here.</p>
           <div style="margin-top:12px">
             <button type="button" class="btn btn-primary btn-sm" data-open-ai-sync>Open AI → Sync People from Photos</button>
           </div>
@@ -6855,33 +6923,43 @@
     const sep = state.peopleMatchMode === "any" ? " / " : " + ";
     const label = names.length ? names.join(sep) : "Person";
     titleEl.textContent = label;
-    countEl.textContent = `${Number(state.personMediaTotal || 0).toLocaleString()} matched photo${state.personMediaTotal === 1 ? "" : "s"}`;
+    countEl.textContent = `${Number(state.personMediaTotal || 0).toLocaleString()} matched item${state.personMediaTotal === 1 ? "" : "s"}`;
 
     if (!state.personMediaItems.length) {
       let emptyMsg;
       if (names.length >= 2 && state.peopleMatchMode !== "any") {
-        emptyMsg = `No WhatsApp photos found containing all of ${escapeHtml(names.join(", "))} together.`;
+        emptyMsg = `No WhatsApp media found containing all of ${escapeHtml(names.join(", "))} together.`;
       } else if (names.length >= 2) {
-        emptyMsg = `No matched WhatsApp photos found for any of ${escapeHtml(names.join(", "))} yet.`;
+        emptyMsg = `No matched WhatsApp media found for any of ${escapeHtml(names.join(", "))} yet.`;
       } else {
-        emptyMsg = `No matched WhatsApp photos found for ${escapeHtml(label)} yet.`;
+        emptyMsg = `No matched WhatsApp media found for ${escapeHtml(label)} yet.`;
       }
       gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">${emptyMsg}</div>`;
       moreWrap.classList.add("hidden");
       return;
     }
 
-    const lbItems = state.personMediaItems.map((it) => ({
-      src: mediaUrlFor(it.sha256),
-      caption: it.caption || "",
-      stanzaId: it.stanza_id || null,
-      sha256: it.sha256,
-      chatJid: it.chat_jid || null,
-      mentions: null,
-    }));
+    const lbItems = state.personMediaItems.map((it) => {
+      const isVid = isVideoMediaItem(it);
+      return {
+        src: mediaUrlFor(it.sha256),
+        caption: it.caption || "",
+        stanzaId: it.stanza_id || null,
+        sha256: it.sha256,
+        chatJid: it.chat_jid || null,
+        mentions: null,
+        mime: it.mime || "",
+        msgType: it.msg_type ?? null,
+        poster: isVid ? mediaUrlFor(it.sha256, "thumb=1") : "",
+      };
+    });
 
     gridEl.innerHTML = state.personMediaItems.map((it, idx) => {
-      const url = mediaUrlFor(it.sha256);
+      const isVid = isVideoMediaItem(it);
+      const url = isVid ? mediaUrlFor(it.sha256, "thumb=1") : mediaUrlFor(it.sha256);
+      const playBadge = isVid
+        ? `<span class="info-play-badge">${Number(it.msg_type) === 11 ? "GIF" : "▶"}</span>`
+        : "";
       const chatName = it.chat_name || it.chat_jid || "";
       const dateStr = fmtDate(it.sent_ts ?? it.ts);
       const aiAttr = aiTargetAttr(
@@ -6894,7 +6972,7 @@
       return `
         <div class="people-media-card" data-person-lb-idx="${idx}" ${aiAttr}>
           <div class="people-media-thumb-wrap">
-            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">
+            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">${playBadge}
           </div>
           <div class="people-media-meta">
             <span class="people-media-chat" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
@@ -6934,7 +7012,7 @@
       galleryWrap.classList.remove("hidden");
       titleEl.textContent = "No people selected";
       countEl.textContent = "";
-      gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">Select one or more people above to browse matched WhatsApp photos.</div>`;
+      gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">Select one or more people above to browse matched WhatsApp photos &amp; videos.</div>`;
       moreWrap.classList.add("hidden");
       return;
     }
@@ -6945,7 +7023,7 @@
       state.personMediaHasMore = false;
       galleryWrap.classList.remove("hidden");
       moreWrap.classList.add("hidden");
-      gridEl.innerHTML = loadingMarkup("Loading photos…");
+      gridEl.innerHTML = loadingMarkup("Loading media…");
     }
 
     const offset = append ? state.personMediaItems.length : 0;
@@ -6966,7 +7044,7 @@
       data = await api(endpoint);
     } catch (err) {
       if (seq !== personMediaLoadSeq || _peopleSelectionKey(state.activePersonUuids) !== selKey) return;
-      gridEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load photos: ${escapeHtml(err.message)}</div>`;
+      gridEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load media: ${escapeHtml(err.message)}</div>`;
       return;
     }
     if (seq !== personMediaLoadSeq || _peopleSelectionKey(state.activePersonUuids) !== selKey) return;
