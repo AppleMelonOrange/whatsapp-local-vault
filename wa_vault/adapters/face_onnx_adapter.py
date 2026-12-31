@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import math
+import struct
 import sys
 import time
 from pathlib import Path
@@ -492,12 +493,97 @@ def _handle_request(
     return {"id": req_id, "error": f"Unknown op: {op!r}"}
 
 
+def _read_exact(stream: Any, n: int) -> bytes:
+    """Read exactly n bytes from a binary stream, raising EOFError on short read."""
+    if n == 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise EOFError(f"Unexpected EOF after reading {n - remaining}/{n} bytes")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _normalize_rows_f32(arr: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    return np.where(norms > 0.0, arr / np.maximum(norms, 1e-12), arr)
+
+
+def _run_score_f16_stream() -> None:
+    """Stream vectorized cosine + top-3 seed scoring for float16 embeddings over stdio."""
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    num_people, num_seeds, dim = struct.unpack("<III", _read_exact(stdin, 12))
+
+    centroids_raw = _read_exact(stdin, num_people * dim * 2)
+    if num_people > 0:
+        centroids = _normalize_rows_f32(
+            np.frombuffer(centroids_raw, dtype="<f2").reshape((num_people, dim)).astype(np.float32)
+        )
+    else:
+        centroids = np.zeros((0, dim), dtype=np.float32)
+
+    seeds_raw = _read_exact(stdin, num_seeds * dim * 2)
+    if num_seeds > 0:
+        seed_vecs = _normalize_rows_f32(
+            np.frombuffer(seeds_raw, dtype="<f2").reshape((num_seeds, dim)).astype(np.float32)
+        )
+    else:
+        seed_vecs = np.zeros((0, dim), dtype=np.float32)
+
+    slices_raw = _read_exact(stdin, num_people * 8)
+    person_seed_slices = list(struct.iter_unpack("<II", slices_raw))
+
+    while True:
+        hdr = stdin.read(4)
+        if not hdr:
+            break
+        if len(hdr) < 4:
+            hdr += _read_exact(stdin, 4 - len(hdr))
+        (m,) = struct.unpack("<I", hdr)
+        if m == 0:
+            break
+        chunk_raw = _read_exact(stdin, m * dim * 2)
+        face_vecs = _normalize_rows_f32(
+            np.frombuffer(chunk_raw, dtype="<f2").reshape((m, dim)).astype(np.float32)
+        )
+        centroid_sims = face_vecs @ centroids.T
+        seed_sims = (face_vecs @ seed_vecs.T) if num_seeds > 0 else None
+
+        scores = np.empty((m, num_people), dtype=np.float32)
+        for p_idx, (s_start, s_end) in enumerate(person_seed_slices):
+            n_seeds = s_end - s_start
+            if n_seeds == 0 or seed_sims is None:
+                top3 = centroid_sims[:, p_idx]
+            elif n_seeds < 3:
+                top3 = seed_sims[:, s_start:s_end].max(axis=1)
+            else:
+                top3 = np.partition(seed_sims[:, s_start:s_end], -3, axis=1)[:, -3:].mean(axis=1)
+            scores[:, p_idx] = 0.5 * centroid_sims[:, p_idx] + 0.5 * top3
+
+        stdout.write(scores.astype("<f4").tobytes())
+        stdout.flush()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Offline SCRFD + ArcFace ONNX JSONL adapter.")
     parser.add_argument("--model-dir", default="", help="Directory containing det_10g.onnx and w600k_r50.onnx")
     parser.add_argument("--det-model", default="", help="Path to det_10g.onnx")
     parser.add_argument("--rec-model", default="", help="Path to w600k_r50.onnx")
+    parser.add_argument(
+        "--score-f16",
+        action="store_true",
+        help="Run binary stdio vectorized scoring on float16 embeddings (no ONNX models loaded).",
+    )
     args = parser.parse_args()
+
+    if args.score_f16:
+        _run_score_f16_stream()
+        return
 
     model_dir = Path(args.model_dir).expanduser() if args.model_dir else None
     det_path = Path(args.det_model).expanduser() if args.det_model else (

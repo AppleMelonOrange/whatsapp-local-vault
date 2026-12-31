@@ -43,9 +43,11 @@ from wa_vault.face_sync import (
     DET_MODEL_NAME,
     REC_MODEL_NAME,
     compute_centroid,
+    decode_embedding_f16,
     download_face_models,
     encode_embedding_f16,
     face_models_ready,
+    filter_seed_outlier_indices,
     filter_seed_outliers,
     get_face_stats,
     pending_face_scan_blobs,
@@ -824,6 +826,221 @@ class TestMatchingAndSync(unittest.TestCase):
                     det,
                     _FakeEmbedder(),
                 )
+
+    def test_frozen_imports_without_numpy(self) -> None:
+        import subprocess
+
+        code = (
+            "import sys\n"
+            "sys.modules['numpy'] = None\n"
+            "import wa_vault.app_entry\n"
+            "import wa_vault.server\n"
+            "import wa_vault.contextual_ai\n"
+            "import wa_vault.face_sync as fs\n"
+            "assert fs.np is None, 'expected fs.np to be None'\n"
+            "print('NO_NUMPY_IMPORTS_OK')\n"
+        )
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("NO_NUMPY_IMPORTS_OK", res.stdout)
+
+    def test_no_numpy_helpers_and_rematch_parity(self) -> None:
+        from unittest import mock
+        import wa_vault.face_sync as fs
+
+        rng = np.random.default_rng(123)
+
+        def _basis(dim: int, idx: int) -> np.ndarray:
+            v = np.zeros(dim, dtype=np.float32)
+            v[idx] = 1.0
+            return v
+
+        def _near(base: np.ndarray, noise: float = 0.05) -> np.ndarray:
+            v = base + rng.normal(0.0, noise, size=base.shape).astype(np.float32)
+            return v / np.linalg.norm(v)
+
+        b_a = _basis(512, 0)
+        b_b = _basis(512, 1)
+        b_c = _basis(512, 2)
+        b_out = _basis(512, 3)
+
+        people_records = [
+            {
+                "person_uuid": "uuid-a",
+                "display_name": "Alice",
+                "seeds": [
+                    {"embedding": _near(b_a), "quality": 0.9, "source_kind": "asset_crop"},
+                    {"embedding": _near(b_a), "quality": 0.85, "source_kind": "asset_crop"},
+                    {"embedding": _near(b_a), "quality": 0.8, "source_kind": "asset_crop"},
+                    {"embedding": b_out, "quality": 0.2, "source_kind": "face_crop"},
+                ],
+            },
+            {
+                "person_uuid": "uuid-b",
+                "display_name": "Bob",
+                "seeds": [
+                    {"embedding": _near(b_b), "quality": 0.9, "source_kind": "asset_crop"},
+                    {"embedding": _near(b_b), "quality": 0.85, "source_kind": "asset_crop"},
+                ],
+            },
+            {
+                "person_uuid": "uuid-c",
+                "display_name": "Carol",
+                "centroid": _near(b_c, 0.02),
+                "sample_count": 1,
+            },
+        ]
+
+        # Build 4 synthetic photos: single match (A), multi-face uniqueness conflict (2x A + 1x C),
+        # ambiguous A/B tie (below margin), and unmatched noise face.
+        tie_vec = (b_a + b_b) / math.sqrt(2.0)
+        photo_faces = {
+            "sha-1": [_near(b_a, 0.03)],
+            "sha-2": [_near(b_a, 0.02), _near(b_a, 0.09), _near(b_c, 0.03)],
+            "sha-3": [tie_vec],
+            "sha-4": [_basis(512, 4)],
+        }
+
+        def _fetch_matches(vdir: Path) -> list[tuple[str, int, str, float, float]]:
+            conn = connect_enrich(vdir, readonly=True)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT sha256, face_idx, person_uuid, score, margin
+                    FROM media_face_matches
+                    WHERE engine = ?
+                    ORDER BY sha256, face_idx
+                    """,
+                    (DEFAULT_FACE_ENGINE,),
+                ).fetchall()
+                return [
+                    (str(r["sha256"]), int(r["face_idx"]), str(r["person_uuid"]), float(r["score"]), float(r["margin"]))
+                    for r in rows
+                ]
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            vault_dir = Path(td)
+            init_enrich_db(vault_dir)
+            conn = connect_enrich(vault_dir, readonly=False)
+            try:
+                now = _now_iso()
+                for sha, vecs in photo_faces.items():
+                    conn.execute(
+                        "INSERT INTO media_face_scans (sha256, engine, face_count, elapsed_ms, created_at) VALUES (?, ?, ?, 1, ?)",
+                        (sha, DEFAULT_FACE_ENGINE, len(vecs), now),
+                    )
+                    for idx, vec in enumerate(vecs):
+                        conn.execute(
+                            """
+                            INSERT INTO media_faces
+                                (sha256, engine, face_idx, x, y, w, h, det_score, embedding_f16, created_at)
+                            VALUES (?, ?, ?, 0.1, 0.1, 0.2, 0.2, 0.9, ?, ?)
+                            """,
+                            (sha, DEFAULT_FACE_ENGINE, idx, encode_embedding_f16(vec), now),
+                        )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Baseline with NumPy enabled.
+            base_res = replace_photos_people_and_rematch(
+                vault_dir, people_records, threshold=0.42, margin=0.05
+            )
+            base_matches = _fetch_matches(vault_dir)
+            base_kept = filter_seed_outlier_indices([s["embedding"] for s in people_records[0]["seeds"]])
+            base_centroid = compute_centroid([people_records[0]["seeds"][i]["embedding"] for i in base_kept])
+            self.assertEqual(base_kept, [0, 1, 2])
+            self.assertGreater(len(base_matches), 0)
+
+            # Helper & rematch parity with fs.np = None via --score-f16 subprocess.
+            with mock.patch.object(fs, "np", None), mock.patch.object(
+                fs, "find_face_python", return_value=sys.executable
+            ):
+                no_np_kept = filter_seed_outlier_indices([s["embedding"].tolist() for s in people_records[0]["seeds"]])
+                self.assertEqual(no_np_kept, base_kept)
+                no_np_outliers = filter_seed_outliers([s["embedding"].tolist() for s in people_records[0]["seeds"]])
+                self.assertEqual(len(no_np_outliers), len(base_kept))
+                no_np_centroid = compute_centroid([people_records[0]["seeds"][i]["embedding"].tolist() for i in no_np_kept])
+                self.assertLess(
+                    max(abs(float(a) - float(b)) for a, b in zip(no_np_centroid, base_centroid)),
+                    1e-5,
+                )
+                enc_np = encode_embedding_f16(b_a)
+                self.assertEqual(encode_embedding_f16(b_a.tolist()), enc_np)
+                dec_no_np = decode_embedding_f16(enc_np)
+                self.assertEqual(len(dec_no_np), 512)
+                self.assertAlmostEqual(dec_no_np[0], 1.0, places=5)
+
+                # Convert inputs to plain Python lists to guarantee zero numpy dependency.
+                list_people = [
+                    {
+                        "person_uuid": p["person_uuid"],
+                        "display_name": p["display_name"],
+                        **(
+                            {
+                                "seeds": [
+                                    {
+                                        "embedding": s["embedding"].tolist(),
+                                        "quality": s["quality"],
+                                        "source_kind": s["source_kind"],
+                                    }
+                                    for s in p["seeds"]
+                                ]
+                            }
+                            if "seeds" in p
+                            else {"centroid": p["centroid"].tolist(), "sample_count": p["sample_count"]}
+                        ),
+                    }
+                    for p in people_records
+                ]
+                sub_res = replace_photos_people_and_rematch(
+                    vault_dir, list_people, threshold=0.42, margin=0.05
+                )
+                self.assertEqual(sub_res["people_count"], base_res["people_count"])
+                self.assertEqual(sub_res["seed_count"], base_res["seed_count"])
+                self.assertEqual(sub_res["matched_faces"], base_res["matched_faces"])
+
+                # Also exercise chunked streaming via --score-f16 (chunk_size=2).
+                conn = connect_enrich(vault_dir, readonly=False)
+                try:
+                    rematch_faces(conn, threshold=0.42, margin=0.05, chunk_size=2)
+                    conn.commit()
+                finally:
+                    conn.close()
+                sub_matches = _fetch_matches(vault_dir)
+                self.assertEqual(len(sub_matches), len(base_matches))
+                for (s1, i1, u1, sc1, m1), (s2, i2, u2, sc2, m2) in zip(sub_matches, base_matches):
+                    self.assertEqual((s1, i1, u1), (s2, i2, u2))
+                    self.assertAlmostEqual(sc1, sc2, delta=1e-4)
+                    self.assertAlmostEqual(m1, m2, delta=1e-4)
+
+            # Pure-Python fallback parity (neither numpy nor find_face_python()).
+            with mock.patch.object(fs, "np", None), mock.patch.object(
+                fs, "find_face_python", return_value=None
+            ):
+                conn = connect_enrich(vault_dir, readonly=False)
+                try:
+                    py_res = rematch_faces(conn, threshold=0.42, margin=0.05, chunk_size=2)
+                    conn.commit()
+                finally:
+                    conn.close()
+                self.assertEqual(py_res["faces_evaluated"], base_res["faces_evaluated"])
+                self.assertEqual(py_res["matched_faces"], base_res["matched_faces"])
+                py_matches = _fetch_matches(vault_dir)
+                self.assertEqual(len(py_matches), len(base_matches))
+                for (s1, i1, u1, sc1, m1), (s2, i2, u2, sc2, m2) in zip(py_matches, base_matches):
+                    self.assertEqual((s1, i1, u1), (s2, i2, u2))
+                    self.assertAlmostEqual(sc1, sc2, delta=1e-4)
+                    self.assertAlmostEqual(m1, m2, delta=1e-4)
 
 
 if __name__ == "__main__":

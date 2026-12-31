@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import argparse
+import array
 import base64
 import json
+import math
 import os
 import shlex
 import sqlite3
+import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,7 +26,10 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # Frozen .app omits numpy; use stdlib + face-python scorer.
+    np = None  # type: ignore[assignment]
 
 from wa_vault.crypto import chmod_private
 from wa_vault.enrich import (
@@ -171,29 +178,64 @@ def download_face_models(
     return target
 
 
-def encode_embedding_f16(vec: np.ndarray) -> bytes:
+def _normalize_vec_list(vec: Sequence[Any]) -> list[float]:
+    vals = [float(x) for x in vec]
+    norm = math.sqrt(sum(v * v for v in vals))
+    if norm > 0.0:
+        return [v / norm for v in vals]
+    return vals
+
+
+def _coerce_vec_lists(embeddings: Any) -> list[list[float]]:
+    if hasattr(embeddings, "tolist"):
+        embeddings = embeddings.tolist()
+    seq = list(embeddings)
+    if not seq:
+        return []
+    if isinstance(seq[0], (int, float)):
+        return [[float(x) for x in seq]]
+    return [[float(x) for x in row] for row in seq]
+
+
+def encode_embedding_f16(vec: Any) -> bytes:
     """L2-normalize a 512-dim vector and pack as 1024-byte little-endian float16."""
-    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
-    if arr.size != EMBEDDING_DIM:
-        raise ValueError(f"Expected {EMBEDDING_DIM}-dim embedding, got {arr.size}")
-    norm = float(np.linalg.norm(arr))
+    if np is not None:
+        arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+        if arr.size != EMBEDDING_DIM:
+            raise ValueError(f"Expected {EMBEDDING_DIM}-dim embedding, got {arr.size}")
+        norm = float(np.linalg.norm(arr))
+        if norm > 0.0:
+            arr = arr / norm
+        return arr.astype("<f2").tobytes()
+
+    raw_vec = vec.tolist() if hasattr(vec, "tolist") else vec
+    vals = [float(x) for x in raw_vec]
+    if len(vals) != EMBEDDING_DIM:
+        raise ValueError(f"Expected {EMBEDDING_DIM}-dim embedding, got {len(vals)}")
+    norm = math.sqrt(sum(v * v for v in vals))
     if norm > 0.0:
-        arr = arr / norm
-    return arr.astype("<f2").tobytes()
+        vals = [v / norm for v in vals]
+    return struct.pack(f"<{EMBEDDING_DIM}e", *vals)
 
 
-def decode_embedding_f16(blob: bytes | memoryview) -> np.ndarray:
+def decode_embedding_f16(blob: bytes | memoryview) -> Any:
     """Unpack a 1024-byte little-endian float16 blob into L2-normalized float32 (512,)."""
-    arr = np.frombuffer(bytes(blob), dtype="<f2").astype(np.float32)
-    if arr.size != EMBEDDING_DIM:
-        raise ValueError(f"Expected {EMBEDDING_DIM} float16 values, got {arr.size}")
-    norm = float(np.linalg.norm(arr))
-    if norm > 0.0:
-        arr = arr / norm
-    return arr
+    raw = bytes(blob)
+    if np is not None:
+        arr = np.frombuffer(raw, dtype="<f2").astype(np.float32)
+        if arr.size != EMBEDDING_DIM:
+            raise ValueError(f"Expected {EMBEDDING_DIM} float16 values, got {arr.size}")
+        norm = float(np.linalg.norm(arr))
+        if norm > 0.0:
+            arr = arr / norm
+        return arr
+
+    if len(raw) != EMBEDDING_BYTES:
+        raise ValueError(f"Expected {EMBEDDING_DIM} float16 values, got {len(raw) // 2}")
+    return _normalize_vec_list(struct.unpack(f"<{EMBEDDING_DIM}e", raw))
 
 
-def _normalize_rows(mat: np.ndarray) -> np.ndarray:
+def _normalize_rows(mat: Any) -> Any:
     arr = np.asarray(mat, dtype=np.float32)
     if arr.size == 0:
         return arr.reshape((0, EMBEDDING_DIM))
@@ -202,60 +244,101 @@ def _normalize_rows(mat: np.ndarray) -> np.ndarray:
 
 
 def filter_seed_outlier_indices(
-    embeddings: np.ndarray | Sequence[np.ndarray],
+    embeddings: Any,
     *,
     min_median_sim: float = 0.35,
 ) -> list[int]:
     """Return kept seed indices after dropping outliers whose median pairwise cosine < threshold."""
-    arr = np.asarray(embeddings, dtype=np.float32)
-    if arr.size == 0:
+    if np is not None:
+        arr = np.asarray(embeddings, dtype=np.float32)
+        if arr.size == 0:
+            return []
+        if arr.ndim == 1:
+            arr = arr.reshape((1, -1))
+        n = arr.shape[0]
+        if n < 3:
+            return list(range(n))
+
+        normed = _normalize_rows(arr)
+        sim = normed @ normed.T
+        kept: list[int] = []
+        for i in range(n):
+            others = np.delete(sim[i], i)
+            if float(np.median(others)) >= float(min_median_sim):
+                kept.append(i)
+        return kept
+
+    rows = _coerce_vec_lists(embeddings)
+    n = len(rows)
+    if n == 0:
         return []
-    if arr.ndim == 1:
-        arr = arr.reshape((1, -1))
-    n = arr.shape[0]
     if n < 3:
         return list(range(n))
-
-    normed = _normalize_rows(arr)
-    sim = normed @ normed.T
-    kept: list[int] = []
+    normed_rows = [_normalize_vec_list(r) for r in rows]
+    kept = []
+    thresh = float(min_median_sim)
     for i in range(n):
-        others = np.delete(sim[i], i)
-        if float(np.median(others)) >= float(min_median_sim):
+        vi = normed_rows[i]
+        others = [
+            sum(a * b for a, b in zip(vi, normed_rows[j]))
+            for j in range(n)
+            if j != i
+        ]
+        if float(statistics.median(others)) >= thresh:
             kept.append(i)
     return kept
 
 
 def filter_seed_outliers(
-    embeddings: np.ndarray | Sequence[np.ndarray],
+    embeddings: Any,
     *,
     min_median_sim: float = 0.35,
-) -> np.ndarray:
+) -> Any:
     """Drop seed embeddings with median similarity to other seeds < min_median_sim (when N >= 3)."""
-    arr = np.asarray(embeddings, dtype=np.float32)
-    if arr.size == 0:
-        return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
-    if arr.ndim == 1:
-        arr = arr.reshape((1, -1))
-    kept = filter_seed_outlier_indices(arr, min_median_sim=min_median_sim)
-    if not kept:
-        return np.zeros((0, arr.shape[1]), dtype=np.float32)
-    return _normalize_rows(arr[kept])
+    if np is not None:
+        arr = np.asarray(embeddings, dtype=np.float32)
+        if arr.size == 0:
+            return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape((1, -1))
+        kept = filter_seed_outlier_indices(arr, min_median_sim=min_median_sim)
+        if not kept:
+            return np.zeros((0, arr.shape[1]), dtype=np.float32)
+        return _normalize_rows(arr[kept])
+
+    rows = _coerce_vec_lists(embeddings)
+    if not rows:
+        return []
+    kept = filter_seed_outlier_indices(rows, min_median_sim=min_median_sim)
+    return [_normalize_vec_list(rows[i]) for i in kept]
 
 
-def compute_centroid(embeddings: np.ndarray | Sequence[np.ndarray]) -> np.ndarray:
+def compute_centroid(embeddings: Any) -> Any:
     """Compute the L2-normalized mean centroid of seed embeddings."""
-    arr = np.asarray(embeddings, dtype=np.float32)
-    if arr.size == 0:
+    if np is not None:
+        arr = np.asarray(embeddings, dtype=np.float32)
+        if arr.size == 0:
+            raise ValueError("Cannot compute centroid of empty embeddings")
+        if arr.ndim == 1:
+            arr = arr.reshape((1, -1))
+        normed = _normalize_rows(arr)
+        mean_vec = np.mean(normed, axis=0, dtype=np.float32)
+        norm = float(np.linalg.norm(mean_vec))
+        if norm <= 0.0:
+            raise ValueError("Centroid has zero norm")
+        return mean_vec / norm
+
+    rows = _coerce_vec_lists(embeddings)
+    if not rows:
         raise ValueError("Cannot compute centroid of empty embeddings")
-    if arr.ndim == 1:
-        arr = arr.reshape((1, -1))
-    normed = _normalize_rows(arr)
-    mean_vec = np.mean(normed, axis=0, dtype=np.float32)
-    norm = float(np.linalg.norm(mean_vec))
+    normed_rows = [_normalize_vec_list(r) for r in rows]
+    dim = len(normed_rows[0])
+    inv_n = 1.0 / float(len(normed_rows))
+    mean_list = [sum(r[d] for r in normed_rows) * inv_n for d in range(dim)]
+    norm = math.sqrt(sum(v * v for v in mean_list))
     if norm <= 0.0:
         raise ValueError("Centroid has zero norm")
-    return mean_vec / norm
+    return [v / norm for v in mean_list]
 
 
 def pending_face_scan_blobs(
@@ -328,10 +411,26 @@ def _delete_matches_for_shas(
         )
 
 
+def _top2_for_cols(row: Any, cols: Sequence[int]) -> tuple[int, float, float]:
+    """Return (best_col, best_score, runner_up_score) over the given column indices."""
+    best_col = cols[0]
+    best_val = float(row[best_col])
+    second_val = float("-inf")
+    for col in cols[1:]:
+        val = float(row[col])
+        if val > best_val:
+            second_val = best_val
+            best_val = val
+            best_col = col
+        elif val > second_val:
+            second_val = val
+    return best_col, best_val, (0.0 if len(cols) == 1 else second_val)
+
+
 def _match_photo_faces(
     photo_sha: str,
     face_indices: list[int],
-    photo_scores: np.ndarray,
+    photo_scores: Any,
     person_uuids: list[str],
     *,
     engine: str,
@@ -345,6 +444,7 @@ def _match_photo_faces(
     if num_faces == 0 or num_people == 0:
         return []
 
+    all_cols = list(range(num_people))
     if num_faces == 1:
         row = photo_scores[0]
         if num_people == 1:
@@ -352,12 +452,9 @@ def _match_photo_faces(
             if s1 >= threshold:
                 return [(photo_sha, engine, face_indices[0], person_uuids[0], s1, s1, matched_at)]
             return []
-        best_p = int(np.argmax(row))
-        s1 = float(row[best_p])
+        best_p, s1, s2 = _top2_for_cols(row, all_cols)
         if s1 < threshold:
             return []
-        top2 = np.partition(row, -2)[-2:]
-        s2 = float(top2[0])
         m = s1 - s2
         if m >= margin:
             return [(photo_sha, engine, face_indices[0], person_uuids[best_p], s1, m, matched_at)]
@@ -370,21 +467,17 @@ def _match_photo_faces(
     matches: list[tuple[str, str, int, str, float, float, str]] = []
 
     while unassigned and len(taken_people) < num_people:
-        avail_cols = [p for p in range(num_people) if p not in taken_people]
+        avail_cols = [p for p in all_cols if p not in taken_people]
         best_cand: tuple[float, int, int, int, float] | None = None
         for fi in unassigned:
-            row_avail = photo_scores[fi, avail_cols]
+            row = photo_scores[fi]
             if len(avail_cols) == 1:
                 best_p = avail_cols[0]
-                s1 = float(row_avail[0])
+                s1 = float(row[best_p])
                 m = s1
                 ok = s1 >= threshold
             else:
-                pos = int(np.argmax(row_avail))
-                best_p = avail_cols[pos]
-                s1 = float(row_avail[pos])
-                top2 = np.partition(row_avail, -2)[-2:]
-                s2 = float(top2[0])
+                best_p, s1, s2 = _top2_for_cols(row, avail_cols)
                 m = s1 - s2
                 ok = s1 >= threshold and m >= margin
             if not ok:
@@ -401,6 +494,48 @@ def _match_photo_faces(
         taken_people.add(best_p)
 
     return matches
+
+
+def _read_exact_stream(stream: Any, n: int) -> bytes:
+    if n == 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise EOFError(f"Unexpected EOF from face scorer after {n - remaining}/{n} bytes")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _score_chunk_pure_python(
+    face_blobs: list[bytes],
+    centroids: list[list[float]],
+    seeds_by_person: list[list[list[float]]],
+) -> list[list[float]]:
+    """Pure-Python cosine + top-3 seed scoring fallback when neither numpy nor face-python is present."""
+    num_people = len(centroids)
+    out: list[list[float]] = []
+    for raw in face_blobs:
+        fvec = decode_embedding_f16(raw)
+        row_scores: list[float] = []
+        for p_idx in range(num_people):
+            c_sim = sum(a * b for a, b in zip(fvec, centroids[p_idx]))
+            p_seeds = seeds_by_person[p_idx]
+            if not p_seeds:
+                top3 = c_sim
+            else:
+                sims = [sum(a * b for a, b in zip(fvec, sv)) for sv in p_seeds]
+                if len(sims) < 3:
+                    top3 = max(sims)
+                else:
+                    sims.sort()
+                    top3 = (sims[-1] + sims[-2] + sims[-3]) / 3.0
+            row_scores.append(0.5 * c_sim + 0.5 * top3)
+        out.append(row_scores)
+    return out
 
 
 def rematch_faces(
@@ -430,60 +565,21 @@ def rematch_faces(
         return {"faces_evaluated": 0, "matched_faces": 0}
 
     person_uuids: list[str] = [str(r["person_uuid"]) for r in people_rows]
+    num_people = len(person_uuids)
     uuid_to_idx = {puuid: idx for idx, puuid in enumerate(person_uuids)}
-    centroids = np.vstack([decode_embedding_f16(r["centroid_f16"]) for r in people_rows]).astype(np.float32)
 
-    seeds_by_person: list[list[np.ndarray]] = [[] for _ in person_uuids]
     seed_rows = conn.execute(
         "SELECT person_uuid, embedding_f16 FROM photos_person_seeds ORDER BY person_uuid, seed_idx"
     ).fetchall()
-    for sr in seed_rows:
-        pidx = uuid_to_idx.get(str(sr["person_uuid"]))
-        if pidx is not None:
-            seeds_by_person[pidx].append(decode_embedding_f16(sr["embedding_f16"]))
-
-    seed_blocks: list[np.ndarray] = []
-    person_seed_slices: list[tuple[int, int]] = []
-    offset = 0
-    for plist in seeds_by_person:
-        if plist:
-            block = np.vstack(plist).astype(np.float32)
-            seed_blocks.append(block)
-            person_seed_slices.append((offset, offset + block.shape[0]))
-            offset += block.shape[0]
-        else:
-            person_seed_slices.append((offset, offset))
-    seed_vecs = np.vstack(seed_blocks).astype(np.float32) if seed_blocks else np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
 
     eff_chunk = max(1, int(chunk_size))
     matched_at = _now_iso()
     faces_evaluated = 0
     matched_faces = 0
 
-    def _flush_chunk(buf: list[sqlite3.Row]) -> None:
-        nonlocal faces_evaluated, matched_faces
-        if not buf:
-            return
+    def _emit_chunk_matches(buf: list[sqlite3.Row], scores_rows: Any) -> None:
+        nonlocal matched_faces
         m = len(buf)
-        faces_evaluated += m
-        raw_bytes = b"".join(bytes(r["embedding_f16"]) for r in buf)
-        face_vecs = np.frombuffer(raw_bytes, dtype="<f2").reshape((m, EMBEDDING_DIM)).astype(np.float32)
-        face_vecs = _normalize_rows(face_vecs)
-
-        centroid_sims = face_vecs @ centroids.T
-        seed_sims = (face_vecs @ seed_vecs.T) if seed_vecs.shape[0] > 0 else None
-
-        scores = np.empty((m, len(person_uuids)), dtype=np.float32)
-        for p_idx, (s_start, s_end) in enumerate(person_seed_slices):
-            n_seeds = s_end - s_start
-            if n_seeds == 0 or seed_sims is None:
-                top3 = centroid_sims[:, p_idx]
-            elif n_seeds < 3:
-                top3 = seed_sims[:, s_start:s_end].max(axis=1)
-            else:
-                top3 = np.partition(seed_sims[:, s_start:s_end], -3, axis=1)[:, -3:].mean(axis=1)
-            scores[:, p_idx] = 0.5 * centroid_sims[:, p_idx] + 0.5 * top3
-
         out_rows: list[tuple[str, str, int, str, float, float, str]] = []
         span_start = 0
         while span_start < m:
@@ -496,7 +592,7 @@ def rematch_faces(
                 _match_photo_faces(
                     cur_sha,
                     face_indices,
-                    scores[span_start:span_end],
+                    scores_rows[span_start:span_end],
                     person_uuids,
                     engine=engine,
                     threshold=float(threshold),
@@ -517,7 +613,7 @@ def rematch_faces(
             )
             matched_faces += len(out_rows)
 
-    def _stream_query(sql: str, params: tuple[Any, ...]) -> None:
+    def _stream_query(sql: str, params: tuple[Any, ...], flush_fn: Callable[[list[sqlite3.Row]], None]) -> None:
         buf: list[sqlite3.Row] = []
         cur_sha: str | None = None
         cursor = conn.execute(sql, params)
@@ -525,32 +621,195 @@ def rematch_faces(
             row_sha = str(row["sha256"])
             # Never split faces from the same sha256 across chunks so uniqueness holds.
             if len(buf) >= eff_chunk and row_sha != cur_sha:
-                _flush_chunk(buf)
+                flush_fn(buf)
                 buf.clear()
             buf.append(row)
             cur_sha = row_sha
         if buf:
-            _flush_chunk(buf)
+            flush_fn(buf)
 
-    if target_shas is None:
-        _stream_query(
-            "SELECT sha256, face_idx, embedding_f16 FROM media_faces WHERE engine = ? ORDER BY sha256, face_idx",
-            (engine,),
-        )
-    else:
-        for i in range(0, len(target_shas), 500):
-            batch = target_shas[i : i + 500]
-            placeholders = ",".join("?" for _ in batch)
+    def _run_all_queries(flush_fn: Callable[[list[sqlite3.Row]], None]) -> None:
+        if target_shas is None:
             _stream_query(
-                f"""
-                SELECT sha256, face_idx, embedding_f16
-                FROM media_faces
-                WHERE engine = ? AND sha256 IN ({placeholders})
-                ORDER BY sha256, face_idx
-                """,
-                (engine, *batch),
+                "SELECT sha256, face_idx, embedding_f16 FROM media_faces WHERE engine = ? ORDER BY sha256, face_idx",
+                (engine,),
+                flush_fn,
             )
+        else:
+            for i in range(0, len(target_shas), 500):
+                batch = target_shas[i : i + 500]
+                placeholders = ",".join("?" for _ in batch)
+                _stream_query(
+                    f"""
+                    SELECT sha256, face_idx, embedding_f16
+                    FROM media_faces
+                    WHERE engine = ? AND sha256 IN ({placeholders})
+                    ORDER BY sha256, face_idx
+                    """,
+                    (engine, *batch),
+                    flush_fn,
+                )
 
+    if np is not None:
+        centroids = np.vstack([decode_embedding_f16(r["centroid_f16"]) for r in people_rows]).astype(np.float32)
+        seeds_by_person: list[list[np.ndarray]] = [[] for _ in person_uuids]
+        for sr in seed_rows:
+            pidx = uuid_to_idx.get(str(sr["person_uuid"]))
+            if pidx is not None:
+                seeds_by_person[pidx].append(decode_embedding_f16(sr["embedding_f16"]))
+
+        seed_blocks: list[np.ndarray] = []
+        person_seed_slices: list[tuple[int, int]] = []
+        offset = 0
+        for plist in seeds_by_person:
+            if plist:
+                block = np.vstack(plist).astype(np.float32)
+                seed_blocks.append(block)
+                person_seed_slices.append((offset, offset + block.shape[0]))
+                offset += block.shape[0]
+            else:
+                person_seed_slices.append((offset, offset))
+        seed_vecs = (
+            np.vstack(seed_blocks).astype(np.float32)
+            if seed_blocks
+            else np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
+        )
+
+        def _flush_numpy(buf: list[sqlite3.Row]) -> None:
+            nonlocal faces_evaluated
+            if not buf:
+                return
+            m = len(buf)
+            faces_evaluated += m
+            raw_bytes = b"".join(bytes(r["embedding_f16"]) for r in buf)
+            face_vecs = np.frombuffer(raw_bytes, dtype="<f2").reshape((m, EMBEDDING_DIM)).astype(np.float32)
+            face_vecs = _normalize_rows(face_vecs)
+
+            centroid_sims = face_vecs @ centroids.T
+            seed_sims = (face_vecs @ seed_vecs.T) if seed_vecs.shape[0] > 0 else None
+
+            scores = np.empty((m, num_people), dtype=np.float32)
+            for p_idx, (s_start, s_end) in enumerate(person_seed_slices):
+                n_seeds = s_end - s_start
+                if n_seeds == 0 or seed_sims is None:
+                    top3 = centroid_sims[:, p_idx]
+                elif n_seeds < 3:
+                    top3 = seed_sims[:, s_start:s_end].max(axis=1)
+                else:
+                    top3 = np.partition(seed_sims[:, s_start:s_end], -3, axis=1)[:, -3:].mean(axis=1)
+                scores[:, p_idx] = 0.5 * centroid_sims[:, p_idx] + 0.5 * top3
+
+            _emit_chunk_matches(buf, scores)
+
+        _run_all_queries(_flush_numpy)
+        return {"faces_evaluated": faces_evaluated, "matched_faces": matched_faces}
+
+    # Frozen .app path (no numpy in bundle): delegate vectorized scoring to face-python subprocess,
+    # falling back to pure Python if no face-python interpreter is available.
+    centroid_blobs: list[bytes] = []
+    for r in people_rows:
+        raw_c = bytes(r["centroid_f16"])
+        if len(raw_c) != EMBEDDING_BYTES:
+            raise ValueError(f"Expected {EMBEDDING_DIM} float16 values, got {len(raw_c) // 2}")
+        centroid_blobs.append(raw_c)
+
+    seed_blobs_by_person: list[list[bytes]] = [[] for _ in person_uuids]
+    for sr in seed_rows:
+        pidx = uuid_to_idx.get(str(sr["person_uuid"]))
+        if pidx is not None:
+            raw_s = bytes(sr["embedding_f16"])
+            if len(raw_s) != EMBEDDING_BYTES:
+                raise ValueError(f"Expected {EMBEDDING_DIM} float16 values, got {len(raw_s) // 2}")
+            seed_blobs_by_person[pidx].append(raw_s)
+
+    py_bin = find_face_python()
+    adapter_script = _face_adapter_script()
+    if py_bin and adapter_script.is_file():
+        all_seed_blobs: list[bytes] = []
+        person_seed_slices = []
+        offset = 0
+        for blist in seed_blobs_by_person:
+            all_seed_blobs.extend(blist)
+            person_seed_slices.append((offset, offset + len(blist)))
+            offset += len(blist)
+
+        proc = subprocess.Popen(
+            [py_bin, str(adapter_script), "--score-f16"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            header = struct.pack("<III", num_people, offset, EMBEDDING_DIM)
+            slices_bytes = b"".join(struct.pack("<II", s_start, s_end) for s_start, s_end in person_seed_slices)
+            proc.stdin.write(header)
+            proc.stdin.write(b"".join(centroid_blobs))
+            if all_seed_blobs:
+                proc.stdin.write(b"".join(all_seed_blobs))
+            proc.stdin.write(slices_bytes)
+            proc.stdin.flush()
+
+            def _flush_subprocess(buf: list[sqlite3.Row]) -> None:
+                nonlocal faces_evaluated
+                if not buf:
+                    return
+                m = len(buf)
+                faces_evaluated += m
+                raw_bytes = b"".join(bytes(r["embedding_f16"]) for r in buf)
+                proc.stdin.write(struct.pack("<I", m))  # type: ignore[union-attr]
+                proc.stdin.write(raw_bytes)  # type: ignore[union-attr]
+                proc.stdin.flush()  # type: ignore[union-attr]
+                raw_scores = _read_exact_stream(proc.stdout, m * num_people * 4)
+                scores_arr = array.array("f")
+                scores_arr.frombytes(raw_scores)
+                if sys.byteorder != "little":
+                    scores_arr.byteswap()
+                score_rows = [scores_arr[i * num_people : (i + 1) * num_people] for i in range(m)]
+                _emit_chunk_matches(buf, score_rows)
+
+            _run_all_queries(_flush_subprocess)
+        finally:
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.write(struct.pack("<I", 0))
+                        proc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        pass
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.stdout is not None and not proc.stdout.closed:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None and not proc.stderr.closed:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                _terminate_adapter_proc(proc)
+        return {"faces_evaluated": faces_evaluated, "matched_faces": matched_faces}
+
+    # Pure-Python fallback when neither numpy nor find_face_python() is available.
+    py_centroids = [decode_embedding_f16(b) for b in centroid_blobs]
+    py_seeds = [[decode_embedding_f16(b) for b in blist] for blist in seed_blobs_by_person]
+
+    def _flush_python(buf: list[sqlite3.Row]) -> None:
+        nonlocal faces_evaluated
+        if not buf:
+            return
+        faces_evaluated += len(buf)
+        face_blobs = [bytes(r["embedding_f16"]) for r in buf]
+        score_rows = _score_chunk_pure_python(face_blobs, py_centroids, py_seeds)
+        _emit_chunk_matches(buf, score_rows)
+
+    _run_all_queries(_flush_python)
     return {"faces_evaluated": faces_evaluated, "matched_faces": matched_faces}
 
 
@@ -584,13 +843,17 @@ def rematch_all_faces(
     return stats
 
 
-def _coerce_seed_record(seed: Any) -> tuple[np.ndarray, float, str]:
+def _coerce_seed_record(seed: Any) -> tuple[Any, float, str]:
     if isinstance(seed, dict):
         if "embedding" in seed and seed["embedding"] is not None:
-            vec = np.asarray(seed["embedding"], dtype=np.float32).reshape(-1)
-            norm = float(np.linalg.norm(vec))
-            if norm > 0.0:
-                vec = vec / norm
+            if np is not None:
+                vec: Any = np.asarray(seed["embedding"], dtype=np.float32).reshape(-1)
+                norm = float(np.linalg.norm(vec))
+                if norm > 0.0:
+                    vec = vec / norm
+            else:
+                raw_v = seed["embedding"].tolist() if hasattr(seed["embedding"], "tolist") else seed["embedding"]
+                vec = _normalize_vec_list(raw_v)
         elif "emb_f16_b64" in seed and seed["emb_f16_b64"]:
             vec = decode_embedding_f16(base64.b64decode(str(seed["emb_f16_b64"])))
         elif "embedding_f16" in seed and seed["embedding_f16"]:
@@ -601,10 +864,14 @@ def _coerce_seed_record(seed: Any) -> tuple[np.ndarray, float, str]:
         source_kind = str(seed.get("source_kind") or "asset_crop")
         return vec, quality, source_kind
 
-    vec = np.asarray(seed, dtype=np.float32).reshape(-1)
-    norm = float(np.linalg.norm(vec))
-    if norm > 0.0:
-        vec = vec / norm
+    if np is not None:
+        vec = np.asarray(seed, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            vec = vec / norm
+    else:
+        raw_v = seed.tolist() if hasattr(seed, "tolist") else seed
+        vec = _normalize_vec_list(raw_v)
     return vec, 0.0, "asset_crop"
 
 
@@ -635,11 +902,14 @@ def replace_photos_people_and_rematch(
         raw_seeds = list(rec.get("seeds") or [])
         if raw_seeds:
             coerced = [_coerce_seed_record(s) for s in raw_seeds]
-            embs = np.vstack([c[0] for c in coerced]).astype(np.float32)
+            if np is not None:
+                embs: Any = np.vstack([c[0] for c in coerced]).astype(np.float32)
+            else:
+                embs = [c[0] for c in coerced]
             kept_idx = filter_seed_outlier_indices(embs, min_median_sim=min_median_sim)
             if not kept_idx:
                 continue
-            kept_embs = embs[kept_idx]
+            kept_embs = embs[kept_idx] if np is not None else [embs[i] for i in kept_idx]
             centroid_blob = encode_embedding_f16(compute_centroid(kept_embs))
             sample_count = len(kept_idx)
             for new_seed_idx, orig_idx in enumerate(kept_idx):
@@ -649,7 +919,8 @@ def replace_photos_people_and_rematch(
                 )
         elif rec.get("centroid") is not None or rec.get("centroid_f16") is not None:
             if rec.get("centroid") is not None:
-                centroid_blob = encode_embedding_f16(np.asarray(rec["centroid"], dtype=np.float32))
+                c_val = np.asarray(rec["centroid"], dtype=np.float32) if np is not None else rec["centroid"]
+                centroid_blob = encode_embedding_f16(c_val)
             else:
                 centroid_blob = encode_embedding_f16(decode_embedding_f16(rec["centroid_f16"]))
             sample_count = int(rec.get("sample_count") or 0)
