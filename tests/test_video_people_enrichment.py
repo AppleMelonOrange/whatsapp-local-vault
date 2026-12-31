@@ -358,12 +358,18 @@ class TestVideoPeopleVlmAndContextualSteps4And5(unittest.TestCase):
                 econn.close()
 
     def test_video_prompts_and_frame_targeted_som_drawing(self) -> None:
+        import inspect
+
+        self.assertEqual(mlx_vlm_adapter.DEFAULT_VIDEO_MAX_SIDE, 512)
+        sig = inspect.signature(mlx_vlm_adapter.extract_video_keyframes)
+        self.assertEqual(sig.parameters["max_side"].default, 512)
         self.assertEqual(mlx_vlm_adapter.build_video_prompts(None), mlx_vlm_adapter.VIDEO_PROMPTS)
         solo_p = mlx_vlm_adapter.build_video_prompts(
             [{"tag": "P1", "face_idx": 0, "x": 0.4, "y": 0.3, "w": 0.2, "h": 0.2}],
             total_faces=1,
         )
         self.assertIn("[P1]", solo_p["describe"])
+        self.assertIn("Always refer to them as [P1]", solo_p["describe"])
         self.assertIn("never invent real names", solo_p["action"])
 
         multi_p = mlx_vlm_adapter.build_video_prompts(
@@ -373,8 +379,15 @@ class TestVideoPeopleVlmAndContextualSteps4And5(unittest.TestCase):
             ],
             total_faces=2,
         )
-        self.assertIn("same tag always refers to the same person", multi_p["describe"])
+        self.assertIn("Labeled people in this video: [P1] (left), [P2] (right)", multi_p["describe"])
+        self.assertIn("using only [P1], [P2]", multi_p["describe"])
+        self.assertIn("using only [P1], [P2]", multi_p["action"])
+        self.assertIn("Do not mention boxes, borders, colors, or labels.", multi_p["describe"])
         self.assertIn("[P2]", multi_p["action"])
+
+        # Verify CLI exposes --video-max-side defaulting to 512.
+        adapter_src = Path(mlx_vlm_adapter.__file__).read_text(encoding="utf-8")
+        self.assertIn('parser.add_argument("--video-max-side", type=int, default=DEFAULT_VIDEO_MAX_SIDE)', adapter_src)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

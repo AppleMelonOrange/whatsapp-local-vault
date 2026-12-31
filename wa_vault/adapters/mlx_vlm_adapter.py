@@ -39,6 +39,8 @@ except ImportError:
 
 _probe_video_duration = probe_video_duration
 
+DEFAULT_VIDEO_MAX_SIDE = 512
+
 IMAGE_PROMPTS: dict[str, str] = {
     "describe": (
         "Describe what is visible in this image in 1-2 concise factual sentences: "
@@ -194,8 +196,8 @@ def build_video_prompts(
                 f"These evenly spaced keyframes come from a single video clip featuring [{tag}]. "
                 f"Always refer to them as [{tag}] instead of generic terms like 'a person', "
                 "'a man', 'a woman', or 'a child', and never invent real names. "
-                "Describe the setting, what [{tag}] is doing, and key objects in 1-2 concise factual sentences."
-            ).replace("[{tag}]", f"[{tag}]"),
+                f"Describe the setting, what [{tag}] is doing, and key objects in 1-2 concise factual sentences."
+            ),
             "action": (
                 f"These evenly spaced keyframes show a sequence from a single video clip featuring [{tag}]. "
                 f"Always refer to them as [{tag}] instead of generic terms like 'a person', "
@@ -203,22 +205,19 @@ def build_video_prompts(
                 f"In 1-2 concise sentences, describe what [{tag}] does or what changes across the frames."
             ),
         }
-    tags = ", ".join(f"[{f.get('tag') or f'P{i + 1}'}]" for i, f in enumerate(faces))
+    hints = ", ".join(f"[{f.get('tag') or f'P{i + 1}'}] ({_pos_label(f)})" for i, f in enumerate(faces))
+    only_tags = ", ".join(f"[{f.get('tag') or f'P{i + 1}'}]" for i, f in enumerate(faces))
     return {
         "describe": (
-            f"These evenly spaced keyframes come from a single video clip. Colored boxes with tags {tags} "
-            "mark specific people across frames (the same tag always refers to the same person). "
-            "Refer to each tagged person by their exact bracketed tag (e.g. [P1]) instead of generic terms "
-            "like 'a person', 'a man', or 'a woman', refer to any untagged people generically, and never invent "
-            "real names. Describe the setting, subjects, and visual scene in 1-2 concise factual sentences. "
+            f"Labeled people in this video: {hints}. Each label sits on that person's face across the keyframes. "
+            f"Describe what is visible across this video in 1-2 concise factual sentences, referring to each "
+            f"labeled person using only {only_tags} (refer to any unlabeled people generically). "
             "Do not mention boxes, borders, colors, or labels."
         ),
         "action": (
-            f"These evenly spaced keyframes show a sequence from a single video clip. Colored boxes with tags {tags} "
-            "mark specific people across frames (the same tag always refers to the same person). "
-            "Refer to each tagged person by their exact bracketed tag (e.g. [P1]) instead of generic terms "
-            "like 'a person', 'a man', or 'a woman', refer to any untagged people generically, and never invent "
-            "real names. In 1-2 concise sentences, describe what happens or changes across the frames. "
+            f"Labeled people in this video: {hints}. Each label sits on that person's face across the keyframes. "
+            f"In 1-2 concise sentences, describe what happens or what each labeled person is doing across the frames "
+            f"using only {only_tags} (refer to any unlabeled people generically). "
             "Do not mention boxes, borders, colors, or labels."
         ),
     }
@@ -260,7 +259,7 @@ def extract_video_keyframes(
     src_path: str | Path,
     tmp_dir: str | Path,
     num_frames: int = DEFAULT_VIDEO_KEYFRAMES,
-    max_side: int = 1024,
+    max_side: int = DEFAULT_VIDEO_MAX_SIDE,
     *,
     faces: list[dict[str, Any]] | None = None,
     total_faces: int = 0,
@@ -326,6 +325,7 @@ def main() -> None:
     parser.add_argument("--engine-id", default="qwen2.5-vl-3b-1024")
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--max-side", type=int, default=1024)
+    parser.add_argument("--video-max-side", type=int, default=DEFAULT_VIDEO_MAX_SIDE)
     parser.add_argument("--video-frames", type=int, default=4)
     parser.add_argument("--max-tokens", type=int, default=180)
     args = parser.parse_args()
@@ -371,16 +371,21 @@ def main() -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             try:
                 if is_video:
+                    video_max_side = (
+                        min(args.max_side, args.video_max_side)
+                        if (args.max_side > 0 and args.video_max_side > 0)
+                        else (args.video_max_side or args.max_side)
+                    )
                     images, duration_s = extract_video_keyframes(
                         path,
                         tmp_dir,
                         num_frames=int(req.get("num_frames") or args.video_frames),
-                        max_side=args.max_side,
+                        max_side=video_max_side,
                         faces=req_faces,
                         total_faces=total_faces,
                     )
                     base_data: dict[str, Any] = {
-                        "max_side": args.max_side,
+                        "max_side": video_max_side,
                         "frames": len(images),
                         "duration_s": duration_s,
                     }
