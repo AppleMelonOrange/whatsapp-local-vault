@@ -702,12 +702,75 @@ def _make_handler(app: VaultApp):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 30
+        _MAX_DRAIN_BYTES = 64 * 1024
 
         def handle_one_request(self) -> None:
+            self._body_consumed = False
             try:
                 super().handle_one_request()
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
+
+        def _force_close(self) -> None:
+            self.close_connection = True
+            has_conn = any(
+                line.lower().startswith(b"connection:")
+                for line in getattr(self, "_headers_buffer", ())
+            )
+            if not has_conn:
+                self.send_header("Connection", "close")
+
+        def _read_request_body(self) -> bytes:
+            if getattr(self, "_body_consumed", False):
+                return b""
+            headers = getattr(self, "headers", None)
+            raw_len = headers.get("Content-Length") if headers is not None else None
+            length = int(raw_len or "0")
+            if length <= 0:
+                self._body_consumed = True
+                return b""
+            body = self.rfile.read(length)
+            self._body_consumed = True
+            if len(body) < length:
+                self.close_connection = True
+            return body
+
+        def _drain_unconsumed_body(self) -> None:
+            # Structural HTTP/1.1 keep-alive framing: consume or close unread request bodies
+            # before emitting any response so leftover bytes cannot corrupt the next request.
+            if getattr(self, "_body_consumed", False):
+                return
+            self._body_consumed = True
+            headers = getattr(self, "headers", None)
+            if headers is None:
+                return
+            if headers.get("Transfer-Encoding"):
+                self._force_close()
+                return
+            raw_len = headers.get("Content-Length")
+            if not raw_len:
+                return
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._force_close()
+                return
+            if length < 0 or length > self._MAX_DRAIN_BYTES:
+                self._force_close()
+                return
+            if length == 0:
+                return
+            try:
+                drained = self.rfile.read(length)
+            except OSError:
+                self._force_close()
+                return
+            if len(drained) < length:
+                self._force_close()
+
+        def end_headers(self) -> None:
+            self._drain_unconsumed_body()
+            super().end_headers()
 
         def log_message(self, format: str, *args) -> None:
             # Never log request bodies (passwords) or noisy static polling.
@@ -723,10 +786,9 @@ def _make_handler(app: VaultApp):
             self.wfile.write(raw)
 
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0:
+            body = self._read_request_body()
+            if not body:
                 return {}
-            body = self.rfile.read(length)
             return json.loads(body.decode("utf-8"))
 
         def _serve_file_with_range(

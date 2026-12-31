@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import os
@@ -951,6 +952,107 @@ class TestFaceSlice2HttpApiAndUi(unittest.TestCase):
             ppl2 = list_synced_people(vault_dir)
             self.assertEqual([p["person_uuid"] for p in ppl2], ["uuid-p1"])
             self.assertEqual(ppl2[0]["display_name"], "Li Ming Merged")
+
+    def test_http11_keepalive_drains_unconsumed_post_bodies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir, _ = _make_vault_with_faces(root)
+            adapter_script = _write_fake_onnx_adapter(root / "fake_adapter.py")
+            settings = AppSettings(root / "settings.json")
+            srv = create_server(
+                vault_dir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root / "locations.json",
+                settings=settings,
+                overlay_dir=root / "overlay",
+                start_auto_enrich=False,
+            )
+            mgr = srv.vault_app.get_face_sync_manager(vault_dir)  # type: ignore[attr-defined]
+            assert mgr is not None
+            mgr._adapter_cmd = [sys.executable, str(adapter_script)]
+
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    # 1. POST /api/faces/scan with "{}" then immediate GET /api/faces/status
+                    conn.request(
+                        "POST",
+                        "/api/faces/scan",
+                        body="{}",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    r1 = conn.getresponse()
+                    r1.read()
+                    self.assertIn(r1.status, (202, 409))
+
+                    conn.request("GET", "/api/faces/status")
+                    r2 = conn.getresponse()
+                    b2 = r2.read()
+                    self.assertEqual(r2.status, 200)
+                    self.assertIsInstance(json.loads(b2.decode("utf-8")), dict)
+
+                    # 2. POST /api/faces/sync-photos with "{}" then immediate GET /api/faces/status
+                    conn.request(
+                        "POST",
+                        "/api/faces/sync-photos",
+                        body="{}",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    r3 = conn.getresponse()
+                    r3.read()
+                    self.assertIn(r3.status, (202, 409))
+
+                    conn.request("GET", "/api/faces/status")
+                    r4 = conn.getresponse()
+                    b4 = r4.read()
+                    self.assertEqual(r4.status, 200)
+                    self.assertIsInstance(json.loads(b4.decode("utf-8")), dict)
+
+                    # 3. POST /api/nonexistent with body then immediate GET /api/faces/status
+                    conn.request(
+                        "POST",
+                        "/api/nonexistent",
+                        body='{"k":1}',
+                        headers={"Content-Type": "application/json"},
+                    )
+                    r5 = conn.getresponse()
+                    r5.read()
+                    self.assertEqual(r5.status, 404)
+
+                    conn.request("GET", "/api/faces/status")
+                    r6 = conn.getresponse()
+                    b6 = r6.read()
+                    self.assertEqual(r6.status, 200)
+                    self.assertIsInstance(json.loads(b6.decode("utf-8")), dict)
+                finally:
+                    conn.close()
+
+                # 4. Oversized (>64 KiB) unconsumed POST body forces Connection: close
+                big_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    big_conn.request(
+                        "POST",
+                        "/api/nonexistent",
+                        body="x" * 70000,
+                        headers={"Content-Type": "text/plain"},
+                    )
+                    r_big = big_conn.getresponse()
+                    r_big.read()
+                    self.assertEqual(r_big.status, 404)
+                    self.assertEqual((r_big.getheader("Connection") or "").lower(), "close")
+                finally:
+                    big_conn.close()
+            finally:
+                srv.vault_app.cancel_all()  # type: ignore[attr-defined]
+                if mgr._worker is not None:
+                    mgr._worker.join(timeout=5)
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":
