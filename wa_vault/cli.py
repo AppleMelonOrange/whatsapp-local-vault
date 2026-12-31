@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from wa_vault.crypto import discover_local_backups
@@ -73,10 +74,21 @@ def cmd_init(args: argparse.Namespace) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
-    registry_path = (
-        Path(args.registry).expanduser().resolve() if args.registry else default_registry_path()
-    )
     vault_dir = Path(args.vault).expanduser().resolve() if args.vault else None
+    if args.no_register:
+        registry_path: Path | None = None
+    elif args.registry:
+        registry_path = Path(args.registry).expanduser().resolve()
+    elif (
+        vault_dir is not None
+        and not args.register
+        and not os.environ.get("WA_VAULT_REGISTRY", "").strip()
+    ):
+        # Structural default: ad-hoc --vault serves (e.g. previews) stay ephemeral
+        # so they never pollute the user's persistent locations.json registry.
+        registry_path = None
+    else:
+        registry_path = default_registry_path()
     overlay_dir = Path(args.overlay_dir).expanduser().resolve() if args.overlay_dir else None
     serve(
         vault_dir,
@@ -89,9 +101,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
 
 def cmd_desktop(args: argparse.Namespace) -> None:
-    registry_path = (
-        Path(args.registry).expanduser().resolve() if args.registry else default_registry_path()
-    )
+    if getattr(args, "no_register", False):
+        registry_path: Path | None = None
+    elif args.registry:
+        registry_path = Path(args.registry).expanduser().resolve()
+    else:
+        registry_path = default_registry_path()
     settings_path = (
         Path(args.settings).expanduser().resolve() if args.settings else default_settings_path()
     )
@@ -295,6 +310,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv = sub.add_parser("serve", help="Run the local Safari web app.")
     p_srv.add_argument("--vault", required=False, default=None, help="Vault directory.")
     p_srv.add_argument("--registry", default=None, help="Path to locations registry JSON.")
+    p_srv.add_argument(
+        "--register",
+        action="store_true",
+        help="Persist --vault into the default locations registry (off by default).",
+    )
+    p_srv.add_argument(
+        "--no-register",
+        action="store_true",
+        help="Force an ephemeral in-memory registry (never reads or writes locations.json).",
+    )
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1).")
     p_srv.add_argument("--port", type=int, default=8765, help="Port (default 8765).")
     p_srv.add_argument("--overlay-dir", default=None, help="Optional live Desktop overlay directory override.")
@@ -303,6 +328,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_desk = sub.add_parser("desktop", help="Run the macOS menu-bar desktop app.")
     p_desk.add_argument("--vault", required=False, default=None, help="Vault directory.")
     p_desk.add_argument("--registry", default=None, help="Path to locations registry JSON.")
+    p_desk.add_argument(
+        "--no-register",
+        action="store_true",
+        help="Force an ephemeral in-memory registry (never reads or writes locations.json).",
+    )
     p_desk.add_argument("--settings", default=None, help="Path to desktop settings JSON.")
     p_desk.add_argument("--port", type=int, default=None, help="Override HTTP port.")
     p_desk.add_argument("--no-browser", action="store_true", help="Do not open browser on launch.")

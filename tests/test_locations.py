@@ -700,6 +700,49 @@ class TestLocations(unittest.TestCase):
             finally:
                 self._stop_server(server)
 
+    def test_cmd_serve_keeps_vault_launches_ephemeral_by_default(self) -> None:
+        from unittest import mock
+        from wa_vault import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_reg = root / "default_locations.json"
+            custom_reg = root / "custom_locations.json"
+            preview = root / "preview_vault"
+            preview.mkdir()
+            parser = cli.build_parser()
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("WA_VAULT_REGISTRY", None)
+                with (
+                    mock.patch.object(cli, "default_registry_path", return_value=default_reg),
+                    mock.patch.object(cli, "serve") as mock_serve,
+                ):
+                    cli.cmd_serve(parser.parse_args(["serve", "--vault", str(preview)]))
+                    self.assertIsNone(mock_serve.call_args.kwargs["registry_path"])
+                    self.assertFalse(default_reg.exists())
+
+                    cli.cmd_serve(parser.parse_args(["serve", "--vault", str(preview), "--register"]))
+                    self.assertEqual(mock_serve.call_args.kwargs["registry_path"], default_reg)
+
+                    cli.cmd_serve(parser.parse_args(["serve"]))
+                    self.assertEqual(mock_serve.call_args.kwargs["registry_path"], default_reg)
+
+                    cli.cmd_serve(
+                        parser.parse_args(
+                            ["serve", "--registry", str(custom_reg), "--no-register"]
+                        )
+                    )
+                    self.assertIsNone(mock_serve.call_args.kwargs["registry_path"])
+
+                    cli.cmd_serve(
+                        parser.parse_args(["serve", "--vault", str(preview), "--registry", str(custom_reg)])
+                    )
+                    self.assertEqual(
+                        mock_serve.call_args.kwargs["registry_path"],
+                        custom_reg.resolve(),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
