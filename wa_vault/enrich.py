@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -109,6 +109,203 @@ THREAD_TASKS_BY_ENGINE: dict[str, tuple[str, ...]] = {
     THREAD_ENGINE_ID: THREAD_TASKS,
 }
 _MEDIA_CONTEXT_TASKS: tuple[str, ...] = ("ocr", "transcript", "describe", "action")
+
+# Structural SSOT face-token constants. Keep in sync with face_sync.DEFAULT_FACE_ENGINE
+# without importing face_sync at module level (face_sync imports enrich).
+FACE_TOKEN_ENGINE = "arcface-r50-v1"
+MAX_VLM_FACES = 6
+MIN_VLM_FACE_SIZE = 0.035
+_FACE_TOKEN_RE = re.compile(r"\[\[face:(\d+)\]\]")
+_VLM_TAG_RE = re.compile(r"\[P(\d+)\]|\(P(\d+)\)|\bPerson\s+(\d+)\b|\bP(\d+)\b")
+
+
+def _has_face_tables(enrich_conn: sqlite3.Connection | None) -> bool:
+    if enrich_conn is None:
+        return False
+    rows = enrich_conn.execute(
+        """
+        SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name IN ('media_faces', 'media_face_matches', 'photos_people')
+        """
+    ).fetchall()
+    return len(rows) == 3
+
+
+def load_face_names_by_sha(
+    enrich_conn: sqlite3.Connection | None,
+    shas: Sequence[str],
+    *,
+    engine: str = FACE_TOKEN_ENGINE,
+) -> dict[str, dict[int, str]]:
+    """Load live {sha256: {face_idx: display_name}} from photos_people via media_face_matches."""
+    uniq = sorted({str(s).strip() for s in shas if s and str(s).strip()})
+    if not uniq or not _has_face_tables(enrich_conn):
+        return {}
+    assert enrich_conn is not None
+    out: dict[str, dict[int, str]] = {}
+    for start in range(0, len(uniq), 500):
+        chunk = uniq[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = enrich_conn.execute(
+            f"""
+            SELECT m.sha256, m.face_idx, p.display_name
+            FROM media_face_matches m
+            JOIN photos_people p ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+            WHERE m.engine = ? AND m.sha256 IN ({placeholders})
+            """,
+            (engine, *chunk),
+        ).fetchall()
+        for r in rows:
+            name = str(r["display_name"] or "").strip()
+            if name:
+                out.setdefault(str(r["sha256"]), {})[int(r["face_idx"])] = name
+    return out
+
+
+def resolve_face_tokens_in_text(
+    text: str,
+    face_names: Mapping[int, str],
+    *,
+    fallback: str = "someone",
+) -> str:
+    """Resolve [[face:<idx>]] tokens to live display names (or fallback if unmatched)."""
+    if not text or "[[face:" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        name = str(face_names.get(idx) or "").strip()
+        if name:
+            return name
+        prefix = text[: match.start()].rstrip()
+        if not prefix or prefix[-1] in ".!?\n:":
+            return fallback[:1].upper() + fallback[1:] if fallback else ""
+        return fallback
+
+    return _FACE_TOKEN_RE.sub(_repl, text)
+
+
+def resolve_enrichment_entries(
+    grouped: dict[str, dict[str, list[dict[str, Any]]]],
+    face_names_by_sha: Mapping[str, Mapping[int, str]],
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Resolve [[face:<idx>]] tokens in place across grouped enrichment entries."""
+    for sha, task_map in grouped.items():
+        face_names = face_names_by_sha.get(sha, {})
+        for entries in task_map.values():
+            for entry in entries:
+                raw_text = entry.get("text")
+                if isinstance(raw_text, str) and "[[face:" in raw_text:
+                    entry["text"] = resolve_face_tokens_in_text(raw_text, face_names)
+    return grouped
+
+
+def select_vlm_faces_by_sha(
+    enrich_conn: sqlite3.Connection | None,
+    shas: Sequence[str],
+    *,
+    engine: str = FACE_TOKEN_ENGINE,
+    max_faces: int = MAX_VLM_FACES,
+    min_size: float = MIN_VLM_FACE_SIZE,
+) -> dict[str, dict[str, Any]]:
+    """Select matched face bboxes for VLM tagging (no display_name/person_uuid returned)."""
+    uniq = sorted({str(s).strip() for s in shas if s and str(s).strip()})
+    if not uniq or not _has_face_tables(enrich_conn):
+        return {}
+    assert enrich_conn is not None
+    rows_by_sha: dict[str, list[sqlite3.Row]] = {}
+    for start in range(0, len(uniq), 500):
+        chunk = uniq[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = enrich_conn.execute(
+            f"""
+            SELECT f.sha256, f.face_idx, f.x, f.y, f.w, f.h, f.det_score,
+                   m.person_uuid, m.score, p.display_name
+            FROM media_faces f
+            LEFT JOIN media_face_matches m
+              ON m.sha256 = f.sha256 AND m.engine = f.engine AND m.face_idx = f.face_idx
+            LEFT JOIN photos_people p
+              ON p.person_uuid = m.person_uuid AND p.engine = f.engine
+            WHERE f.engine = ? AND f.sha256 IN ({placeholders})
+            ORDER BY f.sha256, f.face_idx
+            """,
+            (engine, *chunk),
+        ).fetchall()
+        for r in rows:
+            rows_by_sha.setdefault(str(r["sha256"]), []).append(r)
+
+    out: dict[str, dict[str, Any]] = {}
+    for sha, frows in rows_by_sha.items():
+        total_faces = len(frows)
+        matched = [
+            r
+            for r in frows
+            if r["person_uuid"] is not None and str(r["display_name"] or "").strip()
+        ]
+        if not matched:
+            continue
+        if total_faces == 1 and len(matched) == 1:
+            kept = matched
+        else:
+            kept = [r for r in matched if max(float(r["w"] or 0.0), float(r["h"] or 0.0)) >= min_size]
+        if not kept:
+            continue
+        if len(kept) > max_faces:
+            kept = sorted(
+                kept,
+                key=lambda r: (
+                    float(r["w"] or 0.0) * float(r["h"] or 0.0),
+                    float(r["score"] or 0.0),
+                    -int(r["face_idx"]),
+                ),
+                reverse=True,
+            )[:max_faces]
+        chosen = sorted(
+            kept,
+            key=lambda r: (
+                float(r["x"] or 0.0) + float(r["w"] or 0.0) / 2.0,
+                float(r["y"] or 0.0) + float(r["h"] or 0.0) / 2.0,
+                int(r["face_idx"]),
+            ),
+        )
+        out[sha] = {
+            "total_faces": total_faces,
+            "face_engine": engine,
+            "faces": [
+                {
+                    "tag": f"P{i + 1}",
+                    "face_idx": int(r["face_idx"]),
+                    "x": float(r["x"]),
+                    "y": float(r["y"]),
+                    "w": float(r["w"]),
+                    "h": float(r["h"]),
+                }
+                for i, r in enumerate(chosen)
+            ],
+            "face_indices": sorted(int(r["face_idx"]) for r in chosen),
+        }
+    return out
+
+
+def canonicalize_vlm_face_tags(text: str, faces: Sequence[Mapping[str, Any]]) -> str:
+    """Replace transient VLM tags ([P1], Person 1, P1) with canonical [[face:<face_idx>]] tokens."""
+    if not text or not faces:
+        return text
+    tag_num_to_face_idx: dict[str, int] = {}
+    for f in faces:
+        tag = str(f.get("tag") or "")
+        if tag.startswith("P") and tag[1:].isdigit():
+            tag_num_to_face_idx[tag[1:]] = int(f["face_idx"])
+    if not tag_num_to_face_idx:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        num = match.group(1) or match.group(2) or match.group(3) or match.group(4)
+        if num in tag_num_to_face_idx:
+            return f"[[face:{tag_num_to_face_idx[num]}]]"
+        return match.group(0)
+
+    return _VLM_TAG_RE.sub(_repl, text)
 _PAYMENT_PROOF_RE = re.compile(
     r"(receipt|invoice|fps|payme|transferred|paid|reimburs|payment\s+confirmed|order\s+confirmed|"
     r"收據|發票|過數|過咗數|轉數快|找數|夾錢|付款|入數|已付|單據|付了|畀咗錢)",
@@ -1934,9 +2131,13 @@ def _load_media_context_by_sha(
             ).fetchall()
         )
     grouped = group_enrichments_by_sha(rows)
+    face_names_by_sha = load_face_names_by_sha(enrich_conn, sorted_shas)
     out: dict[str, tuple[str, bool, str]] = {}
     labels_by_sha: dict[str, set[str]] = {}
-    for sha, task_map in grouped.items():
+    all_shas = sorted(set(grouped.keys()) | set(face_names_by_sha.keys()))
+    for sha in all_shas:
+        task_map = grouped.get(sha, {})
+        face_names = face_names_by_sha.get(sha, {})
         parts: list[str] = []
         has_ocr = False
         best_ocr_text = ""
@@ -1946,13 +2147,17 @@ def _load_media_context_by_sha(
             for entry in entries:
                 cand = str(entry.get("text") or "").strip()
                 if cand:
-                    best_text = cand
+                    best_text = resolve_face_tokens_in_text(cand, face_names)
                     break
             if best_text:
                 if t == "ocr":
                     has_ocr = True
                     best_ocr_text = best_text
                 parts.append(f"[{t}] {best_text}")
+        if face_names:
+            people_names = sorted({n for n in face_names.values() if n})
+            if people_names:
+                parts.append(f"[people] {', '.join(people_names)}")
         if parts:
             out[sha] = (" | ".join(parts), has_ocr, best_ocr_text)
         label_entries = task_map.get("labels") or []
@@ -2494,15 +2699,39 @@ def pending_blobs(
         return []
 
     done_by_sha: dict[str, set[str]] = {}
+    data_by_sha_task: dict[tuple[str, str], str | None] = {}
+    vlm_faces_map: dict[str, dict[str, Any]] = {}
+    is_vlm = engine in VLM_ENGINE_MODELS
     if has_enrich_db(vault_dir):
         econn = connect_enrich(vault_dir, readonly=True)
         try:
             placeholders = ",".join("?" for _ in tasks)
-            for r in econn.execute(
-                f"SELECT sha256, task FROM media_enrichments WHERE engine = ? AND task IN ({placeholders})",
-                (engine, *tasks),
-            ).fetchall():
-                done_by_sha.setdefault(str(r["sha256"]), set()).add(str(r["task"]))
+            if is_vlm:
+                query = (
+                    f"SELECT sha256, task, data_json FROM media_enrichments "
+                    f"WHERE engine = ? AND task IN ({placeholders})"
+                )
+            else:
+                query = (
+                    f"SELECT sha256, task FROM media_enrichments "
+                    f"WHERE engine = ? AND task IN ({placeholders})"
+                )
+            for r in econn.execute(query, (engine, *tasks)).fetchall():
+                sha_str = str(r["sha256"])
+                task_str = str(r["task"])
+                done_by_sha.setdefault(sha_str, set()).add(task_str)
+                if is_vlm:
+                    data_by_sha_task[(sha_str, task_str)] = r["data_json"]
+            if is_vlm:
+                complete_image_shas = [
+                    sha
+                    for sha, info in merged.items()
+                    if (min_ts is None or (info["latest_ts"] or 0.0) >= min_ts)
+                    and not str(info.get("mime") or "").lower().startswith("video/")
+                    and all(t in done_by_sha.get(sha, set()) for t in tasks)
+                ]
+                if complete_image_shas:
+                    vlm_faces_map = select_vlm_faces_by_sha(econn, complete_image_shas)
         finally:
             econn.close()
 
@@ -2511,7 +2740,28 @@ def pending_blobs(
     for sha, info in merged.items():
         if min_ts is not None and (info["latest_ts"] or 0.0) < min_ts:
             continue
-        missing = [t for t in tasks if t not in done_by_sha.get(sha, set())]
+        done_tasks = done_by_sha.get(sha, set())
+        missing = [t for t in tasks if t not in done_tasks]
+        if is_vlm and not missing and sha in vlm_faces_map:
+            finfo = vlm_faces_map[sha]
+            cur_engine = finfo["face_engine"]
+            cur_indices = set(finfo["face_indices"])
+            for t in tasks:
+                raw_data = data_by_sha_task.get((sha, t))
+                stored_indices: set[int] = set()
+                if raw_data:
+                    try:
+                        parsed = json.loads(raw_data)
+                    except (TypeError, json.JSONDecodeError):
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("face_engine") == cur_engine:
+                        raw_idxs = parsed.get("face_indices")
+                        if isinstance(raw_idxs, list):
+                            stored_indices = {
+                                int(x) for x in raw_idxs if isinstance(x, (int, float))
+                            }
+                if cur_indices - stored_indices:
+                    missing.append(t)
         if not missing:
             continue
         item = dict(info)
@@ -3234,11 +3484,44 @@ def run_enrich(
                     f"[{engine}] tasks={list(eff_tasks)} pending={len(todo)} skipped={skipped_count}"
                 )
 
+            vlm_faces_by_sha: dict[str, dict[str, Any]] = {}
+            if engine in VLM_ENGINE_MODELS and todo:
+                image_shas = [
+                    str(item["sha256"])
+                    for item in todo
+                    if not str(item.get("mime") or "").lower().startswith("video/")
+                ]
+                if image_shas:
+                    vlm_faces_by_sha = select_vlm_faces_by_sha(econn, image_shas)
+
             written = 0
             pending_commit = 0
 
             def _save(obj: dict[str, Any]) -> None:
                 nonlocal written, pending_commit
+                sha_key = str(obj.get("sha256") or "").strip()
+                if not obj.get("error") and sha_key in vlm_faces_by_sha:
+                    finfo = vlm_faces_by_sha[sha_key]
+                    obj = dict(obj)
+                    obj["text"] = canonicalize_vlm_face_tags(
+                        str(obj.get("text") or ""),
+                        finfo["faces"],
+                    )
+                    raw_data = obj.get("data_json")
+                    if isinstance(raw_data, str):
+                        try:
+                            data_obj = json.loads(raw_data)
+                        except (TypeError, json.JSONDecodeError):
+                            data_obj = {}
+                    elif isinstance(raw_data, dict):
+                        data_obj = dict(raw_data)
+                    else:
+                        data_obj = {}
+                    if not isinstance(data_obj, dict):
+                        data_obj = {}
+                    data_obj["face_engine"] = finfo["face_engine"]
+                    data_obj["face_indices"] = list(finfo["face_indices"])
+                    obj["data_json"] = data_obj
                 if upsert_enrichment(econn, obj):
                     written += 1
                     pending_commit += 1
@@ -3246,16 +3529,20 @@ def run_enrich(
                         econn.commit()
                         pending_commit = 0
 
-            reqs = [
-                {
+            reqs: list[dict[str, Any]] = []
+            for item in todo:
+                req: dict[str, Any] = {
                     "sha256": item["sha256"],
                     "path": item["path"],
                     "mime": item["mime"],
                     "tasks": item["tasks"],
                     "lang_hint": "auto",
                 }
-                for item in todo
-            ]
+                finfo = vlm_faces_by_sha.get(str(item["sha256"]))
+                if finfo is not None:
+                    req["faces"] = finfo["faces"]
+                    req["total_faces"] = finfo["total_faces"]
+                reqs.append(req)
             _, errs = _invoke_adapter(
                 runner, cmd, reqs, extra_env=extra_env, on_result=_save, should_stop=should_stop
             )

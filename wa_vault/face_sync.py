@@ -1617,6 +1617,135 @@ def find_shas_by_person_query(
         conn.close()
 
 
+def split_person_and_text_query(
+    vault_dir: Path,
+    raw_query: str,
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> tuple[list[set[str]], str]:
+    """Split a search query into matched person UUID slots and remaining text tokens."""
+    tokens = [t for t in str(raw_query or "").split() if t.strip()]
+    if not tokens:
+        return [], ""
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return [], " ".join(tokens)
+    try:
+        people_rows = conn.execute(
+            "SELECT person_uuid, display_name, full_name FROM photos_people WHERE engine = ?",
+            (engine,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not people_rows:
+        return [], " ".join(tokens)
+
+    phrase_map: dict[tuple[str, ...], set[str]] = {}
+    word_map: dict[str, set[str]] = {}
+    max_phrase_len = 1
+    for pr in people_rows:
+        uuid = str(pr["person_uuid"])
+        for raw_name in (pr["display_name"], pr["full_name"]):
+            parts = tuple(p.casefold() for p in str(raw_name or "").split() if p.strip())
+            if not parts:
+                continue
+            if len(parts) >= 2:
+                phrase_map.setdefault(parts, set()).add(uuid)
+                if len(parts) > max_phrase_len:
+                    max_phrase_len = len(parts)
+            for word in parts:
+                if len(word) >= 2:
+                    word_map.setdefault(word, set()).add(uuid)
+
+    lower_tokens = [t.casefold() for t in tokens]
+    person_slots: list[set[str]] = []
+    remaining: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        matched_len = 0
+        matched_uuids: set[str] | None = None
+        for plen in range(min(max_phrase_len, n - i), 1, -1):
+            cand = tuple(lower_tokens[i : i + plen])
+            if cand in phrase_map:
+                matched_len = plen
+                matched_uuids = set(phrase_map[cand])
+                break
+        if matched_uuids is None:
+            word = lower_tokens[i]
+            if word in word_map:
+                matched_len = 1
+                matched_uuids = set(word_map[word])
+        if matched_uuids is not None:
+            person_slots.append(matched_uuids)
+            i += matched_len
+        else:
+            remaining.append(tokens[i])
+            i += 1
+    return person_slots, " ".join(remaining)
+
+
+def get_slot_matched_shas(
+    vault_dir: Path,
+    person_slots: Sequence[set[str]],
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> dict[str, list[str]]:
+    """Intersect SHAs across person slots (OR within a slot, AND across slots)."""
+    clean_slots = [sorted({str(u) for u in slot if u}) for slot in person_slots if slot]
+    if not clean_slots:
+        return {}
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return {}
+    try:
+        common_shas: set[str] | None = None
+        for slot_uuids in clean_slots:
+            slot_shas: set[str] = set()
+            for idx in range(0, len(slot_uuids), 500):
+                chunk = slot_uuids[idx : idx + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT m.sha256
+                    FROM media_face_matches m
+                    JOIN photos_people p
+                        ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+                    WHERE m.engine = ? AND m.person_uuid IN ({placeholders})
+                    """,
+                    (engine, *chunk),
+                ).fetchall()
+                slot_shas.update(str(r["sha256"]) for r in rows)
+            if not slot_shas:
+                return {}
+            common_shas = slot_shas if common_shas is None else (common_shas & slot_shas)
+            if not common_shas:
+                return {}
+
+        sorted_shas = sorted(common_shas)
+        out: dict[str, set[str]] = {}
+        for idx in range(0, len(sorted_shas), 500):
+            chunk = sorted_shas[idx : idx + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT m.sha256, p.display_name
+                FROM media_face_matches m
+                JOIN photos_people p
+                    ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+                WHERE m.engine = ? AND m.sha256 IN ({placeholders})
+                """,
+                (engine, *chunk),
+            ).fetchall()
+            for r in rows:
+                dname = str(r["display_name"] or "").strip()
+                if dname:
+                    out.setdefault(str(r["sha256"]), set()).add(dname)
+        return {sha: sorted(names) for sha, names in out.items()}
+    finally:
+        conn.close()
+
+
 def _photos_extract_script_text() -> str:
     return _adapter_file("photos_seed_extract.sh").read_text(encoding="utf-8")
 

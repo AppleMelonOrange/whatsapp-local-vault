@@ -1530,7 +1530,13 @@ class LayeredVaultReader:
 
         if self.has_enrich and self.enrich_conn is not None:
             assert self.enrich_conn is not None
-            from wa_vault.enrich import DEFAULT_TASK_ORDER, THREAD_TASKS, preferred_engine_rank
+            from wa_vault.enrich import (
+                DEFAULT_TASK_ORDER,
+                THREAD_TASKS,
+                load_face_names_by_sha,
+                preferred_engine_rank,
+                resolve_face_tokens_in_text,
+            )
 
             task_rank = {t: idx for idx, t in enumerate(DEFAULT_TASK_ORDER)}
             hit_by_sha: dict[str, dict[str, Any]] = {}
@@ -1568,12 +1574,17 @@ class LayeredVaultReader:
 
             if hit_by_sha:
                 shas = list(hit_by_sha.keys())
+                hit_face_names = load_face_names_by_sha(self.enrich_conn, shas)
 
                 def _annotate_enrich(d: dict[str, Any]) -> None:
-                    meta = hit_by_sha.get(str(d.get("media_sha256") or ""), {})
+                    sha_key = str(d.get("media_sha256") or "")
+                    meta = hit_by_sha.get(sha_key, {})
                     d["match_source"] = meta.get("task")
                     d["match_engine"] = meta.get("engine")
-                    snip = meta.get("text") or ""
+                    snip = resolve_face_tokens_in_text(
+                        meta.get("text") or "",
+                        hit_face_names.get(sha_key, {}),
+                    )
                     d["match_snippet"] = snip[:220] + ("…" if len(snip) > 220 else "")
 
                 if self.has_main:
@@ -1665,7 +1676,175 @@ class LayeredVaultReader:
             t.strip('"').replace('""', '"') for t in str(fts_q or "").split()
         )
         if person_query.strip():
-            from wa_vault.face_sync import DEFAULT_FACE_ENGINE, find_shas_by_person_query
+            from wa_vault.face_sync import (
+                DEFAULT_FACE_ENGINE,
+                find_shas_by_person_query,
+                get_slot_matched_shas,
+                split_person_and_text_query,
+            )
+
+            person_slots, rem_text = split_person_and_text_query(self.vault_dir, person_query)
+            if person_slots and rem_text:
+                slot_shas = get_slot_matched_shas(self.vault_dir, person_slots)
+                if slot_shas:
+                    slot_sha_list = sorted(slot_shas.keys())
+                    rem_tokens = [t.strip() for t in rem_text.split() if t.strip()]
+                    rem_fts_q = " ".join('"' + t.replace('"', '""') + '"' for t in rem_tokens)
+                    if rem_fts_q and self.has_enrich and self.enrich_conn is not None:
+                        from wa_vault.enrich import (
+                            DEFAULT_TASK_ORDER,
+                            load_face_names_by_sha,
+                            preferred_engine_rank,
+                            resolve_face_tokens_in_text,
+                        )
+
+                        combo_task_rank = {t: idx for idx, t in enumerate(DEFAULT_TASK_ORDER)}
+                        combo_by_sha: dict[str, dict[str, Any]] = {}
+                        try:
+                            for idx in range(0, len(slot_sha_list), 500):
+                                chunk = slot_sha_list[idx : idx + 500]
+                                placeholders = ",".join("?" for _ in chunk)
+                                for er in self.enrich_conn.execute(
+                                    f"""
+                                    SELECT e.sha256, e.task, e.engine, e.text
+                                    FROM media_enrichments_fts f
+                                    JOIN media_enrichments e ON e.rowid = f.rowid
+                                    WHERE media_enrichments_fts MATCH ?
+                                      AND e.sha256 IN ({placeholders})
+                                    LIMIT ?
+                                    """,
+                                    (rem_fts_q, *chunk, max(limit * 10, 200)),
+                                ).fetchall():
+                                    sha = str(er["sha256"])
+                                    task = str(er["task"])
+                                    engine = str(er["engine"])
+                                    eng_idx, _ = preferred_engine_rank(task, engine)
+                                    rank = (
+                                        combo_task_rank.get(task, len(DEFAULT_TASK_ORDER)),
+                                        eng_idx,
+                                        task,
+                                        engine,
+                                    )
+                                    existing = combo_by_sha.get(sha)
+                                    if existing is None or rank < existing["_rank"]:
+                                        combo_by_sha[sha] = {
+                                            "_rank": rank,
+                                            "task": task,
+                                            "engine": engine,
+                                            "text": str(er["text"] or ""),
+                                        }
+                        except sqlite3.OperationalError:
+                            combo_by_sha = {}
+
+                        if combo_by_sha:
+                            combo_shas = sorted(combo_by_sha.keys())
+                            combo_face_names = load_face_names_by_sha(self.enrich_conn, combo_shas)
+
+                            def _annotate_combo_enrich(d: dict[str, Any]) -> None:
+                                sha_key = str(d.get("media_sha256") or "")
+                                meta = combo_by_sha.get(sha_key, {})
+                                d["match_source"] = meta.get("task")
+                                d["match_engine"] = meta.get("engine")
+                                snip = resolve_face_tokens_in_text(
+                                    meta.get("text") or "",
+                                    combo_face_names.get(sha_key, {}),
+                                )
+                                d["match_snippet"] = snip[:220] + ("…" if len(snip) > 220 else "")
+
+                            if self.has_main:
+                                assert self.main_conn is not None
+                                _append_sha_hits(
+                                    self.main_conn,
+                                    combo_shas,
+                                    negate=False,
+                                    annotate_fn=_annotate_combo_enrich,
+                                )
+                            if self.has_live:
+                                assert self.overlay_conn is not None
+                                _append_sha_hits(
+                                    self.overlay_conn,
+                                    combo_shas,
+                                    negate=True,
+                                    annotate_fn=_annotate_combo_enrich,
+                                )
+
+                    if rem_fts_q:
+                        def _append_combo_msgs(conn: sqlite3.Connection, *, negate: bool) -> None:
+                            id_expr = "-m.id AS id" if negate else "m.id AS id"
+                            for idx in range(0, len(slot_sha_list), 500):
+                                chunk = slot_sha_list[idx : idx + 500]
+                                placeholders = ",".join("?" for _ in chunk)
+                                for r in conn.execute(
+                                    f"""
+                                    SELECT
+                                        {id_expr},
+                                        m.chat_jid,
+                                        c.display_name AS chat_name,
+                                        c.chat_type AS chat_type,
+                                        m.stanza_id,
+                                        m.sent_ts,
+                                        m.sender_jid,
+                                        m.sender_name,
+                                        m.is_from_me,
+                                        m.text,
+                                        m.caption,
+                                        m.media_filename,
+                                        m.media_sha256
+                                    FROM messages_fts f
+                                    JOIN messages m ON m.id = f.rowid
+                                    JOIN chats c ON c.chat_jid = m.chat_jid
+                                    WHERE messages_fts MATCH ?
+                                      AND m.media_sha256 IN ({placeholders})
+                                      AND {vis_m}
+                                    ORDER BY m.sent_ts DESC
+                                    LIMIT ?
+                                    """,
+                                    (rem_fts_q, *chunk, limit),
+                                ).fetchall():
+                                    d = dict(r)
+                                    key = (str(d["chat_jid"]), str(d["stanza_id"]))
+                                    if key in seen:
+                                        continue
+                                    seen.add(key)
+                                    names = slot_shas.get(str(d.get("media_sha256") or ""), [])
+                                    d["match_source"] = "faces"
+                                    d["match_engine"] = DEFAULT_FACE_ENGINE
+                                    d["match_snippet"] = "Person: " + ", ".join(names)
+                                    results.append(d)
+
+                        if self.has_main:
+                            assert self.main_conn is not None
+                            _append_combo_msgs(self.main_conn, negate=False)
+                        if self.has_live:
+                            assert self.overlay_conn is not None
+                            _append_combo_msgs(self.overlay_conn, negate=True)
+            elif len(person_slots) >= 2 and not rem_text:
+                slot_shas = get_slot_matched_shas(self.vault_dir, person_slots)
+                if slot_shas:
+                    multi_face_shas = sorted(slot_shas.keys())
+
+                    def _annotate_multi_face(d: dict[str, Any]) -> None:
+                        names = slot_shas.get(str(d.get("media_sha256") or ""), [])
+                        d["match_source"] = "faces"
+                        d["match_engine"] = DEFAULT_FACE_ENGINE
+                        d["match_snippet"] = "Person: " + ", ".join(names)
+
+                    if self.has_main:
+                        assert self.main_conn is not None
+                        _append_sha_hits(
+                            self.main_conn,
+                            multi_face_shas,
+                            negate=False,
+                            annotate_fn=_annotate_multi_face,
+                        )
+                    if self.has_live:
+                        assert self.overlay_conn is not None
+                        _append_sha_hits(
+                            self.overlay_conn,
+                            multi_face_shas,
+                            negate=True,
+                            annotate_fn=_annotate_multi_face,
+                        )
 
             face_hits = find_shas_by_person_query(self.vault_dir, person_query)
             if face_hits:
@@ -1698,18 +1877,29 @@ class LayeredVaultReader:
         uniq = sorted({s for s in shas if s})
         if not uniq:
             return {}
-        from wa_vault.enrich import group_enrichments_by_sha
+        from wa_vault.enrich import (
+            group_enrichments_by_sha,
+            load_face_names_by_sha,
+            resolve_enrichment_entries,
+        )
 
-        placeholders = ",".join("?" for _ in uniq)
-        rows = self.enrich_conn.execute(
-            f"""
-            SELECT sha256, task, engine, lang, text, data_json, elapsed_ms, created_at
-            FROM media_enrichments
-            WHERE sha256 IN ({placeholders})
-            """,
-            uniq,
-        ).fetchall()
-        return group_enrichments_by_sha(rows, preferred=preferred)
+        rows: list[sqlite3.Row] = []
+        for start in range(0, len(uniq), 500):
+            chunk = uniq[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(
+                self.enrich_conn.execute(
+                    f"""
+                    SELECT sha256, task, engine, lang, text, data_json, elapsed_ms, created_at
+                    FROM media_enrichments
+                    WHERE sha256 IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+            )
+        grouped = group_enrichments_by_sha(rows, preferred=preferred)
+        face_names = load_face_names_by_sha(self.enrich_conn, uniq)
+        return resolve_enrichment_entries(grouped, face_names)
 
     def _has_thread_enrich(self) -> bool:
         if not self.has_enrich or self.enrich_conn is None:
