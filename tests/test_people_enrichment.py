@@ -699,6 +699,82 @@ class TestPeopleAwareEnrichment(unittest.TestCase):
                     [],
                 )
 
+    def test_single_char_cjk_name_matching_ignores_ascii_initial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault"
+            init_vault_db(vdir)
+            init_enrich_db(vdir)
+
+            sha_ming = "81" + "0" * 62
+            sha_both = "82" + "0" * 62
+
+            vconn = connect_vault(vdir)
+            try:
+                vconn.execute(
+                    "INSERT INTO chats (chat_jid, chat_type, display_name, last_post_ts, message_count) VALUES ('c@g.us', 'group', 'Hike', 1740000200.0, 2)"
+                )
+                for sha, stz, ts in ((sha_ming, "M1", 1740000100.0), (sha_both, "M2", 1740000200.0)):
+                    rel = _save_jpeg(vdir, sha)
+                    vconn.execute(
+                        "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', 100, ?)",
+                        (sha, rel),
+                    )
+                    vconn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) VALUES ('c@g.us', ?, ?, 0, 1, ?, 'image/jpeg', ?)",
+                        (stz, ts, sha, rel),
+                    )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            econn = connect_enrich(vdir)
+            try:
+                _insert_person(econn, "u-ming", "明", dim=1)
+                _insert_person(econn, "u-fang", "芳", dim=2)
+                _insert_person(econn, "u-asmith", "A Smith", dim=3)
+                _insert_face(econn, sha_ming, 0, (0.2, 0.2, 0.3, 0.3), person_uuid="u-ming", dim=1)
+                _insert_face(econn, sha_both, 0, (0.1, 0.2, 0.25, 0.25), person_uuid="u-ming", dim=1)
+                _insert_face(econn, sha_both, 1, (0.6, 0.2, 0.25, 0.25), person_uuid="u-fang", dim=2)
+                upsert_enrichment(
+                    econn,
+                    {
+                        "sha256": sha_ming,
+                        "task": "describe",
+                        "engine": "qwen2.5-vl-3b-1024",
+                        "lang": "en",
+                        "text": "[[face:0]] hiking on a mountain trail.",
+                    },
+                )
+                upsert_enrichment(
+                    econn,
+                    {
+                        "sha256": sha_both,
+                        "task": "describe",
+                        "engine": "qwen2.5-vl-3b-1024",
+                        "lang": "en",
+                        "text": "[[face:0]] standing beside [[face:1]] on a mountain summit.",
+                    },
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            # 1-char CJK matches as person slots.
+            self.assertEqual(split_person_and_text_query(vdir, "明 mountain"), ([{"u-ming"}], "mountain"))
+            self.assertEqual(split_person_and_text_query(vdir, "芳 明"), ([{"u-fang"}, {"u-ming"}], ""))
+            # 1-char ASCII initial from "A Smith" stays ignored.
+            self.assertEqual(split_person_and_text_query(vdir, "a mountain"), ([], "a mountain"))
+
+            with LayeredVaultReader(vdir) as reader:
+                combo = reader.search('"明" "mountain"', 20, _visible_all, raw_query="明 mountain")
+                by_stz = {h["stanza_id"]: h for h in combo}
+                self.assertEqual(set(by_stz.keys()), {"M1", "M2"})
+                self.assertIn("明 hiking on a mountain trail.", by_stz["M1"]["match_snippet"])
+                self.assertIn("芳", by_stz["M2"]["match_snippet"])
+
+                multi = reader.search('"芳" "明"', 20, _visible_all, raw_query="芳 明")
+                self.assertEqual([h["stanza_id"] for h in multi], ["M2"])
+
 
 if __name__ == "__main__":
     unittest.main()

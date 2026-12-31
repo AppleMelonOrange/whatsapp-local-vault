@@ -1654,7 +1654,7 @@ def split_person_and_text_query(
                 if len(parts) > max_phrase_len:
                     max_phrase_len = len(parts)
             for word in parts:
-                if len(word) >= 2:
+                if len(word) >= 2 or (len(word) == 1 and ord(word) > 127):
                     word_map.setdefault(word, set()).add(uuid)
 
     lower_tokens = [t.casefold() for t in tokens]
