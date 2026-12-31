@@ -1181,28 +1181,40 @@ class LayeredVaultReader:
         items.sort(key=_sort_key_desc, reverse=True)
         return items[offset : offset + limit], total
 
-    def get_person_media(
+    def get_people_media(
         self,
-        person_uuid: str,
+        person_uuids: Sequence[str],
         *,
+        match_mode: str = "all",
         chat_jid: str | None = None,
         offset: int = 0,
         limit: int = 60,
         visible_sql_fn: Callable[[str], str] | None = None,
     ) -> dict[str, Any] | None:
-        """Return paginated vault photos matched to person_uuid across archive + live overlay."""
-        from wa_vault.face_sync import get_person_matched_shas, get_synced_person
+        """Return paginated vault photos matched to one or more people across archive + live overlay."""
+        from wa_vault.face_sync import get_people_matched_shas, get_synced_people_by_uuids
 
-        person = get_synced_person(self.vault_dir, person_uuid)
-        if person is None:
+        uniq = list(dict.fromkeys(str(u or "").strip() for u in person_uuids if str(u or "").strip()))
+        if not uniq:
+            return None
+        mode = "any" if str(match_mode or "").strip().lower() in ("any", "or") else "all"
+
+        people = get_synced_people_by_uuids(self.vault_dir, uniq)
+        if len(people) != len(uniq):
             return None
 
         eff_offset = max(0, int(offset))
         eff_limit = max(1, int(limit))
-        matched = get_person_matched_shas(self.vault_dir, person["person_uuid"])
+        matched = get_people_matched_shas(
+            self.vault_dir,
+            [p["person_uuid"] for p in people],
+            match_mode=mode,
+        )
         if not matched:
             return {
-                "person": person,
+                "person": people[0],
+                "people": people,
+                "match_mode": mode,
                 "total": 0,
                 "offset": eff_offset,
                 "limit": eff_limit,
@@ -1303,12 +1315,33 @@ class LayeredVaultReader:
                 }
             )
         return {
-            "person": person,
+            "person": people[0],
+            "people": people,
+            "match_mode": mode,
             "total": total,
             "offset": eff_offset,
             "limit": eff_limit,
             "items": items,
         }
+
+    def get_person_media(
+        self,
+        person_uuid: str,
+        *,
+        chat_jid: str | None = None,
+        offset: int = 0,
+        limit: int = 60,
+        visible_sql_fn: Callable[[str], str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return paginated vault photos matched to person_uuid across archive + live overlay."""
+        return self.get_people_media(
+            [person_uuid],
+            match_mode="all",
+            chat_jid=chat_jid,
+            offset=offset,
+            limit=limit,
+            visible_sql_fn=visible_sql_fn,
+        )
 
     def get_chat_starred(
         self,

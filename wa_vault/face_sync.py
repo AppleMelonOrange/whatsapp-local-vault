@@ -1133,41 +1133,120 @@ def get_faces_for_shas(
         conn.close()
 
 
-def get_person_matched_shas(
+def get_synced_people_by_uuids(
     vault_dir: Path,
-    person_uuid: str,
+    person_uuids: Sequence[str],
     *,
     engine: str = DEFAULT_FACE_ENGINE,
+) -> list[dict[str, Any]]:
+    """Return synced Apple Photos person records in requested UUID order (omitting missing UUIDs)."""
+    uniq = list(dict.fromkeys(str(u or "").strip() for u in person_uuids if str(u or "").strip()))
+    if not uniq:
+        return []
+    conn = _open_face_enrich_ro(vault_dir)
+    if conn is None:
+        return []
+    try:
+        placeholders = ",".join("?" for _ in uniq)
+        rows = conn.execute(
+            f"""
+            SELECT
+                p.person_uuid,
+                p.display_name,
+                p.full_name,
+                p.person_uri,
+                p.sample_count,
+                COUNT(DISTINCT m.sha256) AS matched_photo_count,
+                p.synced_at
+            FROM photos_people p
+            LEFT JOIN media_face_matches m
+                ON m.person_uuid = p.person_uuid AND m.engine = p.engine
+            WHERE p.engine = ? AND p.person_uuid IN ({placeholders})
+            GROUP BY p.person_uuid
+            """,
+            (engine, *uniq),
+        ).fetchall()
+        by_uuid = {str(r["person_uuid"]): _person_row_to_dict(r) for r in rows}
+        return [by_uuid[u] for u in uniq if u in by_uuid]
+    finally:
+        conn.close()
+
+
+def get_people_matched_shas(
+    vault_dir: Path,
+    person_uuids: Sequence[str],
+    *,
+    match_mode: str = "all",
+    engine: str = DEFAULT_FACE_ENGINE,
 ) -> dict[str, dict[str, Any]]:
-    """Return {sha256: {face_idx, score, margin, box}} for a synced person."""
-    puuid = str(person_uuid or "").strip()
-    if not puuid:
+    """Return {sha256: {face_idx, score, margin, box}} for one or more synced people.
+
+    match_mode="all" (AND): photos containing every requested person_uuid.
+    match_mode="any" (OR): photos containing at least one requested person_uuid.
+    """
+    uniq = list(dict.fromkeys(str(u or "").strip() for u in person_uuids if str(u or "").strip()))
+    if not uniq:
         return {}
+    mode = "any" if str(match_mode or "").strip().lower() in ("any", "or") else "all"
     conn = _open_face_enrich_ro(vault_dir)
     if conn is None:
         return {}
     try:
-        rows = conn.execute(
-            """
-            SELECT
-                m.sha256,
-                m.face_idx,
-                m.score,
-                m.margin,
-                f.x,
-                f.y,
-                f.w,
-                f.h
-            FROM media_face_matches m
-            JOIN photos_people p
-                ON p.person_uuid = m.person_uuid AND p.engine = m.engine
-            LEFT JOIN media_faces f
-                ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
-            WHERE m.engine = ? AND m.person_uuid = ?
-            ORDER BY m.score DESC, m.face_idx ASC
-            """,
-            (engine, puuid),
-        ).fetchall()
+        placeholders = ",".join("?" for _ in uniq)
+        if mode == "all" and len(uniq) > 1:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    m.sha256,
+                    m.face_idx,
+                    m.score,
+                    m.margin,
+                    f.x,
+                    f.y,
+                    f.w,
+                    f.h
+                FROM media_face_matches m
+                JOIN photos_people p
+                    ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+                LEFT JOIN media_faces f
+                    ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
+                WHERE m.engine = ?
+                  AND m.person_uuid IN ({placeholders})
+                  AND m.sha256 IN (
+                      SELECT m2.sha256
+                      FROM media_face_matches m2
+                      JOIN photos_people p2
+                          ON p2.person_uuid = m2.person_uuid AND p2.engine = m2.engine
+                      WHERE m2.engine = ? AND m2.person_uuid IN ({placeholders})
+                      GROUP BY m2.sha256
+                      HAVING COUNT(DISTINCT m2.person_uuid) = ?
+                  )
+                ORDER BY m.score DESC, m.face_idx ASC
+                """,
+                (engine, *uniq, engine, *uniq, len(uniq)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    m.sha256,
+                    m.face_idx,
+                    m.score,
+                    m.margin,
+                    f.x,
+                    f.y,
+                    f.w,
+                    f.h
+                FROM media_face_matches m
+                JOIN photos_people p
+                    ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+                LEFT JOIN media_faces f
+                    ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
+                WHERE m.engine = ? AND m.person_uuid IN ({placeholders})
+                ORDER BY m.score DESC, m.face_idx ASC
+                """,
+                (engine, *uniq),
+            ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
             sha = str(r["sha256"])
@@ -1192,6 +1271,16 @@ def get_person_matched_shas(
         return out
     finally:
         conn.close()
+
+
+def get_person_matched_shas(
+    vault_dir: Path,
+    person_uuid: str,
+    *,
+    engine: str = DEFAULT_FACE_ENGINE,
+) -> dict[str, dict[str, Any]]:
+    """Return {sha256: {face_idx, score, margin, box}} for a synced person."""
+    return get_people_matched_shas(vault_dir, [person_uuid], match_mode="all", engine=engine)
 
 
 def find_shas_by_person_query(
@@ -1595,6 +1684,11 @@ class FaceSyncManager:
                 break
 
         if parsed is not None and parsed.get("ok") is True and rc == 0:
+            with self._lock:
+                if not self._sync_running:
+                    self._sync_error = None
+                    if self._sync_stage == "error":
+                        self._sync_stage = "idle"
             return {
                 "ok": True,
                 "reachable": bool(parsed.get("reachable", True)),
@@ -1630,6 +1724,7 @@ class FaceSyncManager:
                     return False, "already_running"
                 self._sync_stage = "error"
                 self._sync_error = str(exc)
+                self._scan_error = None
             return False, str(exc)
 
         threshold = float(getattr(settings, "face_match_threshold", 0.42))
@@ -1642,6 +1737,7 @@ class FaceSyncManager:
             self._sync_running = True
             self._sync_stage = "connecting"
             self._sync_error = None
+            self._scan_error = None
             self._sync_people_total = 0
             self._sync_crops_seen = 0
             self._sync_crops_embedded = 0
@@ -1855,6 +1951,10 @@ class FaceSyncManager:
                     if self._sync_running or self._scan_running:
                         return False, "already_running"
                     self._scan_error = str(exc)
+                    # Clear stale sync errors so offline Vault scan failures aren't masked by SSH errors.
+                    self._sync_error = None
+                    if self._sync_stage in ("error", "cancelled"):
+                        self._sync_stage = "idle"
                 return False, str(exc)
 
         scope_days = int(getattr(settings, "face_scan_scope_days", 0))
@@ -1867,6 +1967,9 @@ class FaceSyncManager:
             self._cancel_event.clear()
             self._scan_running = True
             self._scan_error = None
+            self._sync_error = None
+            if self._sync_stage in ("error", "cancelled"):
+                self._sync_stage = "idle"
             self._scan_progress = "Starting Vault face scan…"
             worker = threading.Thread(
                 target=self._run_scan_worker,
@@ -1877,6 +1980,86 @@ class FaceSyncManager:
             self._worker = worker
             worker.start()
         return True, "started"
+
+    def run_scan_if_idle(
+        self,
+        settings: Any,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Synchronously scan pending Vault photos when idle, sharing lock/status with UI scans."""
+        scope_days = int(getattr(settings, "face_scan_scope_days", 0))
+        threshold = float(getattr(settings, "face_match_threshold", 0.42))
+        margin = float(getattr(settings, "face_match_margin", 0.05))
+
+        if not self.vault_dir.exists():
+            return {"skipped": True, "reason": "no_pending", "pending": 0, "scanned": 0}
+        pending = pending_face_scan_blobs(
+            self.vault_dir,
+            engine=self.engine,
+            scope_days=scope_days,
+            limit=1,
+            overlay_dir=self.overlay_dir,
+        )
+        if not pending:
+            return {"skipped": True, "reason": "no_pending", "pending": 0, "scanned": 0}
+
+        if self._adapter_runner is None and self._adapter_cmd is None:
+            try:
+                self._resolve_adapter_cmd()
+            except RuntimeError:
+                return {"skipped": True, "reason": "models_not_ready"}
+
+        with self._lock:
+            if self._sync_running or self._scan_running:
+                return {"skipped": True, "reason": "already_running"}
+            self._cancel_event.clear()
+            self._scan_running = True
+            self._scan_error = None
+            self._sync_error = None
+            if self._sync_stage in ("error", "cancelled"):
+                self._sync_stage = "idle"
+            self._scan_progress = "Auto-scanning new Vault photos…"
+
+        def _progress(msg: str) -> None:
+            with self._lock:
+                self._scan_progress = msg
+
+        def _combined_stop() -> bool:
+            return self._cancel_event.is_set() or (should_stop is not None and bool(should_stop()))
+
+        try:
+            res = scan_vault_faces(
+                self.vault_dir,
+                engine=self.engine,
+                scope_days=scope_days,
+                overlay_dir=self.overlay_dir,
+                threshold=threshold,
+                margin=margin,
+                model_dir=self.model_dir,
+                should_stop=_combined_stop,
+                adapter_runner=self._adapter_runner,
+                adapter_cmd=self._adapter_cmd,
+                progress_cb=_progress,
+            )
+            with self._lock:
+                self._last_scan_result = res
+                self._scan_progress = ""
+                if res.get("errors"):
+                    errs = res.get("sample_errors") or []
+                    first = errs[0].get("error") if isinstance(errs[0], dict) else str(errs[0]) if errs else "Face scan error"
+                    self._scan_error = str(first)
+                else:
+                    self._scan_error = None
+            return res
+        except Exception as exc:
+            with self._lock:
+                self._scan_error = str(exc)
+                self._scan_progress = ""
+            raise
+        finally:
+            with self._lock:
+                self._scan_running = False
 
     def _run_scan_worker(self, scope_days: int, threshold: float, margin: float) -> None:
         def _progress(msg: str) -> None:

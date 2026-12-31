@@ -902,7 +902,7 @@
           <header class="panel-header">
             <div>
               <h1>People</h1>
-              <p class="muted">Read-only Apple Photos identities matched locally across your WhatsApp photos.</p>
+              <p class="muted">Read-only Apple Photos identities matched locally across your WhatsApp photos. Select one or more people to filter.</p>
             </div>
             <div class="header-actions">
               <button id="people-refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
@@ -913,8 +913,17 @@
 
           <div id="people-gallery-wrap" class="hidden">
             <div class="people-gallery-head">
-              <h2 id="people-selected-title" class="section-heading" style="margin:0"></h2>
-              <span id="people-selected-count" class="muted small"></span>
+              <div class="people-gallery-head-left">
+                <h2 id="people-selected-title" class="section-heading" style="margin:0"></h2>
+                <span id="people-selected-count" class="muted small"></span>
+              </div>
+              <div id="people-multi-controls" class="people-multi-controls hidden">
+                <div class="people-match-toggle" role="group" aria-label="People filter mode">
+                  <button id="people-match-all" type="button" class="btn btn-xs active" data-people-match="all" title="Photos containing all selected people together">All (AND)</button>
+                  <button id="people-match-any" type="button" class="btn btn-xs" data-people-match="any" title="Photos containing any selected person">Any (OR)</button>
+                </div>
+                <button id="people-clear-btn" type="button" class="btn btn-ghost btn-xs">Clear</button>
+              </div>
             </div>
             <div id="people-media-grid" class="people-media-grid"></div>
             <div id="people-load-more-wrap" class="drawer-load-more hidden">

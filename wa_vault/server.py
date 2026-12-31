@@ -453,12 +453,22 @@ class VaultApp:
                         imp = self._importers.get(key)
                     return bool(imp is not None and imp.status().get("running"))
 
+                def _run_face_scan_if_idle(
+                    should_stop: Callable[[], bool],
+                    t: Path = target,
+                ) -> dict[str, Any]:
+                    fmgr = self.get_face_sync_manager(t)
+                    if fmgr is None:
+                        return {"skipped": True, "reason": "no_vault"}
+                    return fmgr.run_scan_if_idle(self.settings, should_stop=should_stop)
+
                 mgr = EnrichmentManager(
                     target,
                     settings=self.settings,
                     overlay_dir=self.overlay_dir_for(target),
                     mlx_lock=self.mlx_lock,
                     is_app_busy_fn=_is_enrich_app_busy,
+                    face_sync_fn=_run_face_scan_if_idle,
                     scheduler_enabled=self._start_auto_enrich,
                 )
                 self._enrich_managers[key] = mgr
@@ -849,6 +859,9 @@ def _make_handler(app: VaultApp):
                 return self._handle_faces_status(qs)
             if path == "/api/people":
                 return self._handle_people_list(qs)
+            # Must precede /api/people/<uuid>/media so "media" is never parsed as a UUID.
+            if path == "/api/people/media":
+                return self._handle_people_media(qs)
             if path.startswith("/api/people/") and path.endswith("/media"):
                 puuid = unquote(path[len("/api/people/") : -len("/media")]).strip("/")
                 return self._handle_person_media(puuid, qs)
@@ -2845,7 +2858,14 @@ def _make_handler(app: VaultApp):
                 app.settings.face_match_threshold != prev_face_threshold
                 or app.settings.face_match_margin != prev_face_margin
             )
-            if any(k.startswith("enrich_") for k in updates) or face_thresholds_changed:
+            face_auto_changed = (
+                "face_enrich_enabled" in updates or "face_scan_scope_days" in updates
+            )
+            if (
+                any(k.startswith("enrich_") for k in updates)
+                or face_thresholds_changed
+                or face_auto_changed
+            ):
                 try:
                     active_vdir = app.resolve_vault_dir(None)
                 except LookupError:
@@ -2868,6 +2888,8 @@ def _make_handler(app: VaultApp):
                             )
                         ):
                             app._notify_vault_changed(active_vdir, "settings")
+                    if app._start_auto_enrich and face_auto_changed and app.settings.face_enrich_enabled:
+                        app._notify_vault_changed(active_vdir, "settings")
                     if face_thresholds_changed:
                         fmgr = app.get_face_sync_manager(active_vdir)
                         if fmgr is not None:
@@ -3211,6 +3233,40 @@ def _make_handler(app: VaultApp):
             if vdir is None or not has_any_layer(vdir, odir):
                 return self._send_json({"people": []})
             self._send_json({"people": list_synced_people(vdir)})
+
+        def _handle_people_media(self, qs: dict[str, list[str]]) -> None:
+            raw_uuids: list[str] = list(qs.get("person_uuid", []))
+            for chunk in qs.get("person_uuids", []):
+                raw_uuids.extend(chunk.split(","))
+            uuids = list(dict.fromkeys(u.strip() for u in raw_uuids if u and u.strip()))
+            if not uuids:
+                return self._send_json({"error": "At least one person_uuid is required."}, 400)
+            raw_match = (qs.get("match", ["all"])[0] or "all").strip().lower()
+            if raw_match not in ("all", "any", "and", "or"):
+                return self._send_json({"error": "match must be 'all' or 'any'."}, 400)
+            match_mode = "any" if raw_match in ("any", "or") else "all"
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            offset = max(0, int(qs.get("offset", ["0"])[0]))
+            limit = min(500, max(1, int(qs.get("limit", ["60"])[0])))
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            with LayeredVaultReader(vdir, odir) as reader:
+                payload = reader.get_people_media(
+                    uuids,
+                    match_mode=match_mode,
+                    chat_jid=chat_jid,
+                    offset=offset,
+                    limit=limit,
+                    visible_sql_fn=visible_message_sql,
+                )
+            if payload is None:
+                return self._send_json({"error": "Person not found."}, 404)
+            payload["has_more"] = (payload["offset"] + len(payload["items"])) < payload["total"]
+            self._send_json(payload)
 
         def _handle_person_media(self, person_uuid: str, qs: dict[str, list[str]]) -> None:
             if not person_uuid:

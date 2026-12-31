@@ -779,6 +779,179 @@ class TestFaceSlice2HttpApiAndUi(unittest.TestCase):
         js_id_selectors = set(re.findall(r'\$\(\s*"#([A-Za-z0-9_-]+)"\s*\)', js))
         self.assertEqual(sorted(js_id_selectors - html_ids), [])
 
+    def test_sticky_sync_error_cleared_on_scan_and_test_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir, _ = _make_vault_with_faces(root)
+            adapter_script = _write_fake_onnx_adapter(root / "fake_adapter.py")
+
+            def _unreachable_runner(cmd, script_text, on_line=None, should_stop=None):
+                return 255, "", "ssh: Could not resolve hostname mba: nodename nor servname provided"
+
+            def _ok_test_runner(cmd, script_text, on_line=None, should_stop=None):
+                return 0, json.dumps({
+                    "ok": True,
+                    "reachable": True,
+                    "readable": True,
+                    "named_people_count": 3,
+                    "has_sips": True,
+                }) + "\n", ""
+
+            mgr = FaceSyncManager(
+                vault_dir,
+                extract_runner=_unreachable_runner,
+                adapter_cmd=[sys.executable, str(adapter_script)],
+            )
+            settings = AppSettings(root / "settings.json")
+            settings.update(
+                face_photos_source_mode="ssh",
+                face_photos_ssh_host="mba",
+                face_photos_library_path="/Volumes/Ext/Photos Library.photoslibrary",
+            )
+
+            # 1. Fail sync -> sticky sync_error set.
+            started, _ = mgr.start_sync(settings)
+            self.assertTrue(started)
+            for _ in range(100):
+                st = mgr.status(settings)
+                if not st["sync_running"]:
+                    break
+                time.sleep(0.02)
+            self.assertIn("Cannot reach mba", st["sync_error"] or "")
+
+            # 2. Offline Vault scan must clear sticky sync_error immediately.
+            started_scan, _ = mgr.start_scan(settings)
+            self.assertTrue(started_scan)
+            st_mid = mgr.status(settings)
+            self.assertIsNone(st_mid["sync_error"])
+            self.assertEqual(st_mid["sync_stage"], "idle")
+            for _ in range(100):
+                st_end = mgr.status(settings)
+                if not st_end["scan_running"]:
+                    break
+                time.sleep(0.02)
+            self.assertIsNone(st_end["sync_error"])
+            self.assertIsNone(st_end["scan_error"])
+
+            # 3. Fail sync again, then succeeding test_connection clears sync_error.
+            started2, _ = mgr.start_sync(settings)
+            self.assertTrue(started2)
+            for _ in range(100):
+                st2 = mgr.status(settings)
+                if not st2["sync_running"]:
+                    break
+                time.sleep(0.02)
+            self.assertIn("Cannot reach mba", st2["sync_error"] or "")
+            mgr._extract_runner = _ok_test_runner
+            tr = mgr.test_connection("ssh", "mba", "/Volumes/Ext/Photos Library.photoslibrary")
+            self.assertTrue(tr["ok"])
+            self.assertIsNone(mgr.status(settings)["sync_error"])
+            self.assertEqual(mgr.status(settings)["sync_stage"], "idle")
+
+            # 4. run_scan_if_idle skips cleanly with no pending blobs.
+            idle_res = mgr.run_scan_if_idle(settings)
+            self.assertTrue(idle_res.get("skipped"))
+            self.assertEqual(idle_res.get("reason"), "no_pending")
+
+    def test_photos_rename_and_merge_rematches_without_rescan(self) -> None:
+        from wa_vault.face_sync import (
+            list_synced_people,
+            replace_photos_people_and_rematch,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault_dir, sha = _make_vault_with_faces(root)
+            lib = _create_synthetic_photos_library(root)
+            script_path = Path(__file__).resolve().parent.parent / "wa_vault" / "adapters" / "photos_seed_extract.sh"
+            script_text = script_path.read_text(encoding="utf-8")
+
+            def _extract_people_records() -> list[dict]:
+                res = subprocess.run(
+                    ["/bin/sh", "-s", "extract", str(lib), "5"],
+                    input=script_text,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                by_uuid: dict[str, dict] = {}
+                for line in res.stdout.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    if obj["type"] == "person":
+                        puuid = obj["person_uuid"]
+                        by_uuid[puuid] = {
+                            "person_uuid": puuid,
+                            "display_name": obj["display_name"],
+                            "full_name": obj["full_name"],
+                            "person_uri": obj["person_uri"],
+                            "seeds": [],
+                        }
+                    elif obj["type"] == "crop":
+                        puuid = obj["person_uuid"]
+                        if puuid in by_uuid:
+                            # Use basis(0) for p1 so it matches face 0 in vault fixture, basis(1) for p2.
+                            idx = 0 if puuid == "uuid-p1" else 1
+                            by_uuid[puuid]["seeds"].append(
+                                {
+                                    "emb_f16_b64": _basis_b64(idx),
+                                    "quality": float(obj.get("quality") or 0.0),
+                                    "source_kind": obj["source_kind"],
+                                }
+                            )
+                return [rec for rec in by_uuid.values() if rec["seeds"]]
+
+            # Initial sync: 2 people (uuid-p1, uuid-p2), 2 media_faces in Vault.
+            replace_photos_people_and_rematch(vault_dir, _extract_people_records())
+            ppl1 = list_synced_people(vault_dir)
+            self.assertEqual([p["person_uuid"] for p in ppl1], ["uuid-p1", "uuid-p2"])
+            self.assertEqual(ppl1[0]["matched_photo_count"], 1)
+
+            econn = connect_enrich(vault_dir)
+            try:
+                faces_before = econn.execute("SELECT COUNT(*) FROM media_faces").fetchone()[0]
+            finally:
+                econn.close()
+            self.assertEqual(faces_before, 2)
+
+            # Rename Person 1 and merge Person 2 into Person 1 in Photos.sqlite.
+            pconn = sqlite3.connect(str(lib / "database" / "Photos.sqlite"))
+            try:
+                pconn.execute(
+                    "UPDATE ZPERSON SET ZDISPLAYNAME = 'Li Ming Merged', ZFULLNAME = 'Li Ming Merged' WHERE Z_PK = 1"
+                )
+                pconn.execute("UPDATE ZPERSON SET ZMERGETARGETPERSON = 1 WHERE Z_PK = 2")
+                pconn.execute("UPDATE ZFACECROP SET ZPERSON = 1 WHERE ZPERSON = 2")
+                pconn.commit()
+            finally:
+                pconn.close()
+
+            replace_photos_people_and_rematch(vault_dir, _extract_people_records())
+
+            econn = connect_enrich(vault_dir)
+            try:
+                faces_after = econn.execute("SELECT COUNT(*) FROM media_faces").fetchone()[0]
+                merged_matches = econn.execute(
+                    "SELECT COUNT(*) FROM media_face_matches WHERE person_uuid = 'uuid-p2'"
+                ).fetchone()[0]
+                surviving_matches = econn.execute(
+                    "SELECT COUNT(*) FROM media_face_matches WHERE person_uuid = 'uuid-p1' AND sha256 = ?",
+                    (sha,),
+                ).fetchone()[0]
+            finally:
+                econn.close()
+
+            self.assertEqual(faces_after, faces_before)
+            self.assertEqual(merged_matches, 0)
+            self.assertEqual(surviving_matches, 1)
+
+            ppl2 = list_synced_people(vault_dir)
+            self.assertEqual([p["person_uuid"] for p in ppl2], ["uuid-p1"])
+            self.assertEqual(ppl2[0]["display_name"], "Li Ming Merged")
+
 
 if __name__ == "__main__":
     unittest.main()

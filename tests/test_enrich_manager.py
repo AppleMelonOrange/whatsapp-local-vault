@@ -1659,6 +1659,77 @@ class TestHooksHttpAndCli(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_face_enrich_enabled_runs_in_fast_and_faces_only_scheduler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / "vault"
+            _make_synthetic_vault(vdir, msg_count=2)
+            settings = AppSettings(root / "settings.json")
+            settings.update(
+                enrich_auto_fast=False,
+                enrich_auto_deep="off",
+                face_enrich_enabled=False,
+            )
+
+            face_calls: list[str] = []
+            noop_fns = {
+                "count_pending_enrichment": lambda *a, **kw: {"fast_total": 0, "deep_total": 0},
+                "run_enrich": lambda *a, **kw: {"ok": True, "processed": 0},
+                "run_profile_chats": lambda *a, **kw: {"ok": True},
+                "run_assign_topics": lambda *a, **kw: {"ok": True},
+                "run_topic_clustering": lambda *a, **kw: {"ok": True},
+                "run_thread_enrich": lambda *a, **kw: {"ok": True},
+                "run_topic_briefings": lambda *a, **kw: {"ok": True},
+            }
+
+            def _fake_face_scan(should_stop):
+                face_calls.append("called")
+                return {"ok": True, "scanned": 1}
+
+            # 1. Disabled: fast tier skips face scan completely.
+            mgr_off = EnrichmentManager(
+                vdir,
+                settings=settings,
+                enrich_fns=noop_fns,
+                face_sync_fn=_fake_face_scan,
+                fast_debounce_s=0.01,
+                poll_interval_s=0.05,
+                scheduler_enabled=False,
+            )
+            res_off = mgr_off.run_tier("fast", source="manual")
+            self.assertNotIn("faces", res_off["stages"])
+            self.assertEqual(face_calls, [])
+
+            # 2. Enabled: fast tier invokes face scan step.
+            settings.update(face_enrich_enabled=True)
+            res_on = mgr_off.run_tier("fast", source="manual")
+            self.assertEqual(res_on["stages"]["faces"], {"ok": True, "scanned": 1})
+            self.assertEqual(len(face_calls), 1)
+
+            # 3. Scheduler wakes for faces even when enrich_auto_fast=False.
+            woke = threading.Event()
+
+            def _fake_face_scan_wake(should_stop):
+                face_calls.append("auto")
+                woke.set()
+                return {"ok": True, "scanned": 1}
+
+            mgr_auto = EnrichmentManager(
+                vdir,
+                settings=settings,
+                enrich_fns=noop_fns,
+                face_sync_fn=_fake_face_scan_wake,
+                fast_debounce_s=0.01,
+                poll_interval_s=0.05,
+                scheduler_enabled=True,
+            )
+            try:
+                mgr_auto.notify_vault_changed("desktop_sync")
+                self.assertTrue(woke.wait(timeout=3.0))
+                self.assertIn("auto", face_calls)
+            finally:
+                mgr_auto.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

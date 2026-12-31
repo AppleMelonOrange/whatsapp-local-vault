@@ -24,7 +24,9 @@ from wa_vault.face_sync import (
     encode_embedding_f16,
     find_shas_by_person_query,
     get_faces_for_shas,
+    get_people_matched_shas,
     get_person_matched_shas,
+    get_synced_people_by_uuids,
     get_synced_person,
     list_synced_people,
     replace_photos_people_and_rematch,
@@ -468,7 +470,57 @@ class TestFaceSlice3HTTPAndUI(unittest.TestCase):
                 self.assertEqual(filtered_media["total"], 2)
                 self.assertEqual([it["media_sha256"] for it in filtered_media["items"]], [sha_a2, sha_a1])
 
-                # 5. GET /api/search?q=<name>
+                # 5. Multi-select people API: GET /api/people/media (AND/OR + validation)
+                ms_all = _get_json(
+                    f"{base}/api/people/media?person_uuid=uuid-alice&person_uuid=uuid-bob&match=all"
+                )
+                self.assertEqual(ms_all["match_mode"], "all")
+                self.assertEqual(ms_all["total"], 1)
+                self.assertEqual([it["sha256"] for it in ms_all["items"]], [sha_ab])
+                self.assertEqual([p["person_uuid"] for p in ms_all["people"]], ["uuid-alice", "uuid-bob"])
+
+                ms_any = _get_json(
+                    f"{base}/api/people/media?person_uuids=uuid-alice,uuid-bob&match=any"
+                )
+                self.assertEqual(ms_any["match_mode"], "any")
+                self.assertEqual(ms_any["total"], 4)
+                self.assertEqual(
+                    [it["sha256"] for it in ms_any["items"]],
+                    [sha_live, sha_ab, sha_a2, sha_a1],
+                )
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_no_uuid:
+                    urllib.request.urlopen(f"{base}/api/people/media", timeout=5)
+                self.assertEqual(ctx_no_uuid.exception.code, 400)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad_match:
+                    urllib.request.urlopen(
+                        f"{base}/api/people/media?person_uuid=uuid-alice&match=xor", timeout=5
+                    )
+                self.assertEqual(ctx_bad_match.exception.code, 400)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_missing_uuid:
+                    urllib.request.urlopen(
+                        f"{base}/api/people/media?person_uuid=uuid-alice&person_uuid=missing-uuid",
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_missing_uuid.exception.code, 404)
+
+                # Direct helper verification
+                self.assertEqual(
+                    list(get_people_matched_shas(vault_dir, ["uuid-alice", "uuid-bob"], match_mode="all").keys()),
+                    [sha_ab],
+                )
+                self.assertEqual(
+                    len(get_people_matched_shas(vault_dir, ["uuid-alice", "uuid-bob"], match_mode="any")),
+                    4,
+                )
+                self.assertEqual(
+                    [p["person_uuid"] for p in get_synced_people_by_uuids(vault_dir, ["uuid-bob", "uuid-alice"])],
+                    ["uuid-bob", "uuid-alice"],
+                )
+
+                # 6. GET /api/search?q=<name>
                 s_bob = _get_json(f"{base}/api/search?q=Bob")
                 self.assertEqual(len(s_bob["results"]), 1)
                 self.assertEqual(s_bob["results"][0]["stanza_id"], "STZ-AB")
@@ -520,6 +572,10 @@ class TestFaceSlice3HTTPAndUI(unittest.TestCase):
             'id="people-gallery-wrap"',
             'id="people-media-grid"',
             'id="people-load-more-btn"',
+            'id="people-multi-controls"',
+            'id="people-match-all"',
+            'id="people-match-any"',
+            'id="people-clear-btn"',
             'id="lightbox-people"',
         ):
             self.assertIn(dom_id, html)
@@ -529,8 +585,10 @@ class TestFaceSlice3HTTPAndUI(unittest.TestCase):
             "#info-media-person-filter",
             "#lightbox-people",
             "/api/people",
+            "/api/people/media",
             "/faces",
             "openPersonGallery",
+            "togglePersonSelection",
         ):
             self.assertIn(js_tok, js)
 

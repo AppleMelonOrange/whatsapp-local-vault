@@ -176,7 +176,8 @@
     profilesCounts: null,
     infoMediaPersonUuid: "",
     syncedPeople: [],
-    activePersonUuid: null,
+    activePersonUuids: [],
+    peopleMatchMode: "all",
     personMediaItems: [],
     personMediaTotal: 0,
     personMediaHasMore: false,
@@ -476,7 +477,7 @@
 
   function reloadActivePanelView() {
     if (state.view === "topics") loadTopicsSection();
-    if (state.view === "people") loadPeopleView(state.activePersonUuid);
+    if (state.view === "people") loadPeopleView(state.activePersonUuids);
     if (state.view === "receipts") loadReceiptsView();
     if (state.view === "actions") loadActionsView();
     if (state.view === "storage") loadStorageTable();
@@ -4222,15 +4223,17 @@
     if (hostInput) hostInput.disabled = !isSsh;
   }
 
-  function showFaceTestMessage(kind, text) {
+  function showFaceTestMessage(kind, text, source = "manual") {
     const box = $("#face-test-result");
     if (!box) return;
     if (!text) {
       box.textContent = "";
+      box.dataset.source = "";
       box.className = "face-test-result hidden";
       return;
     }
     box.textContent = text;
+    box.dataset.source = source;
     box.className = `face-test-result ${kind === "ok" ? "is-ok" : (kind === "err" ? "is-err" : "")}`;
   }
 
@@ -4308,10 +4311,17 @@
       `Vault photos: ${scannedPhotos.toLocaleString()} scanned, ${pendingPhotos.toLocaleString()} pending · ` +
       `Faces: ${detectedFaces.toLocaleString()} detected, ${matchedFaces.toLocaleString()} matched across ${matchedPhotos.toLocaleString()} photos`;
 
-    if (st.sync_error) {
-      showFaceTestMessage("err", `Sync error: ${st.sync_error}`);
+    const testResEl = $("#face-test-result");
+    if (busy) {
+      if (testResEl && testResEl.dataset.source === "status") {
+        showFaceTestMessage("", "");
+      }
     } else if (st.scan_error) {
-      showFaceTestMessage("err", `Scan error: ${st.scan_error}`);
+      showFaceTestMessage("err", `Scan error: ${st.scan_error}`, "status");
+    } else if (st.sync_error) {
+      showFaceTestMessage("err", `Sync error: ${st.sync_error}`, "status");
+    } else if (testResEl && testResEl.dataset.source === "status") {
+      showFaceTestMessage("", "");
     }
 
     testBtn.disabled = busy;
@@ -6734,13 +6744,47 @@
   let peopleLoadSeq = 0;
   let personMediaLoadSeq = 0;
 
+  function _normalizePersonUuids(input) {
+    const arr = Array.isArray(input) ? input : (input ? [input] : []);
+    return Array.from(new Set(arr.map((u) => String(u || "").trim()).filter(Boolean)));
+  }
+
+  function _peopleSelectionKey(uuids, matchMode = state.peopleMatchMode) {
+    return `${_normalizePersonUuids(uuids).join(",")}|${matchMode}`;
+  }
+
+  function syncPeopleControlsUi() {
+    const selected = new Set(state.activePersonUuids);
+    $$("#people-list .people-chip").forEach((el) => {
+      const isAct = selected.has(el.dataset.personUuid);
+      el.classList.toggle("active", isAct);
+      el.setAttribute("aria-pressed", isAct ? "true" : "false");
+    });
+    const multiWrap = $("#people-multi-controls");
+    if (multiWrap) multiWrap.classList.toggle("hidden", state.activePersonUuids.length < 2);
+    const allBtn = $("#people-match-all");
+    const anyBtn = $("#people-match-any");
+    if (allBtn) {
+      const isAll = state.peopleMatchMode !== "any";
+      allBtn.classList.toggle("active", isAll);
+      allBtn.setAttribute("aria-pressed", isAll ? "true" : "false");
+    }
+    if (anyBtn) {
+      const isAny = state.peopleMatchMode === "any";
+      anyBtn.classList.toggle("active", isAny);
+      anyBtn.setAttribute("aria-pressed", isAny ? "true" : "false");
+    }
+  }
+
   function openPersonGallery(personUuid) {
     const puuid = String(personUuid || "").trim();
     if (!puuid) return;
     if (state.view !== "people") {
       switchView("people", { personUuid: puuid });
     } else {
-      selectPerson(puuid);
+      state.activePersonUuids = [puuid];
+      syncPeopleControlsUi();
+      loadPersonMedia(state.activePersonUuids, false);
     }
   }
 
@@ -6748,7 +6792,7 @@
     const listEl = $("#people-list");
     const galleryWrap = $("#people-gallery-wrap");
     if (!people.length) {
-      state.activePersonUuid = null;
+      state.activePersonUuids = [];
       galleryWrap.classList.add("hidden");
       listEl.innerHTML = `
         <div class="domain-empty-state">
@@ -6766,11 +6810,13 @@
       return;
     }
 
+    const selected = new Set(state.activePersonUuids);
     listEl.innerHTML = people.map((p) => {
-      const active = p.person_uuid === state.activePersonUuid ? " active" : "";
+      const isAct = selected.has(p.person_uuid);
+      const active = isAct ? " active" : "";
       const count = Number(p.matched_photo_count || 0).toLocaleString();
       return `
-        <button type="button" class="people-chip${active}" data-person-uuid="${escapeHtml(p.person_uuid)}">
+        <button type="button" class="people-chip${active}" data-person-uuid="${escapeHtml(p.person_uuid)}" aria-pressed="${isAct ? "true" : "false"}">
           <span class="people-chip-name">${escapeHtml(p.display_name)}</span>
           <span class="people-chip-count">${count}</span>
         </button>
@@ -6778,21 +6824,25 @@
     }).join("");
 
     listEl.querySelectorAll("[data-person-uuid]").forEach((btn) => {
-      btn.addEventListener("click", () => selectPerson(btn.dataset.personUuid));
+      btn.addEventListener("click", () => togglePersonSelection(btn.dataset.personUuid));
     });
+    syncPeopleControlsUi();
   }
 
-  function selectPerson(personUuid) {
+  function togglePersonSelection(personUuid) {
     const puuid = String(personUuid || "").trim();
     if (!puuid) return;
-    state.activePersonUuid = puuid;
-    $$("#people-list .people-chip").forEach((el) => {
-      el.classList.toggle("active", el.dataset.personUuid === puuid);
-    });
-    loadPersonMedia(puuid, false);
+    const idx = state.activePersonUuids.indexOf(puuid);
+    if (idx >= 0) {
+      state.activePersonUuids = state.activePersonUuids.filter((u) => u !== puuid);
+    } else {
+      state.activePersonUuids = [...state.activePersonUuids, puuid];
+    }
+    syncPeopleControlsUi();
+    loadPersonMedia(state.activePersonUuids, false);
   }
 
-  function renderPersonMediaGrid(person) {
+  function renderPersonMediaGrid(selectedPeople) {
     const galleryWrap = $("#people-gallery-wrap");
     const titleEl = $("#people-selected-title");
     const countEl = $("#people-selected-count");
@@ -6800,12 +6850,23 @@
     const moreWrap = $("#people-load-more-wrap");
 
     galleryWrap.classList.remove("hidden");
-    const dname = (person && person.display_name) || "Person";
-    titleEl.textContent = dname;
+    const peopleArr = Array.isArray(selectedPeople) ? selectedPeople : (selectedPeople ? [selectedPeople] : []);
+    const names = peopleArr.map((p) => (p && p.display_name) || "Person");
+    const sep = state.peopleMatchMode === "any" ? " / " : " + ";
+    const label = names.length ? names.join(sep) : "Person";
+    titleEl.textContent = label;
     countEl.textContent = `${Number(state.personMediaTotal || 0).toLocaleString()} matched photo${state.personMediaTotal === 1 ? "" : "s"}`;
 
     if (!state.personMediaItems.length) {
-      gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">No matched WhatsApp photos found for ${escapeHtml(dname)} yet.</div>`;
+      let emptyMsg;
+      if (names.length >= 2 && state.peopleMatchMode !== "any") {
+        emptyMsg = `No WhatsApp photos found containing all of ${escapeHtml(names.join(", "))} together.`;
+      } else if (names.length >= 2) {
+        emptyMsg = `No matched WhatsApp photos found for any of ${escapeHtml(names.join(", "))} yet.`;
+      } else {
+        emptyMsg = `No matched WhatsApp photos found for ${escapeHtml(label)} yet.`;
+      }
+      gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">${emptyMsg}</div>`;
       moreWrap.classList.add("hidden");
       return;
     }
@@ -6827,13 +6888,13 @@
         buildMediaAiTarget(it.sha256, {
           chat_jid: it.chat_jid || null,
           stanza_id: it.stanza_id || null,
-          label: it.caption || dname,
+          label: it.caption || label,
         }),
       );
       return `
         <div class="people-media-card" data-person-lb-idx="${idx}" ${aiAttr}>
           <div class="people-media-thumb-wrap">
-            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || dname)}">
+            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">
           </div>
           <div class="people-media-meta">
             <span class="people-media-chat" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
@@ -6855,13 +6916,29 @@
     moreWrap.classList.toggle("hidden", !state.personMediaHasMore);
   }
 
-  async function loadPersonMedia(personUuid, append = false) {
-    const puuid = String(personUuid || "").trim();
-    if (!puuid) return;
+  async function loadPersonMedia(personUuids, append = false) {
+    const uuids = _normalizePersonUuids(personUuids);
     const seq = ++personMediaLoadSeq;
+    const matchMode = state.peopleMatchMode;
+    const selKey = _peopleSelectionKey(uuids, matchMode);
     const galleryWrap = $("#people-gallery-wrap");
+    const titleEl = $("#people-selected-title");
+    const countEl = $("#people-selected-count");
     const gridEl = $("#people-media-grid");
     const moreWrap = $("#people-load-more-wrap");
+
+    if (!uuids.length) {
+      state.personMediaItems = [];
+      state.personMediaTotal = 0;
+      state.personMediaHasMore = false;
+      galleryWrap.classList.remove("hidden");
+      titleEl.textContent = "No people selected";
+      countEl.textContent = "";
+      gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">Select one or more people above to browse matched WhatsApp photos.</div>`;
+      moreWrap.classList.add("hidden");
+      return;
+    }
+
     if (!append) {
       state.personMediaItems = [];
       state.personMediaTotal = 0;
@@ -6875,24 +6952,36 @@
     const params = new URLSearchParams({ offset: String(offset), limit: "60" });
     if (state.activeLocationId) params.set("vault", state.activeLocationId);
 
+    let endpoint;
+    if (uuids.length === 1) {
+      endpoint = `/api/people/${encodeURIComponent(uuids[0])}/media?${params}`;
+    } else {
+      uuids.forEach((u) => params.append("person_uuid", u));
+      params.set("match", matchMode);
+      endpoint = `/api/people/media?${params}`;
+    }
+
     let data;
     try {
-      data = await api(`/api/people/${encodeURIComponent(puuid)}/media?${params}`);
+      data = await api(endpoint);
     } catch (err) {
-      if (seq !== personMediaLoadSeq || state.activePersonUuid !== puuid) return;
+      if (seq !== personMediaLoadSeq || _peopleSelectionKey(state.activePersonUuids) !== selKey) return;
       gridEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load photos: ${escapeHtml(err.message)}</div>`;
       return;
     }
-    if (seq !== personMediaLoadSeq || state.activePersonUuid !== puuid) return;
+    if (seq !== personMediaLoadSeq || _peopleSelectionKey(state.activePersonUuids) !== selKey) return;
 
     const newItems = Array.isArray(data?.items) ? data.items : [];
     state.personMediaItems = append ? [...state.personMediaItems, ...newItems] : newItems;
     state.personMediaTotal = Number(data?.total || 0);
     state.personMediaHasMore = Boolean(data?.has_more);
-    renderPersonMediaGrid(data?.person || state.syncedPeople.find((p) => p.person_uuid === puuid) || null);
+    const respPeople = Array.isArray(data?.people)
+      ? data.people
+      : (data?.person ? [data.person] : uuids.map((u) => state.syncedPeople.find((p) => p.person_uuid === u)).filter(Boolean));
+    renderPersonMediaGrid(respPeople);
   }
 
-  async function loadPeopleView(preferredUuid = null) {
+  async function loadPeopleView(preferredUuids = null) {
     const seq = ++peopleLoadSeq;
     const listEl = $("#people-list");
     listEl.innerHTML = loadingMarkup("Loading synced people…");
@@ -6910,18 +6999,37 @@
 
     const people = Array.isArray(data?.people) ? data.people : [];
     state.syncedPeople = people;
-    const wanted = (preferredUuid || state.activePersonUuid || "").trim();
-    const validSelected = people.find((p) => p.person_uuid === wanted);
-    state.activePersonUuid = validSelected ? validSelected.person_uuid : (people[0]?.person_uuid || null);
+    const available = new Set(people.map((p) => p.person_uuid));
+    const hasPreferred = preferredUuids !== null && preferredUuids !== undefined;
+    const wanted = _normalizePersonUuids(hasPreferred ? preferredUuids : state.activePersonUuids);
+    const valid = wanted.filter((u) => available.has(u));
+    state.activePersonUuids = valid.length ? valid : (people.length ? [people[0].person_uuid] : []);
     renderPeopleList(people);
-    if (state.activePersonUuid) {
-      loadPersonMedia(state.activePersonUuid, false);
+    if (state.activePersonUuids.length) {
+      loadPersonMedia(state.activePersonUuids, false);
     }
   }
 
-  $("#people-refresh-btn").addEventListener("click", () => loadPeopleView(state.activePersonUuid));
+  $("#people-match-all")?.addEventListener("click", () => {
+    if (state.peopleMatchMode === "all") return;
+    state.peopleMatchMode = "all";
+    syncPeopleControlsUi();
+    loadPersonMedia(state.activePersonUuids, false);
+  });
+  $("#people-match-any")?.addEventListener("click", () => {
+    if (state.peopleMatchMode === "any") return;
+    state.peopleMatchMode = "any";
+    syncPeopleControlsUi();
+    loadPersonMedia(state.activePersonUuids, false);
+  });
+  $("#people-clear-btn")?.addEventListener("click", () => {
+    state.activePersonUuids = [];
+    syncPeopleControlsUi();
+    loadPersonMedia([], false);
+  });
+  $("#people-refresh-btn").addEventListener("click", () => loadPeopleView(state.activePersonUuids));
   $("#people-load-more-btn").addEventListener("click", () => {
-    if (state.activePersonUuid) loadPersonMedia(state.activePersonUuid, true);
+    if (state.activePersonUuids.length) loadPersonMedia(state.activePersonUuids, true);
   });
 
   // Contextual AI wiring (unified sheet + AI settings panel)

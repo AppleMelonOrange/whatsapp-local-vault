@@ -176,6 +176,7 @@ class EnrichmentManager:
         counts_ttl_s: float = 10.0,
         clock: Callable[[], float] | None = None,
         enrich_fns: dict[str, Callable[..., Any]] | None = None,
+        face_sync_fn: Callable[[Callable[[], bool]], dict[str, Any]] | None = None,
         scheduler_enabled: bool = True,
     ) -> None:
         self.vault_dir = Path(vault_dir)
@@ -186,6 +187,7 @@ class EnrichmentManager:
         self.mlx_lock = mlx_lock if mlx_lock is not None else get_mlx_lock()
         self.probe = probe if probe is not None else SystemHealthProbe()
         self._is_app_busy_fn = is_app_busy_fn
+        self._face_sync_fn = face_sync_fn
         self.fast_debounce_s = max(0.0, float(fast_debounce_s))
         self.poll_interval_s = max(0.05, float(poll_interval_s))
         self.counts_ttl_s = max(0.0, float(counts_ttl_s))
@@ -267,7 +269,9 @@ class EnrichmentManager:
             self._fast_pending_wake = True
             self._fast_due_ts = now + self.fast_debounce_s
             auto_enabled = bool(
-                self.settings.enrich_auto_fast or self.settings.enrich_auto_deep == "idle_ac"
+                self.settings.enrich_auto_fast
+                or self.settings.face_enrich_enabled
+                or self.settings.enrich_auto_deep == "idle_ac"
             )
             if (
                 self._scheduler_enabled
@@ -467,6 +471,30 @@ class EnrichmentManager:
             pending_check="evaluated",
         )
 
+    def _run_face_scan_step(self, should_stop: Callable[[], bool]) -> dict[str, Any] | None:
+        if not self.settings.face_enrich_enabled:
+            return None
+        try:
+            if self._face_sync_fn is not None:
+                return self._face_sync_fn(should_stop)
+            if "scan_vault_faces" in self._enrich_fns:
+                return self._enrich_fns["scan_vault_faces"](
+                    self.vault_dir,
+                    overlay_dir=self.overlay_dir,
+                    scope_days=int(self.settings.face_scan_scope_days),
+                    threshold=float(self.settings.face_match_threshold),
+                    margin=float(self.settings.face_match_margin),
+                    should_stop=should_stop,
+                )
+            from wa_vault.face_sync import FaceSyncManager
+
+            return FaceSyncManager(self.vault_dir, overlay_dir=self.overlay_dir).run_scan_if_idle(
+                self.settings,
+                should_stop=should_stop,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def _run_fast_impl(self, *, refresh: bool, source: str) -> dict[str, Any]:
         t0 = time.monotonic()
         odir = self.overlay_dir
@@ -504,6 +532,12 @@ class EnrichmentManager:
                 min_ts=cutoff_ts,
                 should_stop=fast_stop,
             )
+
+        # 1b. Optional offline face scan & matching (reads persisted seed vectors from enrich.sqlite).
+        if not fast_stop() and self.settings.face_enrich_enabled:
+            face_res = self._run_face_scan_step(fast_stop)
+            if face_res is not None:
+                stages["faces"] = face_res
 
         # 2. Opportunistic non-blocking MLX media work before Apple FM sees media text.
         if not fast_stop():
@@ -878,7 +912,11 @@ class EnrichmentManager:
                 fast_pending = self._fast_pending_wake
                 fast_due = self._fast_due_ts
             wait_s = self.poll_interval_s
-            if self.settings.enrich_auto_fast and fast_pending and fast_due is not None:
+            if (
+                (self.settings.enrich_auto_fast or self.settings.face_enrich_enabled)
+                and fast_pending
+                and fast_due is not None
+            ):
                 wait_s = min(wait_s, max(0.02, fast_due - self.clock()))
 
             self._wake_event.wait(timeout=wait_s)
@@ -888,10 +926,11 @@ class EnrichmentManager:
 
             now = self.clock()
             run_fast = False
+            run_faces_only = False
             app_busy = self._app_busy()
             with self._state_lock:
                 if (
-                    self.settings.enrich_auto_fast
+                    (self.settings.enrich_auto_fast or self.settings.face_enrich_enabled)
                     and self._fast_pending_wake
                     and self._fast_due_ts is not None
                     and now >= self._fast_due_ts
@@ -902,9 +941,15 @@ class EnrichmentManager:
                     else:
                         self._fast_pending_wake = False
                         self._fast_due_ts = None
-                        run_fast = True
+                        if self.settings.enrich_auto_fast:
+                            run_fast = True
+                        else:
+                            run_faces_only = True
             if run_fast:
                 self.run_tier("fast", source="auto")
+                app_busy = self._app_busy()
+            elif run_faces_only:
+                self._run_face_scan_step(lambda: self._cancel_event.is_set() or self._stop_event.is_set())
                 app_busy = self._app_busy()
 
             if (

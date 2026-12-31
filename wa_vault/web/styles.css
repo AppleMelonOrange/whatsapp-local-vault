@@ -4327,10 +4327,41 @@ code {
 }
 .people-gallery-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   margin-bottom: 12px;
+}
+.people-gallery-head-left {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.people-multi-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.people-match-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.people-match-toggle .btn {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 4px 10px;
+  font-size: 11px;
+}
+.people-match-toggle .btn.active {
+  background: var(--accent);
+  color: #fff;
 }
 .people-media-grid {
   display: grid;
