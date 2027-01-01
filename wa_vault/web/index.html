@@ -958,6 +958,8 @@
             </div>
             <div class="header-actions">
               <button id="media-sync-btn" type="button" class="btn btn-sm btn-primary">Sync Now</button>
+              <button id="media-visual-scan-btn" type="button" class="btn btn-sm btn-ghost">Find Similar</button>
+              <button id="media-visual-cancel-btn" type="button" class="btn btn-sm btn-ghost hidden">Pause</button>
               <button id="media-libraries-toggle-btn" type="button" class="btn btn-sm btn-ghost">Libraries</button>
             </div>
           </header>
@@ -965,7 +967,10 @@
           <!-- Live Per-Library Sync Status Strip -->
           <div id="media-status-strip" class="media-status-strip">
             <div id="media-lib-pills" class="media-lib-pills"></div>
-            <div id="media-sync-summary" class="media-sync-summary muted small"></div>
+            <div class="media-status-strip-right">
+              <div id="media-sync-summary" class="media-sync-summary muted small"></div>
+              <div id="media-visual-status" class="media-visual-status muted small hidden"></div>
+            </div>
           </div>
 
           <!-- Collapsible Multi-Library Manager -->
@@ -1037,6 +1042,7 @@
             <div class="media-filter-row">
               <div id="media-status-pills" class="filter-pills domain-filter-pills media-pills-group" role="group" aria-label="Status filter">
                 <button type="button" class="pill active" data-media-status="unsaved">Not Saved <span id="media-count-unsaved" class="pill-count">0</span></button>
+                <button type="button" class="pill pill-likely" data-media-status="likely">Likely <span id="media-count-likely" class="pill-count">0</span></button>
                 <button type="button" class="pill" data-media-status="queued">Queued <span id="media-count-queued" class="pill-count">0</span></button>
                 <button type="button" class="pill" data-media-status="saved">Saved <span id="media-count-saved" class="pill-count">0</span></button>
                 <button type="button" class="pill" data-media-status="ignored">Ignored <span id="media-count-ignored" class="pill-count">0</span></button>
@@ -1087,6 +1093,14 @@
         <!-- Sticky Bottom Bulk Save Bar -->
         <div id="media-bulk-bar" class="media-bulk-bar hidden" role="region" aria-label="Bulk save to Apple Photos">
           <div id="media-bulk-alert" class="media-bulk-alert hidden" role="status"></div>
+          <div id="media-bulk-likely-warn" class="media-bulk-likely-warn hidden" role="alert">
+            <span id="media-bulk-likely-warn-text"></span>
+            <div class="media-bulk-likely-warn-actions">
+              <button id="media-bulk-skip-likely-btn" type="button" class="btn btn-xs btn-primary">Skip Similar &amp; Save Rest</button>
+              <button id="media-bulk-save-anyway-btn" type="button" class="btn btn-xs btn-ghost">Save All Anyway</button>
+              <button id="media-bulk-likely-cancel-btn" type="button" class="btn btn-xs btn-ghost">Cancel</button>
+            </div>
+          </div>
           <div id="media-save-progress-wrap" class="media-save-progress-wrap hidden">
             <div class="row-between small">
               <span id="media-save-progress-text">Saving 0 / 0…</span>
@@ -1259,6 +1273,31 @@
       <span id="lightbox-photos-badge"></span>
       <button id="lightbox-triage-save-btn" type="button" class="btn btn-xs lightbox-jump">Mark to Save</button>
       <button id="lightbox-triage-ignore-btn" type="button" class="btn btn-xs lightbox-jump">Ignore</button>
+    </div>
+    <div id="lightbox-visual-compare" class="lightbox-visual-compare hidden" aria-label="Visual match comparison with Apple Photos">
+      <div class="lightbox-vc-header">
+        <span id="lightbox-vc-title" class="lightbox-vc-title">Likely already in Photos</span>
+        <button id="lightbox-vc-toggle-btn" type="button" class="btn btn-xs lightbox-jump">Hide</button>
+      </div>
+      <div id="lightbox-vc-body" class="lightbox-vc-body">
+        <div class="lightbox-vc-grid">
+          <div class="lightbox-vc-col">
+            <div class="lightbox-vc-col-label">WhatsApp Vault</div>
+            <div id="lightbox-vc-vault-specs" class="lightbox-vc-specs"></div>
+          </div>
+          <div class="lightbox-vc-col">
+            <div class="lightbox-vc-col-label">Apple Photos</div>
+            <div class="lightbox-vc-thumb-wrap">
+              <img id="lightbox-vc-photos-img" class="lightbox-vc-thumb hidden" alt="Apple Photos match preview">
+              <div id="lightbox-vc-photos-offline" class="lightbox-vc-offline hidden">Photos library offline — preview unavailable</div>
+            </div>
+            <div id="lightbox-vc-photos-specs" class="lightbox-vc-specs"></div>
+          </div>
+        </div>
+        <div class="lightbox-vc-actions">
+          <button id="lightbox-vc-ignore-btn" type="button" class="btn btn-sm lightbox-vc-ignore-btn">Ignore (Keep Photos Original)</button>
+        </div>
+      </div>
     </div>
     <div class="lightbox-actions">
       <button id="lightbox-jump" class="btn btn-sm btn-ghost lightbox-jump hidden" title="Jump to message in chat">Jump to message ↗</button>

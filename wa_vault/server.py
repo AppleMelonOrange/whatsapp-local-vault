@@ -953,6 +953,8 @@ def _make_handler(app: VaultApp):
                 return self._handle_faces_status(qs)
             if path == "/api/photos-sync/status":
                 return self._handle_photos_sync_status(qs)
+            if path.startswith("/api/photos-sync/asset-thumb/"):
+                return self._handle_photos_sync_asset_thumb(path, qs)
             if path == "/api/media":
                 return self._handle_media_gallery(qs)
             if path == "/api/people":
@@ -1063,6 +1065,10 @@ def _make_handler(app: VaultApp):
                 return self._handle_faces_cancel(qs)
             if path == "/api/photos-sync/sync":
                 return self._handle_photos_sync_start(qs)
+            if path == "/api/photos-sync/visual-scan":
+                return self._handle_photos_sync_visual_scan(qs)
+            if path == "/api/photos-sync/visual-scan/cancel":
+                return self._handle_photos_sync_visual_scan_cancel(qs)
             if path == "/api/photos-sync/test-library":
                 return self._handle_photos_sync_test_library(qs)
             if path == "/api/photos-sync/libraries":
@@ -3440,6 +3446,7 @@ def _make_handler(app: VaultApp):
                 sha = str(it.get("sha256") or "").strip().lower()
                 st = smap.get(sha)
                 it["photos_saved_libraries"] = list(st["photos_saved_libraries"]) if st else []
+                it["photos_visual_matches"] = list(st["photos_visual_matches"]) if st else []
                 it["photos_triage"] = st["photos_triage"] if st else None
 
         def _parse_bool_flag(self, raw: Any, default: bool = False) -> bool:
@@ -3501,7 +3508,9 @@ def _make_handler(app: VaultApp):
                         "limit": limit,
                         "counts": {
                             "unsaved": 0,
+                            "likely": 0,
                             "queued": 0,
+                            "queued_likely": 0,
                             "saved": 0,
                             "ignored": 0,
                             "total": 0,
@@ -3741,6 +3750,10 @@ def _make_handler(app: VaultApp):
                     return self._send_json({"ok": False, "error": "shas must be a list of SHA-256 strings."}, 400)
                 shas = [str(s) for s in shas]
 
+            skip_likely = body.get("skip_likely", False)
+            if not isinstance(skip_likely, bool):
+                return self._send_json({"ok": False, "error": "skip_likely must be a boolean."}, 400)
+
             mgr = app.get_photos_sync_manager(vdir)
             if mgr is None:
                 return self._send_json({"error": "No initialized vault at location."}, 404)
@@ -3748,9 +3761,83 @@ def _make_handler(app: VaultApp):
                 library_id.strip(),
                 album=album,
                 shas=shas,
+                skip_likely=skip_likely,
                 settings=app.settings,
             )
             self._send_json(payload, status=status_code)
+
+        def _handle_photos_sync_visual_scan(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            library_id = body.get("library_id")
+            if library_id is not None:
+                if not isinstance(library_id, str):
+                    return self._send_json({"ok": False, "error": "library_id must be a string."}, 400)
+                library_id = library_id.strip() or None
+            scope = body.get("scope", "full")
+            if not isinstance(scope, str):
+                return self._send_json({"ok": False, "error": "scope must be a string."}, 400)
+
+            mgr = app.get_photos_sync_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            status_code, payload = mgr.start_visual_scan(
+                library_id=library_id,
+                scope=scope,
+                settings=app.settings,
+            )
+            self._send_json(payload, status=status_code)
+
+        def _handle_photos_sync_visual_scan_cancel(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"ok": True, "cancelled": False})
+            mgr = app.get_photos_sync_manager(vdir)
+            cancelled = mgr.cancel_visual_scan() if mgr is not None else False
+            self._send_json({"ok": True, "cancelled": bool(cancelled)})
+
+        def _handle_photos_sync_asset_thumb(self, path: str, qs: dict[str, list[str]]) -> None:
+            rest = path[len("/api/photos-sync/asset-thumb/") :].strip("/")
+            parts = [unquote(seg) for seg in rest.split("/") if seg]
+            if len(parts) != 2:
+                return self._send_json({"error": "Expected /api/photos-sync/asset-thumb/<library_id>/<asset_uuid>."}, 400)
+            lib_id, asset_uuid = parts
+            if ".." in lib_id or ".." in asset_uuid or any(ord(c) < 32 or ord(c) == 127 for c in lib_id + asset_uuid):
+                return self._send_json({"error": "Invalid asset thumbnail path."}, 400)
+
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            mgr = (
+                app.get_photos_sync_manager(vdir)
+                if vdir is not None
+                else PhotosLibrarySyncManager(Path("."), settings=app.settings)
+            )
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            code, result = mgr.fetch_asset_preview_thumb(lib_id, asset_uuid)
+            if code == 200 and isinstance(result, (bytes, bytearray)):
+                raw = bytes(result)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "private, max-age=300")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self._send_json(result if isinstance(result, dict) else {"error": "Preview unavailable."}, status=code)
 
         def _handle_media_save_to_photos_cancel(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)

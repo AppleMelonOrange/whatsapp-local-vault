@@ -6,12 +6,14 @@
 SQLITE="/usr/bin/sqlite3"
 STAT="/usr/bin/stat"
 SHASUM="/usr/bin/shasum"
+SIPS="/usr/bin/sips"
+BASE64="/usr/bin/base64"
 AWK="/usr/bin/awk"
 MKTEMP="/usr/bin/mktemp"
 TR="/usr/bin/tr"
 
 usage() {
-  printf 'Usage: %s {test|stat|list|hash} <library_path>\n' "$0" >&2
+  printf 'Usage: %s {test|stat|list|hash|people|thumbs|preview-thumb} <library_path> [args...]\n' "$0" >&2
   exit 2
 }
 
@@ -239,7 +241,7 @@ if [ "$MODE" = "list" ]; then
   exit 0
 fi
 
-if [ "$MODE" = "hash" ]; then
+if [ "$MODE" = "hash" ] || [ "$MODE" = "thumbs" ] || [ "$MODE" = "preview-thumb" ]; then
   if [ -z "$LIB_PATH" ] || [ ! -e "$LIB_PATH" ]; then
     printf 'missing_path: Photos library path does not exist.\n' >&2
     exit 1
@@ -248,30 +250,229 @@ if [ "$MODE" = "hash" ]; then
     printf 'permission_denied: Permission denied accessing Photos library folder.\n' >&2
     exit 1
   fi
+fi
 
+is_safe_token() {
+  tok="$1"
+  case "$tok" in
+    ''|*/*|*\\*|*..*)
+      return 1
+      ;;
+  esac
+  has_ctrl=$(printf '%s' "$tok" | "$AWK" '{for (i=1; i<=length($0); i++) { c = substr($0, i, 1); if (c < " " || c == "\177") { print 1; exit } }}')
+  [ "$has_ctrl" = "1" ] && return 1
+  return 0
+}
+
+is_safe_rel_path() {
+  rel="$1"
+  allow_empty="${2:-0}"
+  if [ -z "$rel" ]; then
+    [ "$allow_empty" -eq 1 ] && return 0
+    return 1
+  fi
+  case "$rel" in
+    /*|*\\*)
+      return 1
+      ;;
+  esac
+  case "/$rel/" in
+    */../*|*/./*|*//*)
+      return 1
+      ;;
+  esac
+  has_ctrl=$(printf '%s' "$rel" | "$AWK" '{for (i=1; i<=length($0); i++) { c = substr($0, i, 1); if (c < " " || c == "\177") { print 1; exit } }}')
+  [ "$has_ctrl" = "1" ] && return 1
+  return 0
+}
+
+resolve_thumb_source() {
+  r_uuid="$1"
+  r_rel="$2"
+  r_kind="${3:-0}"
+
+  first_char=$(printf '%s' "$r_uuid" | "$AWK" '{print toupper(substr($0, 1, 1))}')
+  rel_dir=""
+  case "$r_rel" in
+    */*) rel_dir="${r_rel%/*}" ;;
+  esac
+
+  for sub in "$first_char" "$rel_dir"; do
+    [ -n "$sub" ] || continue
+    for deriv_dir in "$LIB_PATH/resources/derivatives/$sub" "$LIB_PATH/resources/derivatives/masters/$sub"; do
+      if [ -d "$deriv_dir" ]; then
+        for cand in \
+          "$deriv_dir/${r_uuid}_1_105_c.jpeg" "$deriv_dir/${r_uuid}_1_105_c"* \
+          "$deriv_dir/${r_uuid}_1_102_o.jpeg" "$deriv_dir/${r_uuid}_1_102_o"* \
+          "$deriv_dir/${r_uuid}_4_5005_c.jpeg" "$deriv_dir/${r_uuid}_4_5005_c"* \
+          "$deriv_dir/${r_uuid}_1_201_a"*; do
+          if [ -f "$cand" ] && [ -r "$cand" ]; then
+            printf '%s' "$cand"
+            return 0
+          fi
+        done
+      fi
+    done
+  done
+
+  if [ -n "$r_rel" ]; then
+    deriv_rel="$LIB_PATH/resources/derivatives/$r_rel"
+    if [ -f "$deriv_rel" ] && [ -r "$deriv_rel" ]; then
+      printf '%s' "$deriv_rel"
+      return 0
+    fi
+  fi
+
+  # Never fall back to full video originals when no derivative exists.
+  if [ "$r_kind" = "0" ] && [ -n "$r_rel" ]; then
+    if [ -f "$LIB_PATH/originals/$r_rel" ] && [ -r "$LIB_PATH/originals/$r_rel" ]; then
+      printf '%s' "$LIB_PATH/originals/$r_rel"
+      return 0
+    fi
+    if [ -f "$LIB_PATH/Masters/$r_rel" ] && [ -r "$LIB_PATH/Masters/$r_rel" ]; then
+      printf '%s' "$LIB_PATH/Masters/$r_rel"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if [ "$MODE" = "people" ]; then
+  if ! open_ro_photos_db; then
+    printf '%s: %s\n' "$OPEN_ERR_CODE" "$OPEN_ERR_MSG" >&2
+    exit 1
+  fi
+  has_df=$(run_sqlite "$RO_URI" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ZDETECTEDFACE';" 2>/dev/null || printf '0')
+  has_zp=$(run_sqlite "$RO_URI" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ZPERSON';" 2>/dev/null || printf '0')
+  case "$has_df" in ''|*[!0-9]*) has_df=0 ;; esac
+  case "$has_zp" in ''|*[!0-9]*) has_zp=0 ;; esac
+  if [ "$has_df" -eq 0 ] || [ "$has_zp" -eq 0 ]; then
+    exit 0
+  fi
+
+  df_cols=$(run_sqlite -separator '|' "$RO_URI" "PRAGMA table_info(ZDETECTEDFACE);" 2>/dev/null || true)
+  zp_cols=$(run_sqlite -separator '|' "$RO_URI" "PRAGMA table_info(ZPERSON);" 2>/dev/null || true)
+  has_df_person=$(printf '%s\n' "$df_cols" | "$AWK" -F'|' '$2 == "ZPERSONFORFACE" {f=1} END {print f+0}')
+  has_df_asset=$(printf '%s\n' "$df_cols" | "$AWK" -F'|' '$2 == "ZASSETFORFACE" {f=1} END {print f+0}')
+  has_zp_uuid=$(printf '%s\n' "$zp_cols" | "$AWK" -F'|' '$2 == "ZPERSONUUID" {f=1} END {print f+0}')
+  has_zp_merge=$(printf '%s\n' "$zp_cols" | "$AWK" -F'|' '$2 == "ZMERGETARGETPERSON" {f=1} END {print f+0}')
+  if [ "$has_df_person" -eq 0 ] || [ "$has_df_asset" -eq 0 ] || [ "$has_zp_uuid" -eq 0 ]; then
+    exit 0
+  fi
+
+  merge_join=""
+  person_uuid_raw="TRIM(p.ZPERSONUUID)"
+  if [ "$has_zp_merge" -gt 0 ]; then
+    merge_join="LEFT JOIN ZPERSON mp ON mp.Z_PK = p.ZMERGETARGETPERSON"
+    person_uuid_raw="COALESCE(NULLIF(TRIM(mp.ZPERSONUUID), ''), TRIM(p.ZPERSONUUID))"
+  fi
+
+  TAB=$(printf '\t')
+  ASSET_UUID_CLEAN="replace(replace(replace(TRIM(a.ZUUID), char(9), ''), char(10), ''), char(13), '')"
+  PERSON_UUID_CLEAN="replace(replace(replace($person_uuid_raw, char(9), ''), char(10), ''), char(13), '')"
+
+  run_sqlite -separator "$TAB" "$RO_URI" "
+    SELECT DISTINCT
+      'ASSET_PERSON',
+      $ASSET_UUID_CLEAN,
+      $PERSON_UUID_CLEAN
+    FROM ZDETECTEDFACE f
+    JOIN ZPERSON p ON p.Z_PK = f.ZPERSONFORFACE
+    $merge_join
+    JOIN $ASSET_TABLE a ON a.Z_PK = f.ZASSETFORFACE
+    WHERE a.ZKIND IN (0, 1)
+      AND COALESCE(a.ZTRASHEDSTATE, 0) = 0
+      AND COALESCE(a.ZHIDDEN, 0) = 0
+      AND a.ZUUID IS NOT NULL
+      AND TRIM(a.ZUUID) != ''
+      AND $person_uuid_raw IS NOT NULL
+      AND $person_uuid_raw != '';
+  "
+  exit 0
+fi
+
+if [ "$MODE" = "thumbs" ]; then
+  if [ ! -x "$SIPS" ]; then
+    printf 'sips_missing: /usr/bin/sips is required\n' >&2
+    exit 1
+  fi
+  TAB=$(printf '\t')
+  out_bmp="$TMP_DIR/t.bmp"
+  while IFS="$TAB" read -r t_uuid t_rel t_kind || [ -n "$t_uuid" ]; do
+    [ -n "$t_uuid" ] || continue
+    if ! is_safe_token "$t_uuid" || ! is_safe_rel_path "$t_rel" 1; then
+      printf 'MISS\t%s\n' "$t_uuid"
+      continue
+    fi
+    case "$t_kind" in
+      1) eff_kind=1 ;;
+      *) eff_kind=0 ;;
+    esac
+    src=$(resolve_thumb_source "$t_uuid" "$t_rel" "$eff_kind" || true)
+    if [ -z "$src" ]; then
+      printf 'MISS\t%s\n' "$t_uuid"
+      continue
+    fi
+    /bin/rm -f "$out_bmp"
+    if "$SIPS" -z 16 16 -s format bmp "$src" --out "$out_bmp" >/dev/null 2>&1 && [ -s "$out_bmp" ]; then
+      b64=$("$BASE64" < "$out_bmp" | "$TR" -d '\r\n')
+      if [ -n "$b64" ]; then
+        printf 'THUMB\t%s\t%s\n' "$t_uuid" "$b64"
+      else
+        printf 'MISS\t%s\n' "$t_uuid"
+      fi
+    else
+      printf 'MISS\t%s\n' "$t_uuid"
+    fi
+  done
+  exit 0
+fi
+
+if [ "$MODE" = "preview-thumb" ]; then
+  [ "$#" -ge 3 ] || usage
+  if [ ! -x "$SIPS" ]; then
+    printf 'sips_missing: /usr/bin/sips is required\n' >&2
+    exit 1
+  fi
+  P_UUID="$3"
+  P_REL="${4:-}"
+  if ! is_safe_token "$P_UUID" || ! is_safe_rel_path "$P_REL" 1; then
+    printf 'invalid_path: Invalid asset identifier or path.\n' >&2
+    exit 1
+  fi
+  # For preview-thumb, avoid sending raw video files to sips if no derivative exists.
+  p_kind=0
+  low_rel=$(printf '%s' "$P_REL" | "$AWK" '{print tolower($0)}')
+  case "$low_rel" in
+    *.mp4|*.mov|*.m4v|*.webm|*.3gp|*.mkv|*.avi)
+      p_kind=1
+      ;;
+  esac
+  src=$(resolve_thumb_source "$P_UUID" "$P_REL" "$p_kind" || true)
+  if [ -z "$src" ]; then
+    printf 'not_found: Preview thumbnail source not found.\n' >&2
+    exit 1
+  fi
+  out_jpg="$TMP_DIR/p.jpg"
+  /bin/rm -f "$out_jpg"
+  if ! "$SIPS" -Z 480 -s format jpeg -s formatOptions 75 "$src" --out "$out_jpg" >/dev/null 2>&1 || [ ! -s "$out_jpg" ]; then
+    printf 'not_found: Failed to render preview thumbnail.\n' >&2
+    exit 1
+  fi
+  b64=$("$BASE64" < "$out_jpg" | "$TR" -d '\r\n')
+  if [ -z "$b64" ]; then
+    printf 'not_found: Empty preview thumbnail output.\n' >&2
+    exit 1
+  fi
+  printf 'PREVIEW\t%s\n' "$b64"
+  exit 0
+fi
+
+if [ "$MODE" = "hash" ]; then
   TAB=$(printf '\t')
   while IFS="$TAB" read -r h_uuid h_rel || [ -n "$h_uuid" ]; do
     [ -n "$h_uuid" ] || continue
-    # Validate rel_orig_path: non-empty, no leading '/', no '..' segment, no backslash or control chars.
-    valid_rel=1
-    case "$h_rel" in
-      ''|/*|*\\*)
-        valid_rel=0
-        ;;
-    esac
-    case "/$h_rel/" in
-      */../*|*/./*|*//*)
-        valid_rel=0
-        ;;
-    esac
-    if [ "$valid_rel" -eq 1 ]; then
-      has_ctrl=$(printf '%s' "$h_rel" | "$AWK" '{for (i=1; i<=length($0); i++) { c = substr($0, i, 1); if (c < " " || c == "\177") { print 1; exit } }}')
-      if [ "$has_ctrl" = "1" ]; then
-        valid_rel=0
-      fi
-    fi
-
-    if [ "$valid_rel" -ne 1 ]; then
+    if ! is_safe_rel_path "$h_rel" 0; then
       printf 'MISS\t%s\n' "$h_uuid"
       continue
     fi

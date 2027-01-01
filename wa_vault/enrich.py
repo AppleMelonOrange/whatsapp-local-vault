@@ -886,6 +886,9 @@ CREATE TABLE IF NOT EXISTS photos_library_assets (
     mod_ts REAL,
     rel_orig_path TEXT NOT NULL DEFAULT '',
     sha256 TEXT,
+    dhash_hex TEXT,
+    color_sig BLOB,
+    visual_checked_at INTEGER,
     is_trashed INTEGER NOT NULL DEFAULT 0,
     is_hidden INTEGER NOT NULL DEFAULT 0,
     synced_at INTEGER NOT NULL,
@@ -917,12 +920,34 @@ CREATE TABLE IF NOT EXISTS photos_media_triage (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pmt_state ON photos_media_triage(state);
+
+CREATE TABLE IF NOT EXISTS photos_library_asset_people (
+    library_id TEXT NOT NULL,
+    asset_uuid TEXT NOT NULL,
+    person_uuid TEXT NOT NULL,
+    PRIMARY KEY (library_id, asset_uuid, person_uuid),
+    FOREIGN KEY (library_id, asset_uuid) REFERENCES photos_library_assets(library_id, asset_uuid) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_plap_lib_person
+    ON photos_library_asset_people(library_id, person_uuid);
+
+CREATE TABLE IF NOT EXISTS media_visual_fingerprints (
+    sha256 TEXT PRIMARY KEY,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    dhash_hex TEXT,
+    color_sig BLOB,
+    duration_s REAL NOT NULL DEFAULT 0,
+    fingerprinted_at INTEGER NOT NULL
+);
 """
 
 _PHOTOS_SYNC_TABLES: tuple[str, ...] = (
     "photos_library_assets",
     "photos_asset_matches",
     "photos_media_triage",
+    "photos_library_asset_people",
+    "media_visual_fingerprints",
 )
 
 
@@ -946,6 +971,11 @@ _WATERMARK_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "media_faces": (
         ("frame_idx", "INTEGER"),
+    ),
+    "photos_library_assets": (
+        ("dhash_hex", "TEXT"),
+        ("color_sig", "BLOB"),
+        ("visual_checked_at", "INTEGER"),
     ),
 }
 

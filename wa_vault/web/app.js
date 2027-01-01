@@ -197,7 +197,9 @@
     mediaTotal: 0,
     mediaCounts: {
       unsaved: 0,
+      likely: 0,
       queued: 0,
+      queued_likely: 0,
       saved: 0,
       ignored: 0,
       total: 0,
@@ -210,6 +212,8 @@
     photosSyncStatus: null,
     mediaBulkErrorsExpanded: false,
     mediaBulkAlert: null,
+    mediaBulkLikelyWarnOpen: false,
+    lightboxVisualCompareCollapsed: false,
     latestSnapshotDate: null,
     snapshotCount: 0,
     sourcesCache: [],
@@ -2888,7 +2892,9 @@
   }
   function closeLightbox() {
     lightboxFacesSeq++;
-    $("#lightbox").classList.add("hidden");
+    const lbEl = $("#lightbox");
+    lbEl.classList.add("hidden");
+    lbEl.classList.remove("has-visual-compare");
     const imgEl = $("#lightbox-img");
     imgEl.removeAttribute("src");
     imgEl.classList.remove("hidden");
@@ -2912,6 +2918,17 @@
     if (photosBar) photosBar.classList.add("hidden");
     const photosBadge = $("#lightbox-photos-badge");
     if (photosBadge) photosBadge.innerHTML = "";
+    const vcPanel = $("#lightbox-visual-compare");
+    if (vcPanel) vcPanel.classList.add("hidden");
+    const vcImg = $("#lightbox-vc-photos-img");
+    if (vcImg) {
+      vcImg.onload = null;
+      vcImg.onerror = null;
+      vcImg.removeAttribute("src");
+      vcImg.classList.add("hidden");
+    }
+    const vcOff = $("#lightbox-vc-photos-offline");
+    if (vcOff) vcOff.classList.add("hidden");
     state.lightboxStanzaId = null;
     state.lightboxChatJid = null;
     state.lightboxItems = [];
@@ -2942,7 +2959,9 @@
   let lbTouchIgnoreSwipe = false;
   $("#lightbox").addEventListener("touchstart", (ev) => {
     if (ev.touches.length !== 1) return;
-    lbTouchIgnoreSwipe = Boolean(ev.target && ev.target.closest && ev.target.closest("#lightbox-video"));
+    lbTouchIgnoreSwipe = Boolean(
+      ev.target && ev.target.closest && ev.target.closest("#lightbox-video, #lightbox-visual-compare"),
+    );
     lbTouchStartX = ev.touches[0].clientX;
     lbTouchStartY = ev.touches[0].clientY;
   }, { passive: true });
@@ -7026,6 +7045,11 @@
         poster: isVid ? mediaUrlFor(it.sha256, "thumb=1") : "",
         savedLibraries: Array.isArray(it.photos_saved_libraries) ? it.photos_saved_libraries : [],
         triage: it.photos_triage ?? null,
+        visualMatches: Array.isArray(it.photos_visual_matches) ? it.photos_visual_matches : [],
+        width: Number(it.width || 0),
+        height: Number(it.height || 0),
+        size: Number(it.size || 0),
+        latestTs: it.sent_ts ?? it.ts ?? 0,
       };
     });
 
@@ -7035,7 +7059,11 @@
       const playBadge = isVid
         ? `<span class="info-play-badge people-video-badge">${Number(it.msg_type) === 11 ? "GIF" : "▶ Video"}</span>`
         : "";
-      const photosBadge = renderPhotosStatusBadge(it.photos_saved_libraries, it.photos_triage);
+      const photosBadge = renderPhotosStatusBadge(
+        it.photos_saved_libraries,
+        it.photos_triage,
+        it.photos_visual_matches,
+      );
       const chatName = it.chat_name || it.chat_jid || "";
       const dateStr = fmtDate(it.sent_ts ?? it.ts);
       const aiAttr = aiTargetAttr(
@@ -7208,9 +7236,22 @@
   let prevSyncRunning = false;
   let prevSaveRunning = false;
   let prevSaveCount = 0;
+  let prevVisualRunning = false;
+  let prevVisualMatched = 0;
 
-  function renderPhotosStatusBadge(savedLibraries, triage, opts = {}) {
+  function formatMatchSimilarityPct(distance) {
+    const d = Number(distance);
+    if (!Number.isFinite(d)) return null;
+    return Math.max(0, Math.min(100, Math.round((1 - d) * 100)));
+  }
+
+  function renderPhotosStatusBadge(savedLibraries, triage, visualMatches = [], opts = {}) {
+    if (!Array.isArray(visualMatches) && visualMatches && typeof visualMatches === "object") {
+      opts = visualMatches;
+      visualMatches = [];
+    }
     const libs = Array.isArray(savedLibraries) ? savedLibraries : [];
+    const vMatches = Array.isArray(visualMatches) ? visualMatches : [];
     if (libs.length > 0) {
       const names = libs.map((l) => l.label || l.id).filter(Boolean);
       const text = libs.length === 1
@@ -7219,16 +7260,136 @@
       const title = `Saved in ${names.join(", ")}`;
       return `<span class="photos-status-badge photos-badge-saved" title="${escapeHtml(title)}">${escapeHtml(text)}</span>`;
     }
-    if (triage === "queued") {
-      return `<span class="photos-status-badge photos-badge-queued" title="Marked to save to Apple Photos">Queued</span>`;
-    }
     if (triage === "ignored") {
       return `<span class="photos-status-badge photos-badge-ignored" title="Ignored">Ignored</span>`;
     }
-    if (opts.showUnsaved) {
+    if (triage === "queued") {
+      if (vMatches.length > 0) {
+        const top = vMatches[0] || {};
+        const label = top.library_label || top.library_id || "Photos";
+        const pct = formatMatchSimilarityPct(top.distance);
+        const title = pct !== null
+          ? `Marked to save · Likely already in ${label} (~${pct}% similar)`
+          : `Marked to save · Likely already in ${label}`;
+        return `<span class="photos-status-badge photos-badge-queued-likely" title="${escapeHtml(title)}">Queued · ≈ Likely</span>`;
+      }
+      return `<span class="photos-status-badge photos-badge-queued" title="Marked to save to Apple Photos">Queued</span>`;
+    }
+    if (vMatches.length > 0) {
+      const top = vMatches[0] || {};
+      const label = top.library_label || top.library_id || "Photos";
+      const pct = formatMatchSimilarityPct(top.distance);
+      const text = vMatches.length === 1
+        ? `≈ Likely · ${label}`
+        : `≈ Likely · ${vMatches.length} libs`;
+      const title = pct !== null
+        ? `Likely already in ${label} (~${pct}% similar)`
+        : `Likely already in ${label}`;
+      return `<span class="photos-status-badge photos-badge-likely" title="${escapeHtml(title)}">${escapeHtml(text)}</span>`;
+    }
+    if (opts && opts.showUnsaved) {
       return `<span class="photos-status-badge photos-badge-unsaved" title="Not yet saved in Apple Photos">Not Saved</span>`;
     }
     return "";
+  }
+
+  function updateLightboxVisualCompare(sha, item) {
+    const lbEl = $("#lightbox");
+    const panel = $("#lightbox-visual-compare");
+    const titleEl = $("#lightbox-vc-title");
+    const bodyEl = $("#lightbox-vc-body");
+    const toggleBtn = $("#lightbox-vc-toggle-btn");
+    const vaultSpecsEl = $("#lightbox-vc-vault-specs");
+    const photosImg = $("#lightbox-vc-photos-img");
+    const photosOffline = $("#lightbox-vc-photos-offline");
+    const photosSpecsEl = $("#lightbox-vc-photos-specs");
+    const ignoreBtn = $("#lightbox-vc-ignore-btn");
+    if (!panel || !lbEl) return;
+
+    const savedLibs = item?.savedLibraries ?? item?.saved_libraries ?? item?.photos_saved_libraries ?? [];
+    const visualMatches = item?.visualMatches ?? item?.visual_matches ?? item?.photos_visual_matches ?? [];
+    const triage = item?.triage ?? item?.photos_triage ?? null;
+
+    if (!sha || (Array.isArray(savedLibs) && savedLibs.length > 0) || !Array.isArray(visualMatches) || !visualMatches.length) {
+      panel.classList.add("hidden");
+      lbEl.classList.remove("has-visual-compare");
+      if (photosImg) {
+        photosImg.onload = null;
+        photosImg.onerror = null;
+        photosImg.removeAttribute("src");
+        photosImg.classList.add("hidden");
+      }
+      if (photosOffline) photosOffline.classList.add("hidden");
+      return;
+    }
+
+    const match = visualMatches[0] || {};
+    const libLabel = match.library_label || match.library_id || "Photos";
+    const pct = formatMatchSimilarityPct(match.distance);
+    if (titleEl) {
+      titleEl.textContent = pct !== null
+        ? `Likely already in Photos (${libLabel}) · ~${pct}% similar`
+        : `Likely already in Photos (${libLabel})`;
+    }
+
+    if (vaultSpecsEl) {
+      const vw = Number(item?.width || 0);
+      const vh = Number(item?.height || 0);
+      const vParts = [];
+      if (vw > 0 && vh > 0) vParts.push(`${vw}×${vh}`);
+      if (Number(item?.size || 0) > 0) vParts.push(fmtBytes(item.size));
+      const vTs = item?.latestTs ?? item?.latest_ts ?? item?.sent_ts ?? item?.ts;
+      if (vTs) vParts.push(fmtDate(vTs));
+      vaultSpecsEl.textContent = vParts.length ? vParts.join(" · ") : "Specs unavailable";
+    }
+
+    if (photosSpecsEl) {
+      const pw = Number(match.width || 0);
+      const ph = Number(match.height || 0);
+      const pParts = [];
+      if (pw > 0 && ph > 0) pParts.push(`${pw}×${ph}`);
+      if (Number(match.orig_size || 0) > 0) pParts.push(fmtBytes(match.orig_size));
+      if (match.created_ts) pParts.push(fmtDate(match.created_ts));
+      photosSpecsEl.textContent = pParts.length ? pParts.join(" · ") : "Specs unavailable";
+    }
+
+    if (photosImg && photosOffline) {
+      photosImg.onload = null;
+      photosImg.onerror = null;
+      photosImg.classList.add("hidden");
+      photosOffline.classList.add("hidden");
+      if (match.library_id && match.asset_uuid) {
+        const thumbUrl = `/api/photos-sync/asset-thumb/${encodeURIComponent(match.library_id)}/${encodeURIComponent(match.asset_uuid)}${vaultQueryParam("?")}`;
+        photosImg.onload = () => {
+          photosImg.classList.remove("hidden");
+          photosOffline.classList.add("hidden");
+        };
+        photosImg.onerror = () => {
+          photosImg.classList.add("hidden");
+          photosImg.removeAttribute("src");
+          photosOffline.classList.remove("hidden");
+        };
+        photosImg.src = thumbUrl;
+      } else {
+        photosImg.removeAttribute("src");
+        photosOffline.classList.remove("hidden");
+      }
+    }
+
+    if (ignoreBtn) {
+      const isIgnored = triage === "ignored";
+      ignoreBtn.disabled = isIgnored;
+      ignoreBtn.textContent = isIgnored
+        ? "Ignored (Photos Original Kept)"
+        : "Ignore (Keep Photos Original)";
+    }
+
+    const collapsed = Boolean(state.lightboxVisualCompareCollapsed);
+    if (bodyEl) bodyEl.classList.toggle("hidden", collapsed);
+    if (toggleBtn) toggleBtn.textContent = collapsed ? "Show" : "Hide";
+
+    panel.classList.remove("hidden");
+    lbEl.classList.add("has-visual-compare");
   }
 
   function updateLightboxPhotosBar(sha, meta = null) {
@@ -7241,14 +7402,16 @@
     if (!sha) {
       bar.classList.add("hidden");
       badgeEl.innerHTML = "";
+      updateLightboxVisualCompare(null, null);
       return;
     }
 
     const item = (state.lightboxIndex >= 0 && state.lightboxItems[state.lightboxIndex]) || meta || {};
     const savedLibs = item.savedLibraries ?? item.saved_libraries ?? item.photos_saved_libraries ?? [];
     const triage = item.triage ?? item.photos_triage ?? null;
+    const visualMatches = item.visualMatches ?? item.visual_matches ?? item.photos_visual_matches ?? [];
 
-    badgeEl.innerHTML = renderPhotosStatusBadge(savedLibs, triage, { showUnsaved: true });
+    badgeEl.innerHTML = renderPhotosStatusBadge(savedLibs, triage, visualMatches, { showUnsaved: true });
     if (triage === "queued") {
       saveBtn.textContent = "Unmark";
       saveBtn.dataset.triageState = "clear";
@@ -7264,6 +7427,7 @@
       ignoreBtn.dataset.triageState = "ignored";
     }
     bar.classList.remove("hidden");
+    updateLightboxVisualCompare(sha, item);
   }
 
   function applyLightboxTriageToViews(sha, newTriage) {
@@ -7290,6 +7454,7 @@
         const badgeHtml = renderPhotosStatusBadge(
           state.personMediaItems[peopleIdx].photos_saved_libraries,
           newTriage,
+          state.personMediaItems[peopleIdx].photos_visual_matches,
         );
         if (badgeHtml) peopleCard.insertAdjacentHTML("beforeend", badgeHtml);
       }
@@ -7301,6 +7466,10 @@
     if (mediaIdx >= 0) {
       const it = state.mediaItems[mediaIdx];
       applyItemTriageLocal(it, newTriage);
+      const cardEl = document.querySelector(`#media-gallery-grid .media-card[data-media-idx="${mediaIdx}"]`);
+      updateMediaCardElementInPlace(cardEl, it);
+      renderMediaGalleryCounts();
+      renderMediaBulkBar();
       if (state.view === "media") {
         refreshMediaGalleryInPlace();
       }
@@ -7338,6 +7507,17 @@
   $("#lightbox-triage-ignore-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
     handleLightboxTriageClick(ev.currentTarget.dataset.triageState || "ignored");
+  });
+  $("#lightbox-vc-ignore-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    handleLightboxTriageClick("ignored");
+  });
+  $("#lightbox-vc-toggle-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    state.lightboxVisualCompareCollapsed = !state.lightboxVisualCompareCollapsed;
+    const bodyEl = $("#lightbox-vc-body");
+    if (bodyEl) bodyEl.classList.toggle("hidden", state.lightboxVisualCompareCollapsed);
+    ev.currentTarget.textContent = state.lightboxVisualCompareCollapsed ? "Show" : "Hide";
   });
 
   function fmtRelativeTime(rawTs) {
@@ -7456,7 +7636,12 @@
         const locDesc = lib.mode === "ssh"
           ? `SSH · ${lib.ssh_host || "—"} : ${lib.library_path}`
           : `Local · ${lib.library_path}`;
-        const countsText = `${Number(lib.matched_count || 0).toLocaleString()} matched · ${Number(lib.asset_count || 0).toLocaleString()} assets`;
+        const visMatched = Number(lib.visual_matched_count || 0);
+        const visIndexed = Number(lib.visual_indexed_count || 0);
+        const visNote = (visMatched > 0 || visIndexed > 0)
+          ? ` · ${visMatched.toLocaleString()} similar`
+          : "";
+        const countsText = `${Number(lib.matched_count || 0).toLocaleString()} matched · ${Number(lib.asset_count || 0).toLocaleString()} assets${visNote}`;
         return `
           <div class="media-library-row" data-lib-id="${escapeHtml(lib.id)}">
             <div class="media-library-row-main">
@@ -7536,6 +7721,68 @@
       syncBtn.textContent = syncRunning ? "Syncing…" : "Sync Now";
     }
 
+    const visualJob = (st && st.visual_job) || {};
+    const visualRunning = Boolean(visualJob.running);
+    const visualScanBtn = $("#media-visual-scan-btn");
+    const visualCancelBtn = $("#media-visual-cancel-btn");
+    const visualStatusEl = $("#media-visual-status");
+
+    if (visualScanBtn) {
+      visualScanBtn.disabled = visualRunning || !libs.length;
+      visualScanBtn.textContent = visualRunning ? "Scanning Similar…" : "Find Similar";
+    }
+    if (visualCancelBtn) {
+      visualCancelBtn.classList.toggle("hidden", !visualRunning);
+    }
+    if (visualStatusEl) {
+      let vText = "";
+      let vCls = "media-visual-status muted small";
+      if (visualRunning) {
+        const rawPass = visualJob.pass_name || "";
+        const passLabel = rawPass === "people"
+          ? "People pass"
+          : (rawPass === "full" ? "Full scan" : (rawPass || "Scanning"));
+        const assetsDone = Number(visualJob.assets_done || 0);
+        const assetsTotal = Number(visualJob.assets_total || 0);
+        const vaultDone = Number(visualJob.vault_done || 0);
+        const vaultTotal = Number(visualJob.vault_total || 0);
+        const done = assetsTotal > 0 ? assetsDone : vaultDone;
+        const total = assetsTotal > 0 ? assetsTotal : vaultTotal;
+        const visMatched = Number(visualJob.matched || 0);
+        vText = total > 0
+          ? `${passLabel}: ${done.toLocaleString()} / ${total.toLocaleString()} · ${visMatched.toLocaleString()} similar`
+          : `${passLabel}… · ${visMatched.toLocaleString()} similar`;
+        vCls += " is-running";
+      } else if (visualJob.error_code === "host_unreachable") {
+        vText = "Similar scan paused (library offline — resumes when online)";
+        vCls += " is-warn";
+      } else if (visualJob.error_code === "cancelled") {
+        const libMatched = libs.reduce((sum, l) => sum + Number(l.visual_matched_count || 0), 0);
+        const simFound = Number(visualJob.matched || 0) || libMatched;
+        vText = simFound > 0
+          ? `Similar scan paused · ${simFound.toLocaleString()} similar found`
+          : "Similar scan paused";
+        vCls += " is-warn";
+      } else if (visualJob.error) {
+        vText = `Similar scan error: ${visualJob.error}`;
+        vCls += " is-err";
+      } else {
+        const libMatched = libs.reduce((sum, l) => sum + Number(l.visual_matched_count || 0), 0);
+        const libIndexed = libs.reduce((sum, l) => sum + Number(l.visual_indexed_count || 0), 0);
+        const simFound = Number(visualJob.matched || 0) || libMatched;
+        if (simFound > 0 || libIndexed > 0) {
+          vText = `${simFound.toLocaleString()} similar found`;
+        }
+      }
+      if (vText) {
+        visualStatusEl.textContent = vText;
+        visualStatusEl.className = vCls;
+      } else {
+        visualStatusEl.textContent = "";
+        visualStatusEl.className = "media-visual-status muted small hidden";
+      }
+    }
+
     populateMediaLibrarySelects(libs);
     renderMediaLibrariesManager(st);
 
@@ -7560,18 +7807,25 @@
     const saveJob = (st && st.save_job) || {};
     const saveRunning = Boolean(saveJob.running);
     const savedCount = Number(saveJob.saved || 0);
+    const visualJob = (st && st.visual_job) || {};
+    const visualRunning = Boolean(visualJob.running);
+    const visualMatched = Number(visualJob.matched || 0);
 
     const syncFinished = prevSyncRunning && !syncRunning;
     const saveFinished = prevSaveRunning && !saveRunning;
     const saveProgressed = saveRunning && savedCount !== prevSaveCount;
+    const visualFinished = prevVisualRunning && !visualRunning;
+    const visualProgressed = visualRunning && visualMatched !== prevVisualMatched;
 
     prevSyncRunning = syncRunning;
     prevSaveRunning = saveRunning;
     prevSaveCount = savedCount;
+    prevVisualRunning = visualRunning;
+    prevVisualMatched = visualMatched;
 
     applyPhotosSyncStatus(st);
 
-    if ((syncFinished || saveFinished || saveProgressed) && state.view === "media") {
+    if ((syncFinished || saveFinished || saveProgressed || visualFinished || visualProgressed) && state.view === "media") {
       refreshMediaGalleryInPlace();
     }
     if (saveFinished && saveJob.error && Number(saveJob.failed || 0) === 0) {
@@ -7579,7 +7833,7 @@
     }
 
     if (schedulePoll) {
-      const activeJob = syncRunning || saveRunning;
+      const activeJob = syncRunning || saveRunning || visualRunning;
       const isMediaView = state.view === "media" && $("#view-media")?.classList.contains("active");
       if (activeJob || isMediaView) {
         const delay = activeJob ? 1500 : 30000;
@@ -7694,6 +7948,7 @@
 
     const cntMap = {
       unsaved: "#media-count-unsaved",
+      likely: "#media-count-likely",
       queued: "#media-count-queued",
       saved: "#media-count-saved",
       ignored: "#media-count-ignored",
@@ -7772,6 +8027,20 @@
       clearBtn.disabled = queued === 0 || running;
     }
 
+    const warnEl = $("#media-bulk-likely-warn");
+    const warnTextEl = $("#media-bulk-likely-warn-text");
+    const queuedLikely = Number(c.queued_likely || 0);
+    if (queued === 0 || queuedLikely === 0 || running) {
+      state.mediaBulkLikelyWarnOpen = false;
+    }
+    if (warnEl) {
+      const showWarn = Boolean(state.mediaBulkLikelyWarnOpen) && queued > 0 && queuedLikely > 0 && !running;
+      warnEl.classList.toggle("hidden", !showWarn);
+      if (showWarn && warnTextEl) {
+        warnTextEl.textContent = `${queuedLikely.toLocaleString()} of ${queued.toLocaleString()} queued items look similar to existing Photos originals (e.g. AirDrop/camera full-res).`;
+      }
+    }
+
     const progWrap = $("#media-save-progress-wrap");
     const progText = $("#media-save-progress-text");
     const progBar = $("#media-save-progress-bar");
@@ -7815,6 +8084,15 @@
     }
   }
 
+  function itemHasVisualMatch(it) {
+    const vMatches = Array.isArray(it?.visual_matches) ? it.visual_matches : [];
+    if (!vMatches.length) return false;
+    if (state.mediaLibraryId) {
+      return vMatches.some((m) => m.library_id === state.mediaLibraryId);
+    }
+    return true;
+  }
+
   function applyItemTriageLocal(it, newTriage) {
     const oldStatus = it.status;
     it.triage = newTriage;
@@ -7822,9 +8100,12 @@
     const isSaved = state.mediaLibraryId
       ? savedLibs.some((l) => l.id === state.mediaLibraryId)
       : savedLibs.length > 0;
+    const hasVisual = !isSaved && itemHasVisualMatch(it);
     const newStatus = isSaved
       ? "saved"
-      : (newTriage === "queued" ? "queued" : (newTriage === "ignored" ? "ignored" : "unsaved"));
+      : (newTriage === "queued"
+        ? "queued"
+        : (newTriage === "ignored" ? "ignored" : (hasVisual ? "likely" : "unsaved")));
     it.status = newStatus;
 
     if (oldStatus !== newStatus && state.mediaCounts) {
@@ -7837,9 +8118,15 @@
       const sz = Number(it.size || 0);
       if (oldStatus === "queued") {
         state.mediaCounts.queued_bytes = Math.max(0, Number(state.mediaCounts.queued_bytes || 0) - sz);
+        if (hasVisual && typeof state.mediaCounts.queued_likely === "number") {
+          state.mediaCounts.queued_likely = Math.max(0, state.mediaCounts.queued_likely - 1);
+        }
       }
       if (newStatus === "queued") {
         state.mediaCounts.queued_bytes = Number(state.mediaCounts.queued_bytes || 0) + sz;
+        if (hasVisual) {
+          state.mediaCounts.queued_likely = Number(state.mediaCounts.queued_likely || 0) + 1;
+        }
       }
     }
   }
@@ -7859,7 +8146,7 @@
     const bottomLeft = cardEl.querySelector(".media-card-bottom-left");
     if (bottomLeft) {
       bottomLeft.querySelector(".photos-status-badge")?.remove();
-      const badgeHtml = renderPhotosStatusBadge(it.saved_libraries, it.triage);
+      const badgeHtml = renderPhotosStatusBadge(it.saved_libraries, it.triage, it.visual_matches);
       if (badgeHtml) bottomLeft.insertAdjacentHTML("afterbegin", badgeHtml);
     }
   }
@@ -7962,7 +8249,9 @@
     if (!state.mediaItems.length) {
       const msg = state.mediaStatus === "unsaved"
         ? "No unsaved media matches your filters."
-        : "No media items match your current filters.";
+        : (state.mediaStatus === "likely"
+          ? "No likely duplicate media matches your filters."
+          : "No media items match your current filters.");
       gridEl.innerHTML = `<div class="muted small" style="padding:24px 0">${msg}</div>`;
       moreWrap.classList.add("hidden");
       state.mediaLightboxItems = [];
@@ -7983,6 +8272,11 @@
         poster: isVid ? mediaUrlFor(it.sha256, "thumb=1") : "",
         savedLibraries: Array.isArray(it.saved_libraries) ? it.saved_libraries : [],
         triage: it.triage ?? null,
+        visualMatches: Array.isArray(it.visual_matches) ? it.visual_matches : [],
+        width: Number(it.width || 0),
+        height: Number(it.height || 0),
+        size: Number(it.size || 0),
+        latestTs: it.latest_ts ?? 0,
       };
     });
     state.mediaLightboxItems = lbItems;
@@ -7992,7 +8286,7 @@
       const thumbUrl = mediaUrlFor(it.sha256, "thumb=1");
       const isQueued = it.triage === "queued";
       const isIgnored = it.status === "ignored" || it.triage === "ignored";
-      const photosBadge = renderPhotosStatusBadge(it.saved_libraries, it.triage);
+      const photosBadge = renderPhotosStatusBadge(it.saved_libraries, it.triage, it.visual_matches);
       const named = Array.isArray(it.named_people) ? it.named_people : [];
       const faceCount = Number(it.face_count || 0);
       let facePill = "";
@@ -8161,6 +8455,33 @@
   }
 
   $("#media-sync-btn").addEventListener("click", () => startPhotosSync(null));
+  $("#media-visual-scan-btn").addEventListener("click", async () => {
+    const btn = $("#media-visual-scan-btn");
+    if (btn) btn.disabled = true;
+    try {
+      await api("/api/photos-sync/visual-scan" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ scope: "full" }),
+      });
+      await loadPhotosSyncStatus({ schedulePoll: true });
+      showToast("Visual similarity scan started");
+    } catch (err) {
+      showToast(`Visual scan failed: ${err.message}`);
+      await loadPhotosSyncStatus({ schedulePoll: true });
+    }
+  });
+  $("#media-visual-cancel-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/photos-sync/visual-scan/cancel" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await loadPhotosSyncStatus({ schedulePoll: true });
+      showToast("Pausing visual similarity scan…");
+    } catch (err) {
+      showToast(`Pause failed: ${err.message}`);
+    }
+  });
   $("#media-libraries-toggle-btn").addEventListener("click", () => {
     state.mediaLibrariesOpen = !state.mediaLibrariesOpen;
     $("#media-libraries-panel").classList.toggle("hidden", !state.mediaLibrariesOpen);
@@ -8366,7 +8687,7 @@
   });
   $("#media-bulk-library").addEventListener("change", () => renderMediaBulkBar());
 
-  async function startBulkSaveToPhotos(overrideShas = null, overrideLibId = null, overrideAlbum = null) {
+  async function startBulkSaveToPhotos(overrideShas = null, overrideLibId = null, overrideAlbum = null, { skipLikely = null } = {}) {
     const library_id = overrideLibId || ($("#media-bulk-library")?.value || "").trim();
     const bulkAlbumEl = $("#media-bulk-album");
     const album = overrideAlbum !== null
@@ -8376,8 +8697,18 @@
       setMediaBulkAlert("warn", "Select a target Apple Photos library first.");
       return;
     }
+    if (!overrideShas && skipLikely === null) {
+      const queued = Number(state.mediaCounts?.queued || 0);
+      const queuedLikely = Number(state.mediaCounts?.queued_likely || 0);
+      if (queued > 0 && queuedLikely > 0) {
+        state.mediaBulkLikelyWarnOpen = true;
+        renderMediaBulkBar();
+        return;
+      }
+    }
+    state.mediaBulkLikelyWarnOpen = false;
     setMediaBulkAlert("", "");
-    const payload = { library_id };
+    const payload = { library_id, skip_likely: Boolean(skipLikely) };
     if (album !== null && album !== undefined) payload.album = album;
     if (Array.isArray(overrideShas) && overrideShas.length) payload.shas = overrideShas;
 
@@ -8398,6 +8729,8 @@
       } else if (err.status === 409 && code === "save_in_progress") {
         setMediaBulkAlert("warn", err.data?.error || "A save job is already in progress.");
         loadPhotosSyncStatus({ schedulePoll: true });
+      } else if (err.status === 400 && code === "empty_queue" && skipLikely) {
+        setMediaBulkAlert("warn", err.data?.error || "All queued items were skipped because they look similar to existing Photos originals.");
       } else {
         setMediaBulkAlert("err", err.message || "Failed to start bulk save.");
       }
@@ -8406,6 +8739,16 @@
   }
 
   $("#media-bulk-save-btn").addEventListener("click", () => startBulkSaveToPhotos());
+  $("#media-bulk-skip-likely-btn").addEventListener("click", () => {
+    startBulkSaveToPhotos(null, null, null, { skipLikely: true });
+  });
+  $("#media-bulk-save-anyway-btn").addEventListener("click", () => {
+    startBulkSaveToPhotos(null, null, null, { skipLikely: false });
+  });
+  $("#media-bulk-likely-cancel-btn").addEventListener("click", () => {
+    state.mediaBulkLikelyWarnOpen = false;
+    renderMediaBulkBar();
+  });
 
   $("#media-bulk-export-btn").addEventListener("click", async () => {
     const btn = $("#media-bulk-export-btn");
