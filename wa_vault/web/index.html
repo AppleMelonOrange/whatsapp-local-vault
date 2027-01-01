@@ -917,12 +917,19 @@
                 <h2 id="people-selected-title" class="section-heading" style="margin:0"></h2>
                 <span id="people-selected-count" class="muted small"></span>
               </div>
-              <div id="people-multi-controls" class="people-multi-controls hidden">
-                <div class="people-match-toggle" role="group" aria-label="People filter mode">
-                  <button id="people-match-all" type="button" class="btn btn-xs active" data-people-match="all" title="Media containing all selected people together">All (AND)</button>
-                  <button id="people-match-any" type="button" class="btn btn-xs" data-people-match="any" title="Media containing any selected person">Any (OR)</button>
+              <div class="people-gallery-controls">
+                <div class="people-media-filter people-match-toggle" role="group" aria-label="Media type filter">
+                  <button id="people-media-all" type="button" class="btn btn-xs active" data-people-media="all" aria-pressed="true" title="Show photos and videos">All</button>
+                  <button id="people-media-photo" type="button" class="btn btn-xs" data-people-media="photo" aria-pressed="false" title="Show photos only">Photos</button>
+                  <button id="people-media-video" type="button" class="btn btn-xs" data-people-media="video" aria-pressed="false" title="Show videos only">Videos</button>
                 </div>
-                <button id="people-clear-btn" type="button" class="btn btn-ghost btn-xs">Clear</button>
+                <div id="people-multi-controls" class="people-multi-controls hidden">
+                  <div class="people-match-toggle" role="group" aria-label="People filter mode">
+                    <button id="people-match-all" type="button" class="btn btn-xs active" data-people-match="all" title="Media containing all selected people together">All (AND)</button>
+                    <button id="people-match-any" type="button" class="btn btn-xs" data-people-match="any" title="Media containing any selected person">Any (OR)</button>
+                  </div>
+                  <button id="people-clear-btn" type="button" class="btn btn-ghost btn-xs">Clear</button>
+                </div>
               </div>
             </div>
             <div id="people-media-grid" class="people-media-grid"></div>

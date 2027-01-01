@@ -263,6 +263,23 @@ def _msg_base_select(table_prefix: str = "", *, negate_id: bool = False) -> str:
     """
 
 
+_PEOPLE_VIDEO_SQL = (
+    "(m.msg_type IN (2, 11) OR LOWER(COALESCE(NULLIF(m.media_mime, ''), b.mime, '')) LIKE 'video/%')"
+)
+
+
+def normalize_people_media_type(value: str | None) -> str:
+    """Normalize People gallery media_type filter to 'all', 'photo', or 'video'."""
+    norm = str(value or "").strip().lower()
+    if norm in ("", "all"):
+        return "all"
+    if norm in ("photo", "photos", "image", "images"):
+        return "photo"
+    if norm in ("video", "videos"):
+        return "video"
+    raise ValueError("media_type must be 'all', 'photo', or 'video'.")
+
+
 class LayeredVaultReader:
     """Strictly read-only unified reader over backup vault.sqlite + live Desktop overlay."""
 
@@ -1186,18 +1203,20 @@ class LayeredVaultReader:
         person_uuids: Sequence[str],
         *,
         match_mode: str = "all",
+        media_type: str = "all",
         chat_jid: str | None = None,
         offset: int = 0,
         limit: int = 60,
         visible_sql_fn: Callable[[str], str] | None = None,
     ) -> dict[str, Any] | None:
-        """Return paginated vault photos matched to one or more people across archive + live overlay."""
+        """Return paginated vault photos & videos matched to one or more people across archive + live overlay."""
         from wa_vault.face_sync import get_people_matched_shas, get_synced_people_by_uuids
 
         uniq = list(dict.fromkeys(str(u or "").strip() for u in person_uuids if str(u or "").strip()))
         if not uniq:
             return None
         mode = "any" if str(match_mode or "").strip().lower() in ("any", "or") else "all"
+        eff_media = normalize_people_media_type(media_type)
 
         people = get_synced_people_by_uuids(self.vault_dir, uniq)
         if len(people) != len(uniq):
@@ -1215,6 +1234,7 @@ class LayeredVaultReader:
                 "person": people[0],
                 "people": people,
                 "match_mode": mode,
+                "media_type": eff_media,
                 "total": 0,
                 "offset": eff_offset,
                 "limit": eff_limit,
@@ -1225,6 +1245,12 @@ class LayeredVaultReader:
         eff_chat = (chat_jid or "").strip() or None
         vis_clause = f" AND {visible_sql_fn('m')}" if visible_sql_fn is not None else ""
         chat_clause = " AND m.chat_jid = ?" if eff_chat else ""
+        if eff_media == "video":
+            media_clause = f" AND {_PEOPLE_VIDEO_SQL}"
+        elif eff_media == "photo":
+            media_clause = f" AND NOT {_PEOPLE_VIDEO_SQL}"
+        else:
+            media_clause = ""
 
         candidates: list[dict[str, Any]] = []
         for idx in range(0, len(shas), 500):
@@ -1251,7 +1277,7 @@ class LayeredVaultReader:
                             m.caption
                         FROM messages m
                         LEFT JOIN media_blobs b ON b.sha256 = m.media_sha256
-                        WHERE m.media_sha256 IN ({ph}){chat_clause}{vis_clause}
+                        WHERE m.media_sha256 IN ({ph}){chat_clause}{media_clause}{vis_clause}
                         """,
                         params,
                     ).fetchall()
@@ -1277,7 +1303,7 @@ class LayeredVaultReader:
                             m.caption
                         FROM {tbl} m
                         LEFT JOIN {blob_tbl} b ON b.sha256 = m.media_sha256
-                        WHERE m.media_sha256 IN ({ph}){chat_clause}{vis_clause}{not_dup}
+                        WHERE m.media_sha256 IN ({ph}){chat_clause}{media_clause}{vis_clause}{not_dup}
                         """,
                         params,
                     ).fetchall()
@@ -1321,6 +1347,7 @@ class LayeredVaultReader:
             "person": people[0],
             "people": people,
             "match_mode": mode,
+            "media_type": eff_media,
             "total": total,
             "offset": eff_offset,
             "limit": eff_limit,
@@ -1331,15 +1358,17 @@ class LayeredVaultReader:
         self,
         person_uuid: str,
         *,
+        media_type: str = "all",
         chat_jid: str | None = None,
         offset: int = 0,
         limit: int = 60,
         visible_sql_fn: Callable[[str], str] | None = None,
     ) -> dict[str, Any] | None:
-        """Return paginated vault photos matched to person_uuid across archive + live overlay."""
+        """Return paginated vault photos & videos matched to person_uuid across archive + live overlay."""
         return self.get_people_media(
             [person_uuid],
             match_mode="all",
+            media_type=media_type,
             chat_jid=chat_jid,
             offset=offset,
             limit=limit,

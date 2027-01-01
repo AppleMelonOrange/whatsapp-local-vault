@@ -1313,6 +1313,8 @@ def _person_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "person_uri": str(row["person_uri"] or ""),
         "sample_count": int(row["sample_count"] or 0),
         "matched_photo_count": int(row["matched_photo_count"] or 0),
+        "matched_image_count": int(row["matched_image_count"] or 0),
+        "matched_video_count": int(row["matched_video_count"] or 0),
         "synced_at": str(row["synced_at"] or ""),
     }
 
@@ -1322,7 +1324,7 @@ def list_synced_people(
     *,
     engine: str = DEFAULT_FACE_ENGINE,
 ) -> list[dict[str, Any]]:
-    """List synced Apple Photos people with matched photo counts from photos_people (SSOT)."""
+    """List synced Apple Photos people with matched photo & video counts from photos_people (SSOT)."""
     conn = _open_face_enrich_ro(vault_dir)
     if conn is None:
         return []
@@ -1336,10 +1338,14 @@ def list_synced_people(
                 p.person_uri,
                 p.sample_count,
                 COUNT(DISTINCT m.sha256) AS matched_photo_count,
+                COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NULL THEN m.sha256 END) AS matched_image_count,
+                COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NOT NULL THEN m.sha256 END) AS matched_video_count,
                 p.synced_at
             FROM photos_people p
             LEFT JOIN media_face_matches m
                 ON m.person_uuid = p.person_uuid AND m.engine = p.engine
+            LEFT JOIN media_faces f
+                ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
             WHERE p.engine = ?
             GROUP BY p.person_uuid
             ORDER BY matched_photo_count DESC, LOWER(p.display_name) ASC, p.person_uuid ASC
@@ -1374,10 +1380,14 @@ def get_synced_person(
                 p.person_uri,
                 p.sample_count,
                 COUNT(DISTINCT m.sha256) AS matched_photo_count,
+                COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NULL THEN m.sha256 END) AS matched_image_count,
+                COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NOT NULL THEN m.sha256 END) AS matched_video_count,
                 p.synced_at
             FROM photos_people p
             LEFT JOIN media_face_matches m
                 ON m.person_uuid = p.person_uuid AND m.engine = p.engine
+            LEFT JOIN media_faces f
+                ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
             WHERE p.engine = ? AND p.person_uuid = ?
             GROUP BY p.person_uuid
             """,
@@ -1479,10 +1489,14 @@ def get_synced_people_by_uuids(
                 p.person_uri,
                 p.sample_count,
                 COUNT(DISTINCT m.sha256) AS matched_photo_count,
+                COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NULL THEN m.sha256 END) AS matched_image_count,
+                COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NOT NULL THEN m.sha256 END) AS matched_video_count,
                 p.synced_at
             FROM photos_people p
             LEFT JOIN media_face_matches m
                 ON m.person_uuid = p.person_uuid AND m.engine = p.engine
+            LEFT JOIN media_faces f
+                ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
             WHERE p.engine = ? AND p.person_uuid IN ({placeholders})
             GROUP BY p.person_uuid
             """,

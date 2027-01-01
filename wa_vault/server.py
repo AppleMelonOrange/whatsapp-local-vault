@@ -66,6 +66,7 @@ from wa_vault.layered import (
     empty_source_breakdown,
     has_any_layer,
     has_vault_db,
+    normalize_people_media_type,
     resolve_overlay_dir,
 )
 from wa_vault.settings import (
@@ -3307,6 +3308,11 @@ def _make_handler(app: VaultApp):
             if raw_match not in ("all", "any", "and", "or"):
                 return self._send_json({"error": "match must be 'all' or 'any'."}, 400)
             match_mode = "any" if raw_match in ("any", "or") else "all"
+            raw_media = (qs.get("media_type", ["all"])[0] or "all").strip().lower()
+            try:
+                media_type = normalize_people_media_type(raw_media)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
@@ -3320,6 +3326,7 @@ def _make_handler(app: VaultApp):
                 payload = reader.get_people_media(
                     uuids,
                     match_mode=match_mode,
+                    media_type=media_type,
                     chat_jid=chat_jid,
                     offset=offset,
                     limit=limit,
@@ -3333,6 +3340,11 @@ def _make_handler(app: VaultApp):
         def _handle_person_media(self, person_uuid: str, qs: dict[str, list[str]]) -> None:
             if not person_uuid:
                 return self._send_json({"error": "Person not found."}, 404)
+            raw_media = (qs.get("media_type", ["all"])[0] or "all").strip().lower()
+            try:
+                media_type = normalize_people_media_type(raw_media)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
             vdir, ok = self._resolve_vdir(qs)
             if not ok:
                 return
@@ -3345,6 +3357,7 @@ def _make_handler(app: VaultApp):
             with LayeredVaultReader(vdir, odir) as reader:
                 payload = reader.get_person_media(
                     person_uuid,
+                    media_type=media_type,
                     chat_jid=chat_jid,
                     offset=offset,
                     limit=limit,

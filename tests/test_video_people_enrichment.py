@@ -579,5 +579,192 @@ class TestVideoPeopleVlmAndContextualSteps4And5(unittest.TestCase):
                     self.assertEqual(people_tail, "Alice")
 
 
+class TestPeopleMediaTypeFilter(unittest.TestCase):
+    def test_counts_layered_filter_http_and_ui_contract(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from wa_vault.face_sync import (
+            get_synced_people_by_uuids,
+            get_synced_person,
+            list_synced_people,
+        )
+        from wa_vault.server import create_server
+        from wa_vault.settings import AppSettings
+
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td) / "vault"
+            odir = vdir / "live_desktop"
+            init_vault_db(vdir)
+            init_vault_db(odir)
+            init_enrich_db(vdir)
+
+            sha_img = "1" * 64
+            sha_vid = "2" * 64
+            sha_gif = "3" * 64
+            sha_live_vid = "4" * 64
+
+            # Main archive: 1 photo + 1 mp4 video + 1 GIF (msg_type=11)
+            conn = connect_vault(vdir)
+            try:
+                conn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES ('c1@s.whatsapp.net', 'Family', 'dm', 1737000300.0)"
+                )
+                conn.execute(
+                    "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', 10, '11/1.jpg')",
+                    (sha_img,),
+                )
+                conn.execute(
+                    "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.mp4', 'video/mp4', 20, '22/2.mp4')",
+                    (sha_vid,),
+                )
+                conn.execute(
+                    "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.mp4', 'video/mp4', 30, '33/3.mp4')",
+                    (sha_gif,),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) "
+                    "VALUES ('c1@s.whatsapp.net', 'S-IMG', 1737000100.0, 0, 1, ?, 'image/jpeg', '11/1.jpg')",
+                    (sha_img,),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) "
+                    "VALUES ('c1@s.whatsapp.net', 'S-VID', 1737000200.0, 0, 2, ?, 'video/mp4', '22/2.mp4')",
+                    (sha_vid,),
+                )
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) "
+                    "VALUES ('c1@s.whatsapp.net', 'S-GIF', 1737000300.0, 0, 11, ?, 'video/mp4', '33/3.mp4')",
+                    (sha_gif,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Live overlay: 1 video
+            lconn = connect_vault(odir)
+            try:
+                lconn.execute(
+                    "INSERT INTO chats (chat_jid, display_name, chat_type, last_post_ts) VALUES ('c1@s.whatsapp.net', 'Family', 'dm', 1737000400.0)"
+                )
+                lconn.execute(
+                    "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.mp4', 'video/mp4', 40, '44/4.mp4')",
+                    (sha_live_vid,),
+                )
+                lconn.execute(
+                    "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) "
+                    "VALUES ('c1@s.whatsapp.net', 'S-LVID', 1737000400.0, 0, 2, ?, 'video/mp4', '44/4.mp4')",
+                    (sha_live_vid,),
+                )
+                lconn.commit()
+            finally:
+                lconn.close()
+
+            # Enrich DB: Alice matches photo + mp4 + GIF + live video; Bob matches only photo.
+            econn = connect_enrich(vdir)
+            try:
+                _insert_person(econn, "u-alice", "Alice", dim=0)
+                _insert_person(econn, "u-bob", "Bob", dim=1)
+                for sha, fidx in ((sha_img, None), (sha_vid, 0), (sha_gif, 0), (sha_live_vid, 1)):
+                    econn.execute(
+                        "INSERT INTO media_face_scans VALUES (?, ?, 1, 10, '2026-12-31T00:00:00Z')",
+                        (sha, DEFAULT_FACE_ENGINE),
+                    )
+                    _insert_video_face(
+                        econn, sha, 0, fidx, (0.2, 0.2, 0.2, 0.2), person_uuid="u-alice", score=0.9, dim=0
+                    )
+                _insert_video_face(
+                    econn, sha_img, 1, None, (0.6, 0.2, 0.2, 0.2), person_uuid="u-bob", score=0.88, dim=1
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            # 1. Per-person photo & video counts
+            ppl = list_synced_people(vdir)
+            alice = ppl[0]
+            bob = ppl[1]
+            self.assertEqual(alice["person_uuid"], "u-alice")
+            self.assertEqual(alice["matched_photo_count"], 4)
+            self.assertEqual(alice["matched_image_count"], 1)
+            self.assertEqual(alice["matched_video_count"], 3)
+            self.assertEqual(bob["person_uuid"], "u-bob")
+            self.assertEqual(bob["matched_photo_count"], 1)
+            self.assertEqual(bob["matched_image_count"], 1)
+            self.assertEqual(bob["matched_video_count"], 0)
+            self.assertEqual(get_synced_person(vdir, "u-alice")["matched_video_count"], 3)
+            self.assertEqual(
+                [p["matched_video_count"] for p in get_synced_people_by_uuids(vdir, ["u-bob", "u-alice"])],
+                [0, 3],
+            )
+
+            # 2. LayeredVaultReader SQL media_type filtering + pagination
+            with LayeredVaultReader(vdir, odir) as reader:
+                p_all = reader.get_person_media("u-alice", media_type="all")
+                p_photo = reader.get_person_media("u-alice", media_type="photo")
+                p_video = reader.get_person_media("u-alice", media_type="video", offset=0, limit=2)
+                p_video_p2 = reader.get_person_media("u-alice", media_type="video", offset=2, limit=2)
+                self.assertEqual(p_all["total"], 4)
+                self.assertEqual(p_photo["total"], 1)
+                self.assertEqual([it["sha256"] for it in p_photo["items"]], [sha_img])
+                self.assertEqual(p_video["total"], 3)
+                self.assertEqual(
+                    [it["sha256"] for it in p_video["items"]] + [it["sha256"] for it in p_video_p2["items"]],
+                    [sha_live_vid, sha_gif, sha_vid],
+                )
+                self.assertEqual(reader.get_people_media(["u-alice", "u-bob"], match_mode="all", media_type="video")["total"], 0)
+                self.assertEqual(reader.get_people_media(["u-alice", "u-bob"], match_mode="any", media_type="video")["total"], 3)
+                with self.assertRaises(ValueError):
+                    reader.get_person_media("u-alice", media_type="audio")
+
+            # 3. HTTP endpoints
+            srv = create_server(
+                vault_dir=vdir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=Path(td) / "locations.json",
+                settings=AppSettings(Path(td) / "settings.json"),
+                overlay_dir=odir,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def _get(path: str):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+                st, data = _get("/api/people")
+                self.assertEqual(st, 200)
+                self.assertEqual(data["people"][0]["matched_video_count"], 3)
+                self.assertEqual(data["people"][0]["matched_image_count"], 1)
+
+                st, data = _get("/api/people/u-alice/media?media_type=video")
+                self.assertEqual(st, 200)
+                self.assertEqual(data["total"], 3)
+                self.assertEqual(data["media_type"], "video")
+
+                st, data = _get("/api/people/media?person_uuid=u-alice&person_uuid=u-bob&match=any&media_type=photo")
+                self.assertEqual(st, 200)
+                self.assertEqual(data["total"], 1)
+                self.assertEqual(data["media_type"], "photo")
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/people/u-alice/media?media_type=invalid", timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 4. Frontend DOM & JS contract
+            root = Path(__file__).resolve().parent.parent
+            html = (root / "wa_vault/web/index.html").read_text(encoding="utf-8")
+            js = (root / "wa_vault/web/app.js").read_text(encoding="utf-8")
+            for token in ('id="people-media-all"', 'id="people-media-photo"', 'id="people-media-video"'):
+                self.assertIn(token, html)
+            for token in ("peopleMediaType", "personCountForMediaType", "people-video-badge", 'params.set("media_type"'):
+                self.assertIn(token, js)
+
+
 if __name__ == "__main__":
     unittest.main()

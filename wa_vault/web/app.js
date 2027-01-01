@@ -178,6 +178,7 @@
     syncedPeople: [],
     activePersonUuids: [],
     peopleMatchMode: "all",
+    peopleMediaType: "all",
     personMediaItems: [],
     personMediaTotal: 0,
     personMediaHasMore: false,
@@ -6817,16 +6818,41 @@
     return Array.from(new Set(arr.map((u) => String(u || "").trim()).filter(Boolean)));
   }
 
-  function _peopleSelectionKey(uuids, matchMode = state.peopleMatchMode) {
-    return `${_normalizePersonUuids(uuids).join(",")}|${matchMode}`;
+  function personCountForMediaType(person, mediaType = state.peopleMediaType) {
+    if (!person || typeof person !== "object") return 0;
+    if (mediaType === "video") return Number(person.matched_video_count || 0);
+    if (mediaType === "photo") return Number(person.matched_image_count || 0);
+    return Number(person.matched_photo_count || 0);
+  }
+
+  function _peopleSelectionKey(
+    uuids,
+    matchMode = state.peopleMatchMode,
+    mediaType = state.peopleMediaType,
+  ) {
+    return `${_normalizePersonUuids(uuids).join(",")}|${matchMode}|${mediaType}`;
   }
 
   function syncPeopleControlsUi() {
     const selected = new Set(state.activePersonUuids);
+    const byUuid = new Map((state.syncedPeople || []).map((p) => [p.person_uuid, p]));
     $$("#people-list .people-chip").forEach((el) => {
-      const isAct = selected.has(el.dataset.personUuid);
+      const puuid = el.dataset.personUuid;
+      const isAct = selected.has(puuid);
       el.classList.toggle("active", isAct);
       el.setAttribute("aria-pressed", isAct ? "true" : "false");
+      const person = byUuid.get(puuid);
+      if (person) {
+        const cnt = personCountForMediaType(person, state.peopleMediaType);
+        const cntEl = el.querySelector(".people-chip-count");
+        if (cntEl) cntEl.textContent = cnt.toLocaleString();
+        el.classList.toggle("people-chip-zero", cnt === 0 && state.peopleMediaType !== "all");
+      }
+    });
+    $$("[data-people-media]").forEach((btn) => {
+      const isAct = (btn.dataset.peopleMedia || "all") === state.peopleMediaType;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-pressed", isAct ? "true" : "false");
     });
     const multiWrap = $("#people-multi-controls");
     if (multiWrap) multiWrap.classList.toggle("hidden", state.activePersonUuids.length < 2);
@@ -6882,9 +6908,11 @@
     listEl.innerHTML = people.map((p) => {
       const isAct = selected.has(p.person_uuid);
       const active = isAct ? " active" : "";
-      const count = Number(p.matched_photo_count || 0).toLocaleString();
+      const rawCount = personCountForMediaType(p, state.peopleMediaType);
+      const zeroCls = rawCount === 0 && state.peopleMediaType !== "all" ? " people-chip-zero" : "";
+      const count = rawCount.toLocaleString();
       return `
-        <button type="button" class="people-chip${active}" data-person-uuid="${escapeHtml(p.person_uuid)}" aria-pressed="${isAct ? "true" : "false"}">
+        <button type="button" class="people-chip${active}${zeroCls}" data-person-uuid="${escapeHtml(p.person_uuid)}" aria-pressed="${isAct ? "true" : "false"}">
           <span class="people-chip-name">${escapeHtml(p.display_name)}</span>
           <span class="people-chip-count">${count}</span>
         </button>
@@ -6922,17 +6950,21 @@
     const names = peopleArr.map((p) => (p && p.display_name) || "Person");
     const sep = state.peopleMatchMode === "any" ? " / " : " + ";
     const label = names.length ? names.join(sep) : "Person";
+    const mediaType = state.peopleMediaType;
+    const totalNum = Number(state.personMediaTotal || 0);
+    const unitSing = mediaType === "video" ? "video" : (mediaType === "photo" ? "photo" : "item");
+    const unitPlur = `${unitSing}s`;
     titleEl.textContent = label;
-    countEl.textContent = `${Number(state.personMediaTotal || 0).toLocaleString()} matched item${state.personMediaTotal === 1 ? "" : "s"}`;
+    countEl.textContent = `${totalNum.toLocaleString()} matched ${totalNum === 1 ? unitSing : unitPlur}`;
 
     if (!state.personMediaItems.length) {
       let emptyMsg;
       if (names.length >= 2 && state.peopleMatchMode !== "any") {
-        emptyMsg = `No WhatsApp media found containing all of ${escapeHtml(names.join(", "))} together.`;
+        emptyMsg = `No matched WhatsApp ${unitPlur} found containing all of ${escapeHtml(names.join(", "))} together.`;
       } else if (names.length >= 2) {
-        emptyMsg = `No matched WhatsApp media found for any of ${escapeHtml(names.join(", "))} yet.`;
+        emptyMsg = `No matched WhatsApp ${unitPlur} found for any of ${escapeHtml(names.join(", "))} yet.`;
       } else {
-        emptyMsg = `No matched WhatsApp media found for ${escapeHtml(label)} yet.`;
+        emptyMsg = `No matched WhatsApp ${unitPlur} found for ${escapeHtml(label)} yet.`;
       }
       gridEl.innerHTML = `<div class="muted small" style="padding:20px 0">${emptyMsg}</div>`;
       moreWrap.classList.add("hidden");
@@ -6958,7 +6990,7 @@
       const isVid = isVideoMediaItem(it);
       const url = isVid ? mediaUrlFor(it.sha256, "thumb=1") : mediaUrlFor(it.sha256);
       const playBadge = isVid
-        ? `<span class="info-play-badge">${Number(it.msg_type) === 11 ? "GIF" : "▶"}</span>`
+        ? `<span class="info-play-badge people-video-badge">${Number(it.msg_type) === 11 ? "GIF" : "▶ Video"}</span>`
         : "";
       const chatName = it.chat_name || it.chat_jid || "";
       const dateStr = fmtDate(it.sent_ts ?? it.ts);
@@ -6998,7 +7030,8 @@
     const uuids = _normalizePersonUuids(personUuids);
     const seq = ++personMediaLoadSeq;
     const matchMode = state.peopleMatchMode;
-    const selKey = _peopleSelectionKey(uuids, matchMode);
+    const mediaType = state.peopleMediaType;
+    const selKey = _peopleSelectionKey(uuids, matchMode, mediaType);
     const galleryWrap = $("#people-gallery-wrap");
     const titleEl = $("#people-selected-title");
     const countEl = $("#people-selected-count");
@@ -7028,6 +7061,7 @@
 
     const offset = append ? state.personMediaItems.length : 0;
     const params = new URLSearchParams({ offset: String(offset), limit: "60" });
+    if (mediaType && mediaType !== "all") params.set("media_type", mediaType);
     if (state.activeLocationId) params.set("vault", state.activeLocationId);
 
     let endpoint;
@@ -7088,6 +7122,17 @@
     }
   }
 
+  $$("[data-people-media]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.peopleMedia || "all";
+      if (state.peopleMediaType === next) return;
+      state.peopleMediaType = next;
+      syncPeopleControlsUi();
+      if (state.activePersonUuids.length) {
+        loadPersonMedia(state.activePersonUuids, false);
+      }
+    });
+  });
   $("#people-match-all")?.addEventListener("click", () => {
     if (state.peopleMatchMode === "all") return;
     state.peopleMatchMode = "all";
