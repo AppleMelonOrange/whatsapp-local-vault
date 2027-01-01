@@ -873,6 +873,58 @@ _FACE_TABLES: tuple[str, ...] = (
     "media_face_matches",
 )
 
+PHOTOS_SYNC_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS photos_library_assets (
+    library_id TEXT NOT NULL,
+    asset_uuid TEXT NOT NULL,
+    media_kind INTEGER NOT NULL DEFAULT 0,
+    orig_size INTEGER NOT NULL DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    duration_s REAL NOT NULL DEFAULT 0,
+    created_ts REAL,
+    mod_ts REAL,
+    rel_orig_path TEXT NOT NULL DEFAULT '',
+    sha256 TEXT,
+    is_trashed INTEGER NOT NULL DEFAULT 0,
+    is_hidden INTEGER NOT NULL DEFAULT 0,
+    synced_at INTEGER NOT NULL,
+    PRIMARY KEY (library_id, asset_uuid)
+);
+CREATE INDEX IF NOT EXISTS idx_pla_lib_size
+    ON photos_library_assets(library_id, orig_size)
+    WHERE is_trashed = 0 AND is_hidden = 0;
+CREATE INDEX IF NOT EXISTS idx_pla_sha256
+    ON photos_library_assets(sha256)
+    WHERE sha256 IS NOT NULL AND is_trashed = 0 AND is_hidden = 0;
+
+CREATE TABLE IF NOT EXISTS photos_asset_matches (
+    sha256 TEXT NOT NULL,
+    library_id TEXT NOT NULL,
+    asset_uuid TEXT NOT NULL,
+    match_kind TEXT NOT NULL CHECK(match_kind IN ('exact', 'visual')),
+    distance REAL NOT NULL DEFAULT 0.0,
+    checked_at INTEGER NOT NULL,
+    PRIMARY KEY (sha256, library_id, asset_uuid),
+    FOREIGN KEY (library_id, asset_uuid) REFERENCES photos_library_assets(library_id, asset_uuid) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_pam_sha256 ON photos_asset_matches(sha256);
+CREATE INDEX IF NOT EXISTS idx_pam_lib ON photos_asset_matches(library_id);
+
+CREATE TABLE IF NOT EXISTS photos_media_triage (
+    sha256 TEXT PRIMARY KEY,
+    state TEXT NOT NULL CHECK(state IN ('queued', 'ignored')),
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pmt_state ON photos_media_triage(state);
+"""
+
+_PHOTOS_SYNC_TABLES: tuple[str, ...] = (
+    "photos_library_assets",
+    "photos_asset_matches",
+    "photos_media_triage",
+)
+
 
 _WATERMARK_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "chat_profiles": (
@@ -999,9 +1051,18 @@ def _apply_face_schema(conn: sqlite3.Connection) -> None:
             conn.execute(sql)
 
 
+def _apply_photos_sync_schema(conn: sqlite3.Connection) -> None:
+    """Execute PHOTOS_SYNC_SCHEMA_SQL statements individually so BEGIN IMMEDIATE stays intact."""
+    for stmt in PHOTOS_SYNC_SCHEMA_SQL.split(";"):
+        sql = stmt.strip()
+        if sql:
+            conn.execute(sql)
+
+
 def _migrate_enrich_db(conn: sqlite3.Connection) -> None:
     """Idempotently add watermark columns, face schema tables, and backfill legacy enrich.sqlite rows."""
     _apply_face_schema(conn)
+    _apply_photos_sync_schema(conn)
     existing_tables: set[str] = set()
     for table, cols in _WATERMARK_MIGRATIONS.items():
         existing = {
@@ -1059,12 +1120,13 @@ def ensure_enrich_migrated(vault_dir: Path) -> bool:
                 needs_migration = True
                 break
         if not needs_migration:
-            placeholders = ",".join("?" for _ in _FACE_TABLES)
+            required_tables = _FACE_TABLES + _PHOTOS_SYNC_TABLES
+            placeholders = ",".join("?" for _ in required_tables)
             present_rows = ro_conn.execute(
                 f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
-                _FACE_TABLES,
+                required_tables,
             ).fetchall()
-            if len({str(r[0]) for r in present_rows}) < len(_FACE_TABLES):
+            if len({str(r[0]) for r in present_rows}) < len(required_tables):
                 needs_migration = True
     finally:
         ro_conn.close()
@@ -1100,6 +1162,7 @@ def init_enrich_db(vault_dir: Path) -> Path:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(ENRICH_SCHEMA_SQL)
         conn.executescript(FACE_SCHEMA_SQL)
+        conn.executescript(PHOTOS_SYNC_SCHEMA_SQL)
         _migrate_enrich_db(conn)
         conn.commit()
     finally:

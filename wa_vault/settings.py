@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import math
@@ -211,6 +212,74 @@ def _validate_face_library_path(value: Any) -> str:
     return value.strip()
 
 
+def photos_library_id(mode: str, ssh_host: str, library_path: str) -> str:
+    """Return deterministic 16-hex ID for a Photos library (mode, ssh_host, library_path)."""
+    norm_mode = _validate_face_source_mode(mode)
+    norm_host = str(ssh_host or "").strip()
+    norm_path = str(library_path or "").strip().rstrip("/")
+    digest = hashlib.sha256(f"{norm_mode}\n{norm_host}\n{norm_path}".encode("utf-8")).hexdigest()
+    return digest[:16]
+
+
+def _default_library_label(library_path: str) -> str:
+    trimmed = library_path.rstrip("/")
+    if trimmed:
+        name = Path(trimmed).name
+        if name:
+            return name
+    return "Apple Photos"
+
+
+def _validate_photos_libraries(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        raise ValueError(f"photos_libraries must be a list; got {type(value).__name__}")
+    out: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ValueError(f"photos_libraries[{idx}] must be an object.")
+        mode = _validate_face_source_mode(item.get("mode"))
+        ssh_host = _validate_face_ssh_host(item.get("ssh_host", ""))
+        if mode == "ssh" and not ssh_host:
+            raise ValueError(f"photos_libraries[{idx}].ssh_host is required when mode is 'ssh'.")
+        library_path = _validate_face_library_path(item.get("library_path", ""))
+        if not library_path:
+            raise ValueError(f"photos_libraries[{idx}].library_path must be non-empty.")
+        raw_label = item.get("label", "")
+        if raw_label is None:
+            raw_label = ""
+        if not isinstance(raw_label, str):
+            raise ValueError(f"photos_libraries[{idx}].label must be a string.")
+        if _has_control_chars(raw_label):
+            raise ValueError(f"photos_libraries[{idx}].label must not contain control characters.")
+        label = raw_label.strip() or _default_library_label(library_path)
+        lib_id = photos_library_id(mode, ssh_host, library_path)
+        if lib_id in seen_ids:
+            continue
+        seen_ids.add(lib_id)
+        out.append(
+            {
+                "id": lib_id,
+                "label": label,
+                "mode": mode,
+                "ssh_host": ssh_host,
+                "library_path": library_path,
+            }
+        )
+    return out
+
+
+def _validate_photos_import_album(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"photos_import_album must be a string; got {type(value).__name__}")
+    if _has_control_chars(value):
+        raise ValueError("photos_import_album must not contain control characters.")
+    cleaned = value.strip()
+    if len(cleaned) > 120:
+        raise ValueError("photos_import_album must be at most 120 characters.")
+    return cleaned
+
+
 class AppSettings:
     """Thread-safe persistent desktop settings (bind mode, port, launch, sync, maintenance, AI)."""
 
@@ -244,6 +313,10 @@ class AppSettings:
         self.face_match_threshold: float = 0.42
         self.face_match_margin: float = 0.05
         self.face_scan_scope_days: int = 0
+        self.photos_libraries: list[dict[str, str]] = []
+        self.photos_sync_enabled: bool = True
+        self.photos_sync_interval_s: int = 900
+        self.photos_import_album: str = "WhatsApp Vault"
         self._load()
 
     def _load(self) -> None:
@@ -338,6 +411,25 @@ class AppSettings:
                 )
             except ValueError:
                 pass
+        if "photos_libraries" in raw:
+            try:
+                self.photos_libraries = _validate_photos_libraries(raw["photos_libraries"])
+            except ValueError:
+                pass
+        if isinstance(raw.get("photos_sync_enabled"), bool):
+            self.photos_sync_enabled = raw["photos_sync_enabled"]
+        if "photos_sync_interval_s" in raw:
+            try:
+                self.photos_sync_interval_s = _validate_int_range(
+                    "photos_sync_interval_s", raw["photos_sync_interval_s"], 60, 86400
+                )
+            except ValueError:
+                pass
+        if "photos_import_album" in raw:
+            try:
+                self.photos_import_album = _validate_photos_import_album(raw["photos_import_album"])
+            except ValueError:
+                pass
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -392,7 +484,31 @@ class AppSettings:
                 "face_match_threshold": self.face_match_threshold,
                 "face_match_margin": self.face_match_margin,
                 "face_scan_scope_days": self.face_scan_scope_days,
+                "photos_libraries": [dict(item) for item in self.photos_libraries],
+                "photos_sync_enabled": self.photos_sync_enabled,
+                "photos_sync_interval_s": self.photos_sync_interval_s,
+                "photos_import_album": self.photos_import_album,
             }
+
+    def effective_photos_libraries(self) -> list[dict[str, str]]:
+        """Return configured photos_libraries, or a derived single entry from legacy face_photos_* settings."""
+        with self._lock:
+            if self.photos_libraries:
+                return [dict(item) for item in self.photos_libraries]
+            fallback_path = self.face_photos_library_path.strip()
+            if fallback_path:
+                mode = self.face_photos_source_mode
+                ssh_host = self.face_photos_ssh_host.strip()
+                return [
+                    {
+                        "id": photos_library_id(mode, ssh_host, fallback_path),
+                        "label": _default_library_label(fallback_path),
+                        "mode": mode,
+                        "ssh_host": ssh_host,
+                        "library_path": fallback_path,
+                    }
+                ]
+            return []
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return HTTP-safe settings dict with ai_api_key masked as ai_api_key_set."""
@@ -432,6 +548,10 @@ class AppSettings:
         face_match_threshold: float | None = None,
         face_match_margin: float | None = None,
         face_scan_scope_days: int | None = None,
+        photos_libraries: list[dict[str, str]] | None = None,
+        photos_sync_enabled: bool | None = None,
+        photos_sync_interval_s: int | None = None,
+        photos_import_album: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             new_bind_mode = (
@@ -561,6 +681,26 @@ class AppSettings:
                 if face_scan_scope_days is not None
                 else self.face_scan_scope_days
             )
+            new_photos_libraries = (
+                _validate_photos_libraries(photos_libraries)
+                if photos_libraries is not None
+                else [dict(item) for item in self.photos_libraries]
+            )
+            new_photos_sync_enabled = (
+                _validate_bool("photos_sync_enabled", photos_sync_enabled)
+                if photos_sync_enabled is not None
+                else self.photos_sync_enabled
+            )
+            new_photos_sync_interval_s = (
+                _validate_int_range("photos_sync_interval_s", photos_sync_interval_s, 60, 86400)
+                if photos_sync_interval_s is not None
+                else self.photos_sync_interval_s
+            )
+            new_photos_import_album = (
+                _validate_photos_import_album(photos_import_album)
+                if photos_import_album is not None
+                else self.photos_import_album
+            )
 
             self.bind_mode = new_bind_mode
             self.port = new_port
@@ -589,5 +729,9 @@ class AppSettings:
             self.face_match_threshold = new_face_match_threshold
             self.face_match_margin = new_face_match_margin
             self.face_scan_scope_days = new_face_scan_scope_days
+            self.photos_libraries = new_photos_libraries
+            self.photos_sync_enabled = new_photos_sync_enabled
+            self.photos_sync_interval_s = new_photos_sync_interval_s
+            self.photos_import_album = new_photos_import_album
             self._save()
             return self.to_dict()

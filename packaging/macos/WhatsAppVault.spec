@@ -96,5 +96,6 @@ app = BUNDLE(
         "CFBundleVersion": VERSION,
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
+        "NSAppleEventsUsageDescription": "WhatsApp Vault uses Apple Events to import media you select into Apple Photos.",
     },
 )

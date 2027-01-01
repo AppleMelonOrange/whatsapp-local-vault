@@ -1,0 +1,2552 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+"""Apple Photos library indexing, exact-hash matching, triage, and unified Media gallery."""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from wa_vault.enrich import (
+    FACE_TOKEN_ENGINE,
+    _adapter_file,
+    _terminate_adapter_proc,
+    connect_enrich,
+    ensure_enrich_migrated,
+    has_enrich_db,
+    init_enrich_db,
+)
+from wa_vault.face_sync import (
+    FACE_SCAN_IMAGE_MIMES,
+    FACE_SCAN_VIDEO_MIMES,
+    _classify_extract_error,
+    _validate_photos_source_config,
+)
+from wa_vault.layered import resolve_overlay_dir
+from wa_vault.schema import connect_vault
+from wa_vault.settings import _validate_photos_import_album, photos_library_id
+
+PHOTOS_SYNC_IMAGE_MIMES: frozenset[str] = FACE_SCAN_IMAGE_MIMES
+PHOTOS_SYNC_VIDEO_MIMES: frozenset[str] = FACE_SCAN_VIDEO_MIMES
+PHOTOS_SYNC_MIMES: frozenset[str] = PHOTOS_SYNC_IMAGE_MIMES | PHOTOS_SYNC_VIDEO_MIMES
+
+GALLERY_BUCKETS: tuple[str, ...] = ("in", "out", "all")
+GALLERY_STATUSES: tuple[str, ...] = ("unsaved", "queued", "saved", "ignored", "all")
+GALLERY_MEDIA_TYPES: tuple[str, ...] = ("all", "photo", "video")
+GALLERY_SORTS: tuple[str, ...] = ("most_faces", "newest", "oldest", "largest")
+TRIAGE_STATES: tuple[str, ...] = ("queued", "ignored", "clear")
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_VISIBLE_MEDIA_MSG_SQL = (
+    "(m.msg_type IN (1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 14, 15, 38, 46, 59)"
+    " OR COALESCE(m.text, '') != ''"
+    " OR COALESCE(m.caption, '') != ''"
+    " OR COALESCE(m.media_sha256, '') != ''"
+    " OR COALESCE(m.media_rel_path, '') != ''"
+    " OR COALESCE(m.link_title, '') != ''"
+    " OR COALESCE(m.link_summary, '') != '')"
+)
+
+
+_MIME_TO_EXT: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/tiff": ".tiff",
+    "image/bmp": ".bmp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+    "video/webm": ".webm",
+    "video/3gpp": ".3gp",
+    "video/x-matroska": ".mkv",
+}
+
+
+def _photos_index_script_path() -> Path:
+    return _adapter_file("photos_library_index.sh")
+
+
+def _photos_add_only_script_path() -> Path:
+    return _adapter_file("photos_add_only.sh")
+
+
+def read_add_only_script() -> str:
+    """Return the raw contents of the strictly add-only Photos adapter script."""
+    return _photos_add_only_script_path().read_text(encoding="utf-8")
+
+
+def _extract_applescript_block(script_text: str) -> str:
+    match = re.search(r"<<'APPLESCRIPT'[^\n]*\n(.*?)\nAPPLESCRIPT\b", script_text, flags=re.DOTALL)
+    return match.group(1) if match else ""
+
+
+ADD_ONLY_APPLESCRIPT: str = _extract_applescript_block(read_add_only_script())
+
+
+def _build_ssh_cmd(ssh_host: str, remote_cmd: str) -> list[str]:
+    return [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "--",
+        ssh_host,
+        remote_cmd,
+    ]
+
+
+def _build_photos_script_cmd(
+    script_path: Path,
+    args: Sequence[str],
+    mode: str,
+    ssh_host: str,
+) -> list[str]:
+    if mode == "local":
+        return ["/bin/sh", str(script_path), *args]
+    if mode == "ssh":
+        script_text = script_path.read_text(encoding="utf-8")
+        quoted_args = " ".join(shlex.quote(str(a)) for a in args)
+        remote_cmd = (
+            f"/bin/sh -c {shlex.quote(script_text)} {shlex.quote(script_path.name)} {quoted_args}"
+        )
+        return _build_ssh_cmd(ssh_host, remote_cmd)
+    raise ValueError(f"Unsupported source mode: {mode!r}")
+
+
+def _build_photos_index_cmd(
+    action: str,
+    mode: str,
+    ssh_host: str,
+    library_path: str,
+) -> list[str]:
+    return _build_photos_script_cmd(
+        _photos_index_script_path(),
+        (action, library_path),
+        mode,
+        ssh_host,
+    )
+
+
+def _default_index_runner(
+    cmd: list[str],
+    *,
+    stdin_text: str | None = None,
+    stdin_bytes: bytes | None = None,
+    on_line: Callable[[str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[int, str, str]:
+    binary_mode = stdin_bytes is not None
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=not binary_mode,
+        encoding=None if binary_mode else "utf-8",
+        errors=None if binary_mode else "replace",
+        bufsize=-1 if binary_mode else 1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    err_chunks: list[str] = []
+    done_evt = threading.Event()
+
+    def _feed_stdin() -> None:
+        try:
+            if stdin_bytes is not None:
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.flush()
+            elif stdin_text:
+                proc.stdin.write(stdin_text)
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def _drain_stderr() -> None:
+        try:
+            for chunk in proc.stderr:
+                if isinstance(chunk, bytes):
+                    err_chunks.append(chunk.decode("utf-8", errors="replace"))
+                else:
+                    err_chunks.append(chunk)
+        except OSError:
+            pass
+
+    def _watchdog() -> None:
+        while not done_evt.wait(timeout=0.1):
+            if should_stop is not None and should_stop():
+                _terminate_adapter_proc(proc, grace_s=2.0)
+                return
+
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    watchdog_thread: threading.Thread | None = None
+    stdin_thread.start()
+    stderr_thread.start()
+    if should_stop is not None:
+        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+        watchdog_thread.start()
+
+    collected_lines: list[str] = []
+    try:
+        for raw in proc.stdout:
+            if should_stop is not None and should_stop():
+                _terminate_adapter_proc(proc, grace_s=2.0)
+                break
+            line_str = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+            if on_line is not None:
+                on_line(line_str)
+            else:
+                collected_lines.append(line_str)
+        rc = proc.wait()
+    finally:
+        done_evt.set()
+        stdin_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+    return int(rc), "".join(collected_lines), "".join(err_chunks)
+
+
+def _invoke_runner(
+    runner: Callable[..., tuple[int, str, str]] | None,
+    cmd: list[str],
+    *,
+    stdin_text: str | None = None,
+    stdin_bytes: bytes | None = None,
+    on_line: Callable[[str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[int, str, str]:
+    fn = runner or _default_index_runner
+    if fn is _default_index_runner:
+        return _default_index_runner(
+            cmd,
+            stdin_text=stdin_text,
+            stdin_bytes=stdin_bytes,
+            on_line=on_line,
+            should_stop=should_stop,
+        )
+    if stdin_bytes is not None:
+        try:
+            return fn(
+                cmd,
+                stdin_bytes=stdin_bytes,
+                on_line=on_line,
+                should_stop=should_stop,
+            )
+        except TypeError:
+            try:
+                return fn(cmd, stdin_bytes=stdin_bytes)
+            except TypeError:
+                return fn(cmd, stdin_bytes)
+    try:
+        return fn(cmd, stdin_text=stdin_text, on_line=on_line, should_stop=should_stop)
+    except TypeError:
+        try:
+            return fn(cmd, stdin_text)
+        except TypeError:
+            return fn(cmd)
+
+
+def _ensure_enrich_ready(vault_dir: Path) -> None:
+    if not has_enrich_db(vault_dir):
+        init_enrich_db(vault_dir)
+    else:
+        ensure_enrich_migrated(vault_dir)
+
+
+def _collect_vault_media_blobs(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return disk-present photo/video blobs across vault.sqlite + live_desktop/vault.sqlite."""
+    odir = resolve_overlay_dir(vault_dir, overlay_dir)
+    merged: dict[str, dict[str, Any]] = {}
+    allowed = tuple(sorted(PHOTOS_SYNC_MIMES))
+    placeholders = ",".join("?" for _ in allowed)
+
+    for base_dir in (vault_dir, odir):
+        if base_dir is None or not (base_dir / "vault.sqlite").is_file():
+            continue
+        conn = connect_vault(base_dir, readonly=True)
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT sha256, mime, ext, size, rel_disk_path
+                FROM media_blobs
+                WHERE rel_disk_path IS NOT NULL
+                  AND LOWER(mime) IN ({placeholders})
+                """,
+                allowed,
+            ).fetchall()
+            for r in rows:
+                sha = str(r["sha256"] or "").strip().lower()
+                rel = str(r["rel_disk_path"] or "")
+                if not sha or not rel:
+                    continue
+                disk_path = base_dir / "media" / rel
+                if not disk_path.is_file():
+                    continue
+                if sha not in merged:
+                    merged[sha] = {
+                        "sha256": sha,
+                        "mime": str(r["mime"] or "").lower(),
+                        "ext": str(r["ext"] or ""),
+                        "size": int(r["size"] or 0),
+                        "path": str(disk_path),
+                    }
+        finally:
+            conn.close()
+    return merged
+
+
+def _parse_int(raw: str, default: int = 0) -> int:
+    try:
+        return int(float(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+def _parse_float(raw: str, default: float = 0.0) -> float:
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _parse_opt_float(raw: str) -> float | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _same_mod_ts(a: float | None, b: float | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return abs(float(a) - float(b)) < 1e-6
+
+
+def _parse_stat_line(stdout: str) -> tuple[int, int, int, int] | None:
+    for line in (stdout or "").splitlines():
+        parts = line.rstrip("\r\n").split("\t")
+        if len(parts) >= 5 and parts[0] == "STAT":
+            return (
+                _parse_int(parts[1]),
+                _parse_int(parts[2]),
+                _parse_int(parts[3]),
+                _parse_int(parts[4]),
+            )
+    return None
+
+
+def _parse_asset_line(raw_line: str) -> tuple[Any, ...] | None:
+    parts = raw_line.rstrip("\r\n").split("\t")
+    if len(parts) < 12 or parts[0] != "ASSET":
+        return None
+    uuid = parts[1].strip()
+    if not uuid:
+        return None
+    kind = _parse_int(parts[2], 0)
+    orig_size = _parse_int(parts[3], 0)
+    width = _parse_int(parts[4], 0)
+    height = _parse_int(parts[5], 0)
+    duration_s = _parse_float(parts[6], 0.0)
+    created_ts = _parse_opt_float(parts[7])
+    mod_ts = _parse_opt_float(parts[8])
+    is_trashed = 1 if _parse_int(parts[9], 0) else 0
+    is_hidden = 1 if _parse_int(parts[10], 0) else 0
+    rel_orig_path = parts[11].strip().lstrip("/")
+    return (
+        uuid,
+        kind,
+        orig_size,
+        width,
+        height,
+        duration_s,
+        created_ts,
+        mod_ts,
+        is_trashed,
+        is_hidden,
+        rel_orig_path,
+    )
+
+
+def _refresh_matches_conn(
+    conn: sqlite3.Connection,
+    library_id: str,
+    vault_shas: set[str],
+    now_ts: int,
+) -> int:
+    """Atomically rebuild exact matches in photos_asset_matches for library_id."""
+    conn.execute(
+        "DELETE FROM photos_asset_matches WHERE library_id = ? AND match_kind = 'exact'",
+        (library_id,),
+    )
+    if not vault_shas:
+        return 0
+    rows = conn.execute(
+        """
+        SELECT asset_uuid, sha256
+        FROM photos_library_assets
+        WHERE library_id = ?
+          AND is_trashed = 0
+          AND is_hidden = 0
+          AND sha256 IS NOT NULL
+        """,
+        (library_id,),
+    ).fetchall()
+    to_insert: list[tuple[str, str, str, str, float, int]] = []
+    for r in rows:
+        sha = str(r["sha256"] or "").strip().lower()
+        if sha in vault_shas:
+            to_insert.append((sha, library_id, str(r["asset_uuid"]), "exact", 0.0, now_ts))
+    if to_insert:
+        conn.executemany(
+            """
+            INSERT INTO photos_asset_matches
+                (sha256, library_id, asset_uuid, match_kind, distance, checked_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sha256, library_id, asset_uuid) DO UPDATE SET
+                match_kind = excluded.match_kind,
+                distance = excluded.distance,
+                checked_at = excluded.checked_at
+            """,
+            to_insert,
+        )
+    return len({row[0] for row in to_insert})
+
+
+def _auto_clear_queued_triage_conn(
+    conn: sqlite3.Connection,
+    required_library_ids: set[str],
+) -> int:
+    """Delete queued triage rows only when saved in ALL configured libraries."""
+    if not required_library_ids:
+        return 0
+    queued_rows = conn.execute(
+        "SELECT sha256 FROM photos_media_triage WHERE state = 'queued'"
+    ).fetchall()
+    if not queued_rows:
+        return 0
+    queued_shas = [str(r["sha256"]) for r in queued_rows]
+    req_list = sorted(required_library_ids)
+    lib_ph = ",".join("?" for _ in req_list)
+    to_clear: list[str] = []
+
+    for start in range(0, len(queued_shas), 400):
+        chunk = queued_shas[start : start + 400]
+        sha_ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT m.sha256, COUNT(DISTINCT m.library_id) AS lib_cnt
+            FROM photos_asset_matches m
+            JOIN photos_library_assets a
+              ON a.library_id = m.library_id AND a.asset_uuid = m.asset_uuid
+            WHERE m.sha256 IN ({sha_ph})
+              AND m.library_id IN ({lib_ph})
+              AND a.is_trashed = 0
+              AND a.is_hidden = 0
+            GROUP BY m.sha256
+            """,
+            (*chunk, *req_list),
+        ).fetchall()
+        for r in rows:
+            if int(r["lib_cnt"] or 0) >= len(required_library_ids):
+                to_clear.append(str(r["sha256"]))
+
+    if to_clear:
+        conn.executemany(
+            "DELETE FROM photos_media_triage WHERE sha256 = ? AND state = 'queued'",
+            [(sha,) for sha in to_clear],
+        )
+    return len(to_clear)
+
+
+def _find_unhashed_candidates_conn(
+    conn: sqlite3.Connection,
+    library_id: str,
+    vault_sizes: Sequence[int],
+) -> list[tuple[str, str]]:
+    if not vault_sizes:
+        return []
+    out: list[tuple[str, str]] = []
+    for start in range(0, len(vault_sizes), 500):
+        chunk = list(vault_sizes[start : start + 500])
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT asset_uuid, rel_orig_path
+            FROM photos_library_assets
+            WHERE library_id = ?
+              AND is_trashed = 0
+              AND is_hidden = 0
+              AND sha256 IS NULL
+              AND orig_size IN ({ph})
+              AND rel_orig_path != ''
+            ORDER BY asset_uuid
+            """,
+            (library_id, *chunk),
+        ).fetchall()
+        for r in rows:
+            out.append((str(r["asset_uuid"]), str(r["rel_orig_path"])))
+    return out
+
+
+def check_active_photos_library(
+    mode: str,
+    ssh_host: str,
+    library_path: str,
+    *,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> str:
+    """Check whether Photos.app currently has the target library open."""
+    try:
+        norm_mode, norm_host, norm_path = _validate_photos_source_config(mode, ssh_host, library_path)
+    except ValueError:
+        return "unknown"
+
+    cmd = _build_photos_script_cmd(
+        _photos_add_only_script_path(),
+        ("check-active", norm_path),
+        norm_mode,
+        norm_host,
+    )
+    try:
+        rc, stdout, _ = _invoke_runner(runner, cmd)
+    except Exception:
+        return "unknown"
+
+    if rc != 0:
+        return "unknown"
+    for line in (stdout or "").splitlines():
+        token = line.strip()
+        if token == "ACTIVE_OK":
+            return "active"
+        if token == "PHOTOS_NOT_RUNNING":
+            return "not_running"
+        if token == "DIFFERENT_LIBRARY_OPEN":
+            return "different_library"
+    return "unknown"
+
+
+def test_library(
+    mode: str,
+    ssh_host: str,
+    library_path: str,
+    *,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Test reachability and readability of a local or SSH Apple Photos library."""
+    try:
+        norm_mode, norm_host, norm_path = _validate_photos_source_config(mode, ssh_host, library_path)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "reachable": False,
+            "readable": False,
+            "asset_count": 0,
+            "db_mtime": 0,
+            "db_size": 0,
+            "error_code": "invalid_config",
+            "error_hint": str(exc),
+        }
+
+    cmd = _build_photos_index_cmd("test", norm_mode, norm_host, norm_path)
+    try:
+        rc, stdout, stderr = _invoke_runner(runner, cmd)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reachable": False,
+            "readable": False,
+            "asset_count": 0,
+            "db_mtime": 0,
+            "db_size": 0,
+            "error_code": "host_unreachable" if norm_mode == "ssh" else "sqlite_error",
+            "error_hint": str(exc),
+        }
+
+    if rc == 0:
+        for line in (stdout or "").splitlines():
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) >= 4 and parts[0] == "OK":
+                return {
+                    "ok": True,
+                    "reachable": True,
+                    "readable": True,
+                    "asset_count": _parse_int(parts[1], 0),
+                    "db_mtime": _parse_int(parts[2], 0),
+                    "db_size": _parse_int(parts[3], 0),
+                    "active_in_photos": check_active_photos_library(
+                        norm_mode,
+                        norm_host,
+                        norm_path,
+                        runner=runner,
+                    ),
+                    "error_code": None,
+                    "error_hint": "",
+                }
+
+    code, reachable, hint = _classify_extract_error(norm_mode, norm_host, norm_path, rc, stderr)
+    return {
+        "ok": False,
+        "reachable": reachable,
+        "readable": False,
+        "asset_count": 0,
+        "db_mtime": 0,
+        "db_size": 0,
+        "error_code": code,
+        "error_hint": hint,
+    }
+
+
+def sync_library(
+    vault_dir: Path,
+    library: Mapping[str, Any],
+    *,
+    all_library_ids: Sequence[str] | None = None,
+    last_stat: tuple[int, int, int, int] | None = None,
+    force: bool = False,
+    overlay_dir: Path | None = None,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    hash_chunk_size: int = 200,
+) -> dict[str, Any]:
+    """Incrementally index one Apple Photos library and match exact SHA-256 against Vault blobs."""
+    raw_mode = str(library.get("mode") or "")
+    raw_host = str(library.get("ssh_host") or "")
+    raw_path = str(library.get("library_path") or "")
+    try:
+        mode, ssh_host, library_path = _validate_photos_source_config(raw_mode, raw_host, raw_path)
+    except ValueError as exc:
+        lib_id = str(library.get("id") or "")
+        return {
+            "ok": False,
+            "library_id": lib_id,
+            "offline": False,
+            "error_code": "invalid_config",
+            "error_hint": str(exc),
+        }
+
+    lib_id = str(library.get("id") or "").strip() or photos_library_id(mode, ssh_host, library_path)
+    label = str(library.get("label") or "").strip() or Path(library_path.rstrip("/")).name or "Apple Photos"
+    required_ids = {str(x).strip() for x in (all_library_ids or [lib_id]) if str(x).strip()}
+    if not required_ids:
+        required_ids = {lib_id}
+
+    _ensure_enrich_ready(vault_dir)
+
+    # Step 1: stat Photos.sqlite (+ WAL).
+    stat_cmd = _build_photos_index_cmd("stat", mode, ssh_host, library_path)
+    try:
+        rc, stdout, stderr = _invoke_runner(runner, stat_cmd, should_stop=should_stop)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "library_id": lib_id,
+            "label": label,
+            "offline": mode == "ssh",
+            "error_code": "host_unreachable" if mode == "ssh" else "sqlite_error",
+            "error_hint": str(exc),
+        }
+
+    if should_stop is not None and should_stop():
+        return {"ok": False, "library_id": lib_id, "label": label, "cancelled": True, "offline": False}
+
+    stat_fp = _parse_stat_line(stdout) if rc == 0 else None
+    if rc != 0 or stat_fp is None:
+        code, reachable, hint = _classify_extract_error(mode, ssh_host, library_path, rc, stderr)
+        return {
+            "ok": False,
+            "library_id": lib_id,
+            "label": label,
+            "offline": not reachable,
+            "error_code": code,
+            "error_hint": hint,
+        }
+
+    blobs = _collect_vault_media_blobs(vault_dir, overlay_dir=overlay_dir)
+    vault_shas = set(blobs.keys())
+    vault_sizes = sorted({info["size"] for info in blobs.values() if info["size"] > 0})
+    now_ts = int(time.time())
+
+    # Check if we can skip full `list` when stat fingerprint is unchanged.
+    skip_list = False
+    if not force and last_stat is not None and stat_fp == last_stat:
+        skip_list = True
+
+    pruned_count = 0
+    upserted_count = 0
+    assets_total = 0
+
+    if not skip_list:
+        # Step 2: stream `list` and upsert/prune in a transaction.
+        list_cmd = _build_photos_index_cmd("list", mode, ssh_host, library_path)
+        parsed_assets: list[tuple[Any, ...]] = []
+        streamed_any = False
+
+        def _on_list_line(line: str) -> None:
+            nonlocal streamed_any
+            streamed_any = True
+            parsed = _parse_asset_line(line)
+            if parsed is not None:
+                parsed_assets.append(parsed)
+
+        try:
+            rc, stdout, stderr = _invoke_runner(
+                runner,
+                list_cmd,
+                on_line=_on_list_line,
+                should_stop=should_stop,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "library_id": lib_id,
+                "label": label,
+                "offline": mode == "ssh",
+                "error_code": "host_unreachable" if mode == "ssh" else "sqlite_error",
+                "error_hint": str(exc),
+            }
+
+        if not streamed_any and stdout:
+            for line in stdout.splitlines():
+                if should_stop is not None and should_stop():
+                    break
+                parsed = _parse_asset_line(line)
+                if parsed is not None:
+                    parsed_assets.append(parsed)
+
+        if should_stop is not None and should_stop():
+            return {"ok": False, "library_id": lib_id, "label": label, "cancelled": True, "offline": False}
+
+        if rc != 0:
+            code, reachable, hint = _classify_extract_error(mode, ssh_host, library_path, rc, stderr)
+            return {
+                "ok": False,
+                "library_id": lib_id,
+                "label": label,
+                "offline": not reachable,
+                "error_code": code,
+                "error_hint": hint,
+            }
+
+        conn = connect_enrich(vault_dir, readonly=False)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("BEGIN IMMEDIATE")
+            existing_rows = conn.execute(
+                """
+                SELECT asset_uuid, mod_ts, orig_size, sha256
+                FROM photos_library_assets
+                WHERE library_id = ?
+                """,
+                (lib_id,),
+            ).fetchall()
+            existing_map: dict[str, tuple[float | None, int, str | None]] = {
+                str(r["asset_uuid"]): (
+                    float(r["mod_ts"]) if r["mod_ts"] is not None else None,
+                    int(r["orig_size"] or 0),
+                    str(r["sha256"]) if r["sha256"] else None,
+                )
+                for r in existing_rows
+            }
+
+            upsert_params: list[tuple[Any, ...]] = []
+            seen_uuids: set[str] = set()
+            for item in parsed_assets:
+                (
+                    uuid,
+                    kind,
+                    orig_size,
+                    width,
+                    height,
+                    duration_s,
+                    created_ts,
+                    mod_ts,
+                    is_trashed,
+                    is_hidden,
+                    rel_orig_path,
+                ) = item
+                if uuid in seen_uuids:
+                    continue
+                seen_uuids.add(uuid)
+                prev = existing_map.get(uuid)
+                kept_sha: str | None = None
+                if prev is not None:
+                    prev_mod, prev_size, prev_sha = prev
+                    if prev_sha and prev_size == orig_size and _same_mod_ts(prev_mod, mod_ts):
+                        kept_sha = prev_sha
+                upsert_params.append(
+                    (
+                        lib_id,
+                        uuid,
+                        kind,
+                        orig_size,
+                        width,
+                        height,
+                        duration_s,
+                        created_ts,
+                        mod_ts,
+                        rel_orig_path,
+                        kept_sha,
+                        is_trashed,
+                        is_hidden,
+                        now_ts,
+                    )
+                )
+
+            if upsert_params:
+                conn.executemany(
+                    """
+                    INSERT INTO photos_library_assets (
+                        library_id, asset_uuid, media_kind, orig_size, width, height,
+                        duration_s, created_ts, mod_ts, rel_orig_path, sha256,
+                        is_trashed, is_hidden, synced_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(library_id, asset_uuid) DO UPDATE SET
+                        media_kind = excluded.media_kind,
+                        orig_size = excluded.orig_size,
+                        width = excluded.width,
+                        height = excluded.height,
+                        duration_s = excluded.duration_s,
+                        created_ts = excluded.created_ts,
+                        mod_ts = excluded.mod_ts,
+                        rel_orig_path = excluded.rel_orig_path,
+                        sha256 = excluded.sha256,
+                        is_trashed = excluded.is_trashed,
+                        is_hidden = excluded.is_hidden,
+                        synced_at = excluded.synced_at
+                    """,
+                    upsert_params,
+                )
+            upserted_count = len(upsert_params)
+
+            pruned = sorted(set(existing_map.keys()) - seen_uuids)
+            if pruned:
+                for start in range(0, len(pruned), 500):
+                    chunk = pruned[start : start + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM photos_library_assets WHERE library_id = ? AND asset_uuid IN ({ph})",
+                        (lib_id, *chunk),
+                    )
+                pruned_count = len(pruned)
+
+            conn.commit()
+        finally:
+            conn.close()
+
+    # Step 4: find unhashed candidate rows matching Vault blob sizes.
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        candidates = _find_unhashed_candidates_conn(conn, lib_id, vault_sizes)
+    finally:
+        conn.close()
+
+    # Step 5: hash size-matched candidates in cancellable chunks.
+    hashed_count = 0
+    if candidates:
+        chunk_sz = max(1, int(hash_chunk_size))
+        hash_cmd = _build_photos_index_cmd("hash", mode, ssh_host, library_path)
+        for start in range(0, len(candidates), chunk_sz):
+            if should_stop is not None and should_stop():
+                return {
+                    "ok": False,
+                    "library_id": lib_id,
+                    "label": label,
+                    "cancelled": True,
+                    "offline": False,
+                    "hashed": hashed_count,
+                }
+            chunk = candidates[start : start + chunk_sz]
+            stdin_payload = "".join(f"{uuid}\t{rel}\n" for uuid, rel in chunk)
+            try:
+                rc, stdout, stderr = _invoke_runner(
+                    runner,
+                    hash_cmd,
+                    stdin_text=stdin_payload,
+                    should_stop=should_stop,
+                )
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "library_id": lib_id,
+                    "label": label,
+                    "offline": mode == "ssh",
+                    "error_code": "host_unreachable" if mode == "ssh" else "sqlite_error",
+                    "error_hint": str(exc),
+                }
+
+            if should_stop is not None and should_stop():
+                return {
+                    "ok": False,
+                    "library_id": lib_id,
+                    "label": label,
+                    "cancelled": True,
+                    "offline": False,
+                    "hashed": hashed_count,
+                }
+
+            if rc != 0:
+                code, reachable, hint = _classify_extract_error(mode, ssh_host, library_path, rc, stderr)
+                return {
+                    "ok": False,
+                    "library_id": lib_id,
+                    "label": label,
+                    "offline": not reachable,
+                    "error_code": code,
+                    "error_hint": hint,
+                }
+
+            updates: list[tuple[str, int, str, str]] = []
+            for line in (stdout or "").splitlines():
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) >= 3 and parts[0] == "HASH":
+                    uuid = parts[1].strip()
+                    digest = parts[2].strip().lower()
+                    if uuid and _SHA256_RE.match(digest):
+                        updates.append((digest, now_ts, lib_id, uuid))
+
+            if updates:
+                conn = connect_enrich(vault_dir, readonly=False)
+                try:
+                    conn.execute("PRAGMA foreign_keys = ON")
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.executemany(
+                        """
+                        UPDATE photos_library_assets
+                        SET sha256 = ?, synced_at = ?
+                        WHERE library_id = ? AND asset_uuid = ?
+                        """,
+                        updates,
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                hashed_count += len(updates)
+
+    # Step 6 & 7: refresh matches + auto-clear queued triage if saved in ALL configured libraries.
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        matched_count = _refresh_matches_conn(conn, lib_id, vault_shas, now_ts)
+        cleared_triage = _auto_clear_queued_triage_conn(conn, required_ids)
+        row_cnt = conn.execute(
+            "SELECT COUNT(*) FROM photos_library_assets WHERE library_id = ? AND is_trashed = 0 AND is_hidden = 0",
+            (lib_id,),
+        ).fetchone()
+        assets_total = int(row_cnt[0] or 0) if row_cnt else 0
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "library_id": lib_id,
+        "label": label,
+        "offline": False,
+        "skipped_list": skip_list,
+        "stat": stat_fp,
+        "assets_total": assets_total,
+        "upserted": upserted_count,
+        "pruned": pruned_count,
+        "hashed": hashed_count,
+        "matched": matched_count,
+        "cleared_triage": cleared_triage,
+        "synced_at": now_ts,
+    }
+
+
+def rematch_local(
+    vault_dir: Path,
+    *,
+    library_ids: Sequence[str] | None = None,
+    overlay_dir: Path | None = None,
+) -> dict[str, int]:
+    """Fast (<1s) refresh of photos_asset_matches against current Vault blobs without touching Photos.sqlite."""
+    if not has_enrich_db(vault_dir):
+        return {"matched": 0, "cleared_triage": 0, "libraries": 0}
+    ensure_enrich_migrated(vault_dir)
+
+    blobs = _collect_vault_media_blobs(vault_dir, overlay_dir=overlay_dir)
+    vault_shas = set(blobs.keys())
+    now_ts = int(time.time())
+
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        if library_ids is not None:
+            target_libs = list(dict.fromkeys(str(x).strip() for x in library_ids if str(x).strip()))
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT library_id FROM photos_library_assets"
+            ).fetchall()
+            target_libs = [str(r[0]) for r in rows]
+
+        total_matched = 0
+        for lib_id in target_libs:
+            total_matched += _refresh_matches_conn(conn, lib_id, vault_shas, now_ts)
+
+        required_ids = {str(x).strip() for x in (library_ids or []) if str(x).strip()}
+        cleared_triage = _auto_clear_queued_triage_conn(conn, required_ids)
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "matched": total_matched,
+        "cleared_triage": cleared_triage,
+        "libraries": len(target_libs),
+    }
+
+
+def set_media_triage(
+    vault_dir: Path,
+    shas: Sequence[str],
+    state: str,
+) -> dict[str, Any]:
+    """Set ('queued' | 'ignored') or 'clear' triage state for one or more media SHA-256 hashes."""
+    norm_state = str(state or "").strip().lower()
+    if norm_state not in TRIAGE_STATES:
+        raise ValueError(f"state must be one of {TRIAGE_STATES}; got {state!r}")
+
+    norm_shas: list[str] = []
+    seen: set[str] = set()
+    for raw in shas:
+        s = str(raw or "").strip().lower()
+        if not s:
+            continue
+        if not _SHA256_RE.match(s):
+            raise ValueError(f"Invalid SHA-256 hash: {raw!r}")
+        if s not in seen:
+            seen.add(s)
+            norm_shas.append(s)
+
+    if not norm_shas:
+        return {"ok": True, "state": norm_state, "updated": 0}
+
+    _ensure_enrich_ready(vault_dir)
+    now_ts = int(time.time())
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if norm_state == "clear":
+            for start in range(0, len(norm_shas), 500):
+                chunk = norm_shas[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM photos_media_triage WHERE sha256 IN ({ph})",
+                    chunk,
+                )
+        else:
+            conn.executemany(
+                """
+                INSERT INTO photos_media_triage(sha256, state, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(sha256) DO UPDATE SET
+                    state = excluded.state,
+                    updated_at = excluded.updated_at
+                """,
+                [(sha, norm_state, now_ts) for sha in norm_shas],
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {"ok": True, "state": norm_state, "updated": len(norm_shas)}
+
+
+def _has_photos_sync_tables(conn: sqlite3.Connection) -> bool:
+    rows = conn.execute(
+        """
+        SELECT name FROM sqlite_master
+        WHERE type = 'table'
+          AND name IN ('photos_library_assets', 'photos_asset_matches', 'photos_media_triage')
+        """
+    ).fetchall()
+    return len(rows) == 3
+
+
+def get_media_triage_map(
+    vault_dir: Path,
+    shas: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Return {sha256: 'queued' | 'ignored'} from enrich.sqlite."""
+    if not has_enrich_db(vault_dir):
+        return {}
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        if not _has_photos_sync_tables(conn):
+            return {}
+        out: dict[str, str] = {}
+        if shas is None:
+            rows = conn.execute("SELECT sha256, state FROM photos_media_triage").fetchall()
+            for r in rows:
+                out[str(r["sha256"])] = str(r["state"])
+            return out
+
+        uniq = sorted({str(s).strip().lower() for s in shas if s and str(s).strip()})
+        for start in range(0, len(uniq), 500):
+            chunk = uniq[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT sha256, state FROM photos_media_triage WHERE sha256 IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[str(r["sha256"])] = str(r["state"])
+        return out
+    finally:
+        conn.close()
+
+
+def get_media_photos_status_map(
+    vault_dir: Path,
+    shas: Sequence[str],
+    libraries: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Return {sha256: {'photos_saved_libraries': [{id, label}], 'photos_triage': state|None}}."""
+    uniq = sorted({str(s).strip().lower() for s in shas if s and str(s).strip()})
+    out: dict[str, dict[str, Any]] = {
+        sha: {"photos_saved_libraries": [], "photos_triage": None}
+        for sha in uniq
+    }
+    if not uniq or not has_enrich_db(vault_dir):
+        return out
+
+    lib_order: list[tuple[str, str]] = []
+    lib_id_set: set[str] = set()
+    for lib in libraries:
+        lid = str(lib.get("id") or "").strip()
+        if not lid or lid in lib_id_set:
+            continue
+        lib_id_set.add(lid)
+        lib_order.append((lid, str(lib.get("label") or lid)))
+
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        if not _has_photos_sync_tables(conn):
+            return out
+
+        matched_libs_by_sha: dict[str, set[str]] = {}
+        if lib_order:
+            lib_ph = ",".join("?" for _ in lib_order)
+            lib_ids = [lid for lid, _ in lib_order]
+            for start in range(0, len(uniq), 400):
+                chunk = uniq[start : start + 400]
+                sha_ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT m.sha256, m.library_id
+                    FROM photos_asset_matches m
+                    JOIN photos_library_assets a
+                      ON a.library_id = m.library_id AND a.asset_uuid = m.asset_uuid
+                    WHERE m.sha256 IN ({sha_ph})
+                      AND m.library_id IN ({lib_ph})
+                      AND a.is_trashed = 0
+                      AND a.is_hidden = 0
+                    """,
+                    (*chunk, *lib_ids),
+                ).fetchall()
+                for r in rows:
+                    matched_libs_by_sha.setdefault(str(r["sha256"]), set()).add(str(r["library_id"]))
+
+        triage_by_sha: dict[str, str] = {}
+        for start in range(0, len(uniq), 500):
+            chunk = uniq[start : start + 500]
+            sha_ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT sha256, state FROM photos_media_triage WHERE sha256 IN ({sha_ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                triage_by_sha[str(r["sha256"])] = str(r["state"])
+
+        for sha in uniq:
+            matched_ids = matched_libs_by_sha.get(sha, set())
+            saved_libs = [
+                {"id": lid, "label": label}
+                for lid, label in lib_order
+                if lid in matched_ids
+            ]
+            out[sha] = {
+                "photos_saved_libraries": saved_libs,
+                "photos_triage": triage_by_sha.get(sha),
+            }
+        return out
+    finally:
+        conn.close()
+
+
+def _load_face_annotations(
+    vault_dir: Path,
+    shas: Sequence[str],
+    *,
+    engine: str = FACE_TOKEN_ENGINE,
+) -> tuple[dict[str, int], dict[str, list[dict[str, str]]], dict[str, set[str]]]:
+    """Return (face_counts_by_sha, named_people_by_sha, all_matched_uuids_by_sha)."""
+    face_counts: dict[str, int] = {}
+    named_people: dict[str, list[dict[str, str]]] = {}
+    all_matched_uuids: dict[str, set[str]] = {}
+    if not shas or not has_enrich_db(vault_dir):
+        return face_counts, named_people, all_matched_uuids
+
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        tbls = {
+            str(r[0])
+            for r in conn.execute(
+                """
+                SELECT name FROM sqlite_master
+                WHERE type = 'table' AND name IN ('media_faces', 'media_face_matches', 'photos_people')
+                """
+            ).fetchall()
+        }
+        if "media_faces" in tbls:
+            for start in range(0, len(shas), 500):
+                chunk = shas[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT sha256, MAX(frame_cnt) AS face_count
+                    FROM (
+                        SELECT sha256, COALESCE(frame_idx, -1) AS fkey, COUNT(*) AS frame_cnt
+                        FROM media_faces
+                        WHERE engine = ? AND sha256 IN ({ph})
+                        GROUP BY sha256, COALESCE(frame_idx, -1)
+                    )
+                    GROUP BY sha256
+                    """,
+                    (engine, *chunk),
+                ).fetchall()
+                for r in rows:
+                    face_counts[str(r["sha256"])] = int(r["face_count"] or 0)
+
+        if {"media_face_matches", "photos_people"}.issubset(tbls):
+            seen_named: dict[str, set[str]] = {}
+            for start in range(0, len(shas), 500):
+                chunk = shas[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT m.sha256, m.person_uuid,
+                           COALESCE(NULLIF(TRIM(p.display_name), ''), NULLIF(TRIM(p.full_name), ''), '') AS name
+                    FROM media_face_matches m
+                    LEFT JOIN photos_people p
+                      ON p.person_uuid = m.person_uuid AND p.engine = m.engine
+                    WHERE m.engine = ? AND m.sha256 IN ({ph})
+                    """,
+                    (engine, *chunk),
+                ).fetchall()
+                for r in rows:
+                    sha = str(r["sha256"])
+                    puuid = str(r["person_uuid"] or "").strip()
+                    if not puuid:
+                        continue
+                    all_matched_uuids.setdefault(sha, set()).add(puuid)
+                    dname = str(r["name"] or "").strip()
+                    if dname:
+                        if puuid not in seen_named.setdefault(sha, set()):
+                            seen_named[sha].add(puuid)
+                            named_people.setdefault(sha, []).append(
+                                {"person_uuid": puuid, "display_name": dname}
+                            )
+            for plist in named_people.values():
+                plist.sort(key=lambda item: (item["display_name"].lower(), item["person_uuid"]))
+        return face_counts, named_people, all_matched_uuids
+    finally:
+        conn.close()
+
+
+def _aggregate_vault_media_items(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate photo/video blobs with earliest-message IN/OUT bucket and latest metadata."""
+    blobs = _collect_vault_media_blobs(vault_dir, overlay_dir=overlay_dir)
+    if not blobs:
+        return {}
+
+    odir = resolve_overlay_dir(vault_dir, overlay_dir)
+    chat_names: dict[str, str] = {}
+    seen_msgs: set[tuple[str, str]] = set()
+    agg: dict[str, dict[str, Any]] = {}
+
+    for layer_idx, base_dir in enumerate((vault_dir, odir)):
+        if base_dir is None or not (base_dir / "vault.sqlite").is_file():
+            continue
+        id_sign = 1 if layer_idx == 0 else -1
+        conn = connect_vault(base_dir, readonly=True)
+        try:
+            for cr in conn.execute("SELECT chat_jid, display_name FROM chats").fetchall():
+                cjid = str(cr["chat_jid"] or "")
+                cname = str(cr["display_name"] or "").strip()
+                if cjid and cname and cjid not in chat_names:
+                    chat_names[cjid] = cname
+
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.chat_jid, m.stanza_id, m.sent_ts, m.is_from_me,
+                       m.caption, m.media_sha256, m.media_filename, m.media_duration_s
+                FROM messages m
+                WHERE m.media_sha256 IS NOT NULL
+                  AND {_VISIBLE_MEDIA_MSG_SQL}
+                """
+            ).fetchall()
+            for r in rows:
+                sha = str(r["media_sha256"] or "").strip().lower()
+                if sha not in blobs:
+                    continue
+                cjid = str(r["chat_jid"] or "")
+                stanza_id = str(r["stanza_id"] or "")
+                msg_key = (cjid, stanza_id)
+                if stanza_id and msg_key in seen_msgs:
+                    continue
+                if stanza_id:
+                    seen_msgs.add(msg_key)
+
+                signed_id = id_sign * int(r["id"])
+                raw_ts = r["sent_ts"]
+                sent_ts = float(raw_ts) if raw_ts is not None else None
+                early_key = (0 if sent_ts is not None else 1, sent_ts if sent_ts is not None else 0.0, signed_id)
+                late_key = (1 if sent_ts is not None else 0, sent_ts if sent_ts is not None else 0.0, signed_id)
+                is_from_me = 1 if int(r["is_from_me"] or 0) == 1 else 0
+                caption = str(r["caption"] or "").strip()
+                filename = str(r["media_filename"] or "").strip()
+                duration_s = float(r["media_duration_s"] or 0.0) if r["media_duration_s"] is not None else 0.0
+
+                entry = agg.get(sha)
+                if entry is None:
+                    b = blobs[sha]
+                    mime = b["mime"]
+                    entry = {
+                        "sha256": sha,
+                        "mime": mime,
+                        "media_type": "video" if mime in PHOTOS_SYNC_VIDEO_MIMES else "photo",
+                        "size": b["size"],
+                        "_early_key": early_key,
+                        "_early_from_me": is_from_me,
+                        "_late_key": late_key,
+                        "latest_ts": sent_ts if sent_ts is not None else 0.0,
+                        "chat_jid": cjid,
+                        "chat_jids": {cjid} if cjid else set(),
+                        "stanza_id": stanza_id,
+                        "caption": caption,
+                        "filename": filename,
+                        "duration_s": duration_s,
+                    }
+                    agg[sha] = entry
+                else:
+                    if cjid:
+                        entry["chat_jids"].add(cjid)
+                    if early_key < entry["_early_key"]:
+                        entry["_early_key"] = early_key
+                        entry["_early_from_me"] = is_from_me
+                    if late_key > entry["_late_key"]:
+                        entry["_late_key"] = late_key
+                        entry["latest_ts"] = sent_ts if sent_ts is not None else 0.0
+                        entry["chat_jid"] = cjid
+                        entry["stanza_id"] = stanza_id
+                        if caption:
+                            entry["caption"] = caption
+                        elif not entry["caption"]:
+                            entry["caption"] = ""
+                        if filename:
+                            entry["filename"] = filename
+                        if duration_s > 0:
+                            entry["duration_s"] = duration_s
+                    else:
+                        if not entry["caption"] and caption:
+                            entry["caption"] = caption
+                        if not entry["filename"] and filename:
+                            entry["filename"] = filename
+                        if entry["duration_s"] <= 0 and duration_s > 0:
+                            entry["duration_s"] = duration_s
+        finally:
+            conn.close()
+
+    for entry in agg.values():
+        entry["bucket"] = "out" if entry.pop("_early_from_me") == 1 else "in"
+        entry.pop("_early_key", None)
+        entry.pop("_late_key", None)
+        cjid = entry["chat_jid"]
+        entry["chat_name"] = chat_names.get(cjid) or cjid
+        entry["chat_jids"] = sorted(entry["chat_jids"])
+        entry["_all_chat_names"] = [chat_names.get(j, j) for j in entry["chat_jids"]]
+    return agg
+
+
+def query_media_gallery(
+    vault_dir: Path,
+    *,
+    libraries: Sequence[Mapping[str, Any]] = (),
+    overlay_dir: Path | None = None,
+    bucket: str = "in",
+    status: str = "unsaved",
+    library_id: str | None = None,
+    media_type: str = "all",
+    has_named_person: bool = False,
+    person_uuid: str | None = None,
+    chat_jid: str | None = None,
+    q: str | None = None,
+    from_ts: float | None = None,
+    to_ts: float | None = None,
+    sort: str = "most_faces",
+    offset: int = 0,
+    limit: int = 60,
+    ids_only: bool = False,
+) -> dict[str, Any]:
+    """Query unified Vault Media Gallery with IN/OUT bucket, Apple Photos match, triage, and face filters."""
+    eff_bucket = str(bucket or "in").strip().lower()
+    if eff_bucket not in GALLERY_BUCKETS:
+        raise ValueError(f"bucket must be one of {GALLERY_BUCKETS}; got {bucket!r}")
+    eff_status = str(status or "unsaved").strip().lower()
+    if eff_status not in GALLERY_STATUSES:
+        raise ValueError(f"status must be one of {GALLERY_STATUSES}; got {status!r}")
+    eff_media_type = str(media_type or "all").strip().lower()
+    if eff_media_type not in GALLERY_MEDIA_TYPES:
+        raise ValueError(f"media_type must be one of {GALLERY_MEDIA_TYPES}; got {media_type!r}")
+    eff_sort = str(sort or "most_faces").strip().lower()
+    if eff_sort not in GALLERY_SORTS:
+        raise ValueError(f"sort must be one of {GALLERY_SORTS}; got {sort!r}")
+
+    eff_lib_id = (library_id or "").strip() or None
+    eff_person_uuid = (person_uuid or "").strip() or None
+    eff_chat_jid = (chat_jid or "").strip() or None
+    eff_q = (q or "").strip().lower()
+    eff_offset = max(0, int(offset))
+    eff_limit = min(500, max(1, int(limit)))
+
+    agg = _aggregate_vault_media_items(vault_dir, overlay_dir=overlay_dir)
+    shas = sorted(agg.keys())
+    photos_status = get_media_photos_status_map(vault_dir, shas, libraries)
+    face_counts, named_people_map, all_matched_uuids = _load_face_annotations(vault_dir, shas)
+
+    # Enrich & apply non-bucket, non-status filters first so in_total / out_total are accurate.
+    pre_bucket: list[dict[str, Any]] = []
+    for sha in shas:
+        item = agg[sha]
+        if eff_media_type != "all" and item["media_type"] != eff_media_type:
+            item.pop("_all_chat_names", None)
+            continue
+        if eff_chat_jid and eff_chat_jid not in item["chat_jids"]:
+            item.pop("_all_chat_names", None)
+            continue
+        if from_ts is not None and item["latest_ts"] < float(from_ts):
+            item.pop("_all_chat_names", None)
+            continue
+        if to_ts is not None and item["latest_ts"] > float(to_ts):
+            item.pop("_all_chat_names", None)
+            continue
+
+        npeople = named_people_map.get(sha, [])
+        if has_named_person and not npeople:
+            item.pop("_all_chat_names", None)
+            continue
+        if eff_person_uuid:
+            matched_uuids = all_matched_uuids.get(sha, set())
+            if eff_person_uuid not in matched_uuids and not any(
+                p["person_uuid"] == eff_person_uuid for p in npeople
+            ):
+                item.pop("_all_chat_names", None)
+                continue
+
+        all_cnames = item.pop("_all_chat_names", [])
+        if eff_q:
+            haystack = " ".join(
+                [
+                    item["caption"],
+                    item["filename"],
+                    item["chat_name"],
+                    *all_cnames,
+                    *(p["display_name"] for p in npeople),
+                ]
+            ).lower()
+            if eff_q not in haystack:
+                continue
+
+        pstat = photos_status.get(sha, {})
+        saved_libs = list(pstat.get("photos_saved_libraries") or [])
+        triage = pstat.get("photos_triage")
+        saved_ids = {lib["id"] for lib in saved_libs}
+        is_saved = (eff_lib_id in saved_ids) if eff_lib_id else bool(saved_ids)
+        if is_saved:
+            item_status = "saved"
+        elif triage == "queued":
+            item_status = "queued"
+        elif triage == "ignored":
+            item_status = "ignored"
+        else:
+            item_status = "unsaved"
+
+        item["saved_libraries"] = saved_libs
+        item["triage"] = triage
+        item["status"] = item_status
+        item["face_count"] = face_counts.get(sha, 0)
+        item["named_people"] = npeople
+        item["named_people_count"] = len(npeople)
+        pre_bucket.append(item)
+
+    in_total = sum(1 for it in pre_bucket if it["bucket"] == "in")
+    out_total = sum(1 for it in pre_bucket if it["bucket"] == "out")
+
+    if eff_bucket == "all":
+        bucket_items = pre_bucket
+    else:
+        bucket_items = [it for it in pre_bucket if it["bucket"] == eff_bucket]
+
+    cnt_unsaved = 0
+    cnt_queued = 0
+    cnt_saved = 0
+    cnt_ignored = 0
+    queued_bytes = 0
+    for it in bucket_items:
+        st = it["status"]
+        if st == "unsaved":
+            cnt_unsaved += 1
+        elif st == "queued":
+            cnt_queued += 1
+            queued_bytes += int(it["size"] or 0)
+        elif st == "saved":
+            cnt_saved += 1
+        elif st == "ignored":
+            cnt_ignored += 1
+
+    counts = {
+        "unsaved": cnt_unsaved,
+        "queued": cnt_queued,
+        "saved": cnt_saved,
+        "ignored": cnt_ignored,
+        "total": len(bucket_items),
+        "queued_bytes": queued_bytes,
+        "in_total": in_total,
+        "out_total": out_total,
+    }
+
+    if eff_status == "all":
+        filtered = bucket_items
+    else:
+        filtered = [it for it in bucket_items if it["status"] == eff_status]
+
+    if eff_sort == "most_faces":
+        filtered.sort(key=lambda it: (-it["face_count"], -it["named_people_count"], -it["latest_ts"], it["sha256"]))
+    elif eff_sort == "newest":
+        filtered.sort(key=lambda it: (-it["latest_ts"], it["sha256"]))
+    elif eff_sort == "oldest":
+        filtered.sort(key=lambda it: (it["latest_ts"], it["sha256"]))
+    elif eff_sort == "largest":
+        filtered.sort(key=lambda it: (-it["size"], -it["latest_ts"], it["sha256"]))
+
+    total = len(filtered)
+    if ids_only:
+        return {
+            "total": total,
+            "shas": [it["sha256"] for it in filtered[:5000]],
+        }
+
+    page = filtered[eff_offset : eff_offset + eff_limit]
+    return {
+        "bucket": eff_bucket,
+        "status": eff_status,
+        "library_id": eff_lib_id,
+        "sort": eff_sort,
+        "total": total,
+        "offset": eff_offset,
+        "limit": eff_limit,
+        "counts": counts,
+        "items": page,
+    }
+
+
+def _default_save_job() -> dict[str, Any]:
+    return {
+        "running": False,
+        "library_id": None,
+        "library_label": None,
+        "album": "",
+        "total": 0,
+        "done": 0,
+        "saved": 0,
+        "failed": 0,
+        "failed_shas": [],
+        "errors": [],
+        "error_code": None,
+        "error": None,
+        "started_at": None,
+        "finished_at": None,
+    }
+
+
+def build_export_filename(
+    sha256: str,
+    media_filename: str | None,
+    mime: str | None,
+    sent_ts: float | int | None,
+    used_names: set[str],
+) -> str:
+    """Build a sanitized, collision-free export filename with mime extension enforcement."""
+    sha_norm = str(sha256 or "").strip().lower()
+    default_ext = _MIME_TO_EXT.get(str(mime or "").strip().lower(), "")
+
+    raw = str(media_filename or "").replace("\\", "/").strip()
+    base = raw.rsplit("/", 1)[-1] if raw else ""
+    cleaned = "".join(
+        ch for ch in base if ord(ch) >= 32 and ord(ch) != 127 and ch not in ("/", "\\", ":", "\x00")
+    )
+    cleaned = cleaned.lstrip(". ").rstrip(" ")
+    if cleaned in ("", ".", ".."):
+        cleaned = ""
+
+    stem = ""
+    ext = ""
+    if cleaned:
+        stem_part, ext_part = os.path.splitext(cleaned)
+        stem_part = stem_part.lstrip(". ").rstrip(" ")
+        if stem_part and stem_part not in (".", ".."):
+            stem = stem_part
+            ext = ext_part if len(ext_part) > 1 and ext_part.startswith(".") else ""
+            if not ext and default_ext:
+                ext = default_ext
+
+    if not stem:
+        ts_val = float(sent_ts) if sent_ts is not None else 0.0
+        stamp = (
+            time.strftime("%Y%m%d-%H%M%S", time.localtime(ts_val))
+            if ts_val > 0
+            else "19700101-000000"
+        )
+        short_sha = sha_norm[:8] or "media"
+        stem = f"WA-{stamp}-{short_sha}"
+        ext = default_ext
+
+    stem = stem[:180]
+    lower_used = {u.lower() for u in used_names}
+    candidate = f"{stem}{ext}"
+    idx = 2
+    while candidate in used_names or candidate.lower() in lower_used:
+        candidate = f"{stem}-{idx}{ext}"
+        idx += 1
+    used_names.add(candidate)
+    return candidate
+
+
+def _load_queued_shas(vault_dir: Path) -> list[str]:
+    if not has_enrich_db(vault_dir):
+        return []
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        if not _has_photos_sync_tables(conn):
+            return []
+        rows = conn.execute(
+            "SELECT sha256 FROM photos_media_triage WHERE state = 'queued' ORDER BY updated_at ASC, sha256 ASC"
+        ).fetchall()
+        return [str(r["sha256"]).strip().lower() for r in rows if r["sha256"]]
+    finally:
+        conn.close()
+
+
+def _resolve_media_export_items(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    shas: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    target_shas: list[str] = []
+    seen: set[str] = set()
+    if shas is not None:
+        for raw in shas:
+            s = str(raw or "").strip().lower()
+            if not s:
+                continue
+            if not _SHA256_RE.match(s):
+                raise ValueError(f"Invalid SHA-256 hash: {raw!r}")
+            if s not in seen:
+                seen.add(s)
+                target_shas.append(s)
+    else:
+        for s in _load_queued_shas(vault_dir):
+            if s and s not in seen:
+                seen.add(s)
+                target_shas.append(s)
+
+    if not target_shas:
+        return []
+
+    blobs = _collect_vault_media_blobs(vault_dir, overlay_dir=overlay_dir)
+    agg = _aggregate_vault_media_items(vault_dir, overlay_dir=overlay_dir)
+    items: list[dict[str, Any]] = []
+    for sha in target_shas:
+        blob = blobs.get(sha)
+        meta = agg.get(sha)
+        items.append(
+            {
+                "sha256": sha,
+                "path": blob["path"] if blob else None,
+                "mime": (blob["mime"] if blob else (meta["mime"] if meta else "")),
+                "size": int(blob["size"]) if blob else 0,
+                "filename": (meta.get("filename") or "") if meta else "",
+                "sent_ts": float(meta.get("latest_ts") or 0.0) if meta else 0.0,
+            }
+        )
+    return items
+
+
+def _validate_export_dest_dir(
+    vault_dir: Path,
+    overlay_dir: Path | None,
+    dest_dir: str | None,
+) -> Path:
+    if dest_dir is None or not str(dest_dir).strip():
+        return (
+            Path.home() / "Downloads" / f"WhatsApp Vault Export {time.strftime('%Y-%m-%d_%H%M%S')}"
+        ).resolve()
+    raw = str(dest_dir)
+    if "\x00" in raw:
+        raise ValueError("Destination path must not contain null bytes.")
+    resolved = Path(raw).expanduser().resolve()
+    v_res = Path(vault_dir).resolve()
+    if resolved == v_res or v_res in resolved.parents:
+        raise ValueError("Destination directory cannot be inside the Vault directory.")
+    odir = resolve_overlay_dir(vault_dir, overlay_dir)
+    if odir is not None:
+        o_res = odir.resolve()
+        if resolved == o_res or o_res in resolved.parents:
+            raise ValueError("Destination directory cannot be inside the Vault overlay directory.")
+    return resolved
+
+
+def export_media_to_folder(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    shas: Sequence[str] | None = None,
+    dest_dir: str | None = None,
+) -> dict[str, Any]:
+    """Copy selected or queued Vault media read-only into a user folder with original timestamps."""
+    target_dir = _validate_export_dest_dir(vault_dir, overlay_dir, dest_dir)
+    items = _resolve_media_export_items(vault_dir, overlay_dir=overlay_dir, shas=shas)
+    if not items:
+        raise ValueError("No media items to export.")
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    used_names: set[str] = {p.name for p in target_dir.iterdir()}
+
+    exported = 0
+    failed = 0
+    errors: list[dict[str, str]] = []
+    for item in items:
+        sha = item["sha256"]
+        src_raw = item["path"]
+        src_path = Path(src_raw) if src_raw else None
+        if src_path is None or not src_path.is_file():
+            failed += 1
+            errors.append({"sha256": sha, "error": "Media file missing from Vault."})
+            continue
+        out_name = build_export_filename(
+            sha,
+            item["filename"],
+            item["mime"],
+            item["sent_ts"],
+            used_names,
+        )
+        dest_path = target_dir / out_name
+        try:
+            shutil.copyfile(src_path, dest_path)
+            sent_ts = float(item["sent_ts"] or 0.0)
+            if sent_ts > 0:
+                os.utime(dest_path, (sent_ts, sent_ts))
+            exported += 1
+        except OSError as exc:
+            failed += 1
+            errors.append({"sha256": sha, "error": str(exc)})
+
+    return {
+        "ok": True,
+        "exported": exported,
+        "failed": failed,
+        "dest_dir": str(target_dir),
+        "errors": errors,
+    }
+
+
+class PhotosLibrarySyncManager:
+    """Thread-safe manager for indexing configured Apple Photos libraries and local rematching."""
+
+    LOCAL_POLL_INTERVAL_S = 60
+
+    def __init__(
+        self,
+        vault_dir: Path,
+        *,
+        settings: Any | None = None,
+        overlay_dir: Path | None = None,
+        runner: Callable[..., tuple[int, str, str]] | None = None,
+        import_runner: Callable[..., tuple[int, str, str]] | None = None,
+        scheduler_enabled: bool = False,
+    ) -> None:
+        self.vault_dir = Path(vault_dir)
+        self.settings = settings
+        self.overlay_dir = overlay_dir
+        self._runner = runner
+        self._import_runner = import_runner
+        self._scheduler_enabled = bool(scheduler_enabled)
+
+        self._lock = threading.RLock()
+        self._cancel_event = threading.Event()
+        self._save_cancel_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._running: bool = False
+        self._stage: str = "idle"
+        self._error: str | None = None
+        self._lib_states: dict[str, dict[str, Any]] = {}
+        self._save_job: dict[str, Any] = _default_save_job()
+        self._worker: threading.Thread | None = None
+        self._save_worker: threading.Thread | None = None
+        self._scheduler: threading.Thread | None = None
+
+        if self._scheduler_enabled:
+            self._scheduler = threading.Thread(
+                target=self._scheduler_loop,
+                name="wa-vault-photos-sched",
+                daemon=True,
+            )
+            self._scheduler.start()
+
+    def _effective_libraries(self, settings: Any | None = None) -> list[dict[str, str]]:
+        s = settings if settings is not None else self.settings
+        if s is None:
+            return []
+        if hasattr(s, "effective_photos_libraries"):
+            return list(s.effective_photos_libraries())
+        return []
+
+    def test_library(self, mode: str, ssh_host: str, library_path: str) -> dict[str, Any]:
+        return test_library(mode, ssh_host, library_path, runner=self._runner)
+
+    def start_sync(
+        self,
+        settings: Any | None = None,
+        *,
+        library_id: str | None = None,
+        force: bool = False,
+    ) -> tuple[bool, str]:
+        libs = self._effective_libraries(settings)
+        if not libs:
+            return False, "no_libraries"
+        if library_id:
+            targets = [lib for lib in libs if lib["id"] == library_id]
+            if not targets:
+                return False, "unknown_library"
+        else:
+            targets = libs
+        all_ids = [lib["id"] for lib in libs]
+
+        with self._lock:
+            if self._running:
+                return False, "already_running"
+            self._cancel_event.clear()
+            self._running = True
+            self._stage = "syncing"
+            self._error = None
+            worker = threading.Thread(
+                target=self._run_sync_worker,
+                args=(targets, all_ids, bool(force)),
+                name="wa-vault-photos-sync",
+                daemon=True,
+            )
+            self._worker = worker
+            worker.start()
+        return True, "started"
+
+    def _sync_targets_sync(
+        self,
+        targets: list[dict[str, str]],
+        all_ids: list[str],
+        force: bool,
+    ) -> None:
+        any_error: str | None = None
+        for lib in targets:
+            if self._cancel_event.is_set() or self._stop_event.is_set():
+                break
+            lid = lib["id"]
+            with self._lock:
+                prev = self._lib_states.get(lid, {})
+                last_stat = prev.get("last_stat")
+                st = dict(prev)
+                st.update(
+                    {
+                        "id": lid,
+                        "label": lib["label"],
+                        "mode": lib["mode"],
+                        "ssh_host": lib["ssh_host"],
+                        "library_path": lib["library_path"],
+                        "state": "syncing",
+                    }
+                )
+                self._lib_states[lid] = st
+
+            res = sync_library(
+                self.vault_dir,
+                lib,
+                all_library_ids=all_ids,
+                last_stat=last_stat,
+                force=force,
+                overlay_dir=self.overlay_dir,
+                runner=self._runner,
+                should_stop=lambda: self._cancel_event.is_set() or self._stop_event.is_set(),
+            )
+            now_ts = int(time.time())
+            with self._lock:
+                cur = dict(self._lib_states.get(lid, {}))
+                cur["last_check_ts"] = now_ts
+                if res.get("ok"):
+                    cur["state"] = "done"
+                    cur["last_stat"] = res.get("stat")
+                    cur["last_sync_ts"] = res.get("synced_at", now_ts)
+                    cur["asset_count"] = int(res.get("assets_total") or 0)
+                    cur["matched_count"] = int(res.get("matched") or 0)
+                    cur["error_code"] = None
+                    cur["error_hint"] = ""
+                elif res.get("cancelled"):
+                    cur["state"] = "idle"
+                elif res.get("offline"):
+                    cur["state"] = "offline"
+                    cur["error_code"] = res.get("error_code")
+                    cur["error_hint"] = res.get("error_hint") or ""
+                else:
+                    cur["state"] = "error"
+                    cur["error_code"] = res.get("error_code")
+                    cur["error_hint"] = res.get("error_hint") or ""
+                    any_error = cur["error_hint"] or cur["error_code"] or "Sync error"
+                self._lib_states[lid] = cur
+
+        with self._lock:
+            if self._cancel_event.is_set():
+                self._stage = "cancelled"
+            elif any_error:
+                self._stage = "error"
+                self._error = any_error
+            else:
+                self._stage = "done"
+
+    def _run_sync_worker(
+        self,
+        targets: list[dict[str, str]],
+        all_ids: list[str],
+        force: bool,
+    ) -> None:
+        try:
+            self._sync_targets_sync(targets, all_ids, force)
+        except Exception as exc:
+            with self._lock:
+                self._stage = "error"
+                self._error = str(exc)
+        finally:
+            with self._lock:
+                self._running = False
+
+    def _scheduler_loop(self) -> None:
+        # Initial startup check after a short grace delay.
+        if self._stop_event.wait(timeout=1.5):
+            return
+        while not self._stop_event.is_set():
+            s = self.settings
+            enabled = bool(getattr(s, "photos_sync_enabled", True)) if s is not None else True
+            interval_s = int(getattr(s, "photos_sync_interval_s", 900)) if s is not None else 900
+            libs = self._effective_libraries(s)
+            if enabled and libs and self.vault_dir.exists():
+                now = time.time()
+                due: list[dict[str, str]] = []
+                with self._lock:
+                    busy = self._running
+                    for lib in libs:
+                        st = self._lib_states.get(lib["id"], {})
+                        last_chk = float(st.get("last_check_ts") or 0.0)
+                        wait_s = self.LOCAL_POLL_INTERVAL_S if lib["mode"] == "local" else interval_s
+                        if last_chk <= 0.0 or (now - last_chk) >= wait_s:
+                            due.append(lib)
+                if due and not busy:
+                    with self._lock:
+                        if not self._running:
+                            self._cancel_event.clear()
+                            self._running = True
+                            self._stage = "syncing"
+                            run_due = True
+                        else:
+                            run_due = False
+                    if run_due:
+                        try:
+                            self._sync_targets_sync(due, [lib["id"] for lib in libs], False)
+                        except Exception as exc:
+                            with self._lock:
+                                self._stage = "error"
+                                self._error = str(exc)
+                        finally:
+                            with self._lock:
+                                self._running = False
+            self._wake_event.wait(timeout=float(self.LOCAL_POLL_INTERVAL_S))
+            self._wake_event.clear()
+
+    def notify_vault_changed(self, reason: str = "vault_changed", settings: Any | None = None) -> dict[str, int]:
+        """Refresh local exact matches immediately when Vault changes and wake background sync."""
+        libs = self._effective_libraries(settings)
+        lib_ids = [lib["id"] for lib in libs]
+        res = rematch_local(
+            self.vault_dir,
+            library_ids=lib_ids,
+            overlay_dir=self.overlay_dir,
+        )
+        self._wake_event.set()
+        return res
+
+    def _snapshot_save_job_locked(self) -> dict[str, Any]:
+        snap = dict(self._save_job)
+        snap["failed_shas"] = list(self._save_job["failed_shas"])
+        snap["errors"] = [dict(e) for e in self._save_job["errors"]]
+        return snap
+
+    def start_bulk_save(
+        self,
+        library_id: str,
+        *,
+        album: str | None = None,
+        shas: Sequence[str] | None = None,
+        batch_size: int = 25,
+        settings: Any | None = None,
+        import_runner: Callable[..., tuple[int, str, str]] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        eff_settings = settings if settings is not None else self.settings
+        libs = self._effective_libraries(eff_settings)
+        lib_id_clean = str(library_id or "").strip()
+        target_lib = next((lib for lib in libs if lib["id"] == lib_id_clean), None)
+        if target_lib is None:
+            return 400, {
+                "ok": False,
+                "error_code": "unknown_library",
+                "error": f"Unknown Photos library: {library_id!r}",
+            }
+
+        with self._lock:
+            if self._save_job["running"]:
+                return 409, {
+                    "ok": False,
+                    "error_code": "save_in_progress",
+                    "error": "A Photos save job is already running.",
+                }
+
+        if album is not None:
+            try:
+                album_name = _validate_photos_import_album(album)
+            except ValueError as exc:
+                return 400, {
+                    "ok": False,
+                    "error_code": "invalid_album",
+                    "error": str(exc),
+                }
+        else:
+            raw_album = (
+                getattr(eff_settings, "photos_import_album", "WhatsApp Vault")
+                if eff_settings is not None
+                else "WhatsApp Vault"
+            )
+            album_name = str(raw_album or "")
+
+        try:
+            items = _resolve_media_export_items(
+                self.vault_dir,
+                overlay_dir=self.overlay_dir,
+                shas=shas,
+            )
+        except ValueError as exc:
+            return 400, {
+                "ok": False,
+                "error_code": "invalid_shas",
+                "error": str(exc),
+            }
+
+        if not items:
+            return 400, {
+                "ok": False,
+                "error_code": "empty_queue",
+                "error": "No media marked to save.",
+            }
+
+        active_state = check_active_photos_library(
+            target_lib["mode"],
+            target_lib["ssh_host"],
+            target_lib["library_path"],
+            runner=self._runner,
+        )
+        if active_state == "not_running":
+            return 409, {
+                "ok": False,
+                "error_code": "photos_not_running",
+                "error": (
+                    "Photos.app is not running with the target library. "
+                    "Open the target library in Photos.app, or use Export to Folder."
+                ),
+            }
+        if active_state == "different_library":
+            return 409, {
+                "ok": False,
+                "error_code": "different_library_open",
+                "error": (
+                    "Photos.app currently has a different library open. "
+                    "Switch Photos.app to the target library first, or use Export to Folder."
+                ),
+            }
+
+        eff_import_runner = import_runner or self._import_runner or self._runner
+        eff_batch = max(1, int(batch_size))
+        with self._lock:
+            if self._save_job["running"]:
+                return 409, {
+                    "ok": False,
+                    "error_code": "save_in_progress",
+                    "error": "A Photos save job is already running.",
+                }
+            self._save_cancel_event.clear()
+            self._save_job = {
+                "running": True,
+                "library_id": target_lib["id"],
+                "library_label": target_lib["label"],
+                "album": album_name,
+                "total": len(items),
+                "done": 0,
+                "saved": 0,
+                "failed": 0,
+                "failed_shas": [],
+                "errors": [],
+                "error_code": None,
+                "error": None,
+                "started_at": int(time.time()),
+                "finished_at": None,
+            }
+            worker = threading.Thread(
+                target=self._run_bulk_save_worker,
+                args=(target_lib, album_name, items, eff_batch, eff_settings, eff_import_runner),
+                name="wa-vault-photos-save",
+                daemon=True,
+            )
+            self._save_worker = worker
+            worker.start()
+
+        return 202, {"ok": True, "started": True, **self.status(eff_settings)}
+
+    def _record_save_batch_failures(
+        self,
+        batch_items: Sequence[dict[str, Any]],
+        error_msg: str,
+        *,
+        error_code: str | None = None,
+    ) -> None:
+        with self._lock:
+            for item in batch_items:
+                sha = item["sha256"]
+                self._save_job["done"] += 1
+                self._save_job["failed"] += 1
+                self._save_job["failed_shas"].append(sha)
+                self._save_job["errors"].append({"sha256": sha, "error": error_msg})
+            if error_code:
+                self._save_job["error_code"] = error_code
+                self._save_job["error"] = error_msg
+
+    def _record_save_batch_success(
+        self,
+        library_id: str,
+        batch_items: Sequence[dict[str, Any]],
+        imported_ids: Sequence[str],
+    ) -> None:
+        now_ts = int(time.time())
+        _ensure_enrich_ready(self.vault_dir)
+        conn = connect_enrich(self.vault_dir, readonly=False)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("BEGIN IMMEDIATE")
+            for item, raw_id in zip(batch_items, imported_ids):
+                sha = item["sha256"]
+                asset_uuid = str(raw_id or "").split("/", 1)[0].strip()
+                if asset_uuid:
+                    kind = 1 if str(item.get("mime") or "") in PHOTOS_SYNC_VIDEO_MIMES else 0
+                    orig_size = int(item.get("size") or 0)
+                    conn.execute(
+                        """
+                        INSERT INTO photos_library_assets (
+                            library_id, asset_uuid, media_kind, orig_size, width, height,
+                            duration_s, created_ts, mod_ts, rel_orig_path, sha256,
+                            is_trashed, is_hidden, synced_at
+                        )
+                        VALUES (?, ?, ?, ?, 0, 0, 0, NULL, NULL, '', ?, 0, 0, ?)
+                        ON CONFLICT(library_id, asset_uuid) DO UPDATE SET
+                            sha256 = excluded.sha256,
+                            is_trashed = 0,
+                            is_hidden = 0,
+                            synced_at = excluded.synced_at
+                        """,
+                        (library_id, asset_uuid, kind, orig_size, sha, now_ts),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO photos_asset_matches (
+                            sha256, library_id, asset_uuid, match_kind, distance, checked_at
+                        )
+                        VALUES (?, ?, ?, 'exact', 0.0, ?)
+                        ON CONFLICT(sha256, library_id, asset_uuid) DO UPDATE SET
+                            match_kind = 'exact',
+                            distance = 0.0,
+                            checked_at = excluded.checked_at
+                        """,
+                        (sha, library_id, asset_uuid, now_ts),
+                    )
+                conn.execute(
+                    "DELETE FROM photos_media_triage WHERE sha256 = ? AND state = 'queued'",
+                    (sha,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with self._lock:
+            n = len(batch_items)
+            self._save_job["done"] += n
+            self._save_job["saved"] += n
+
+    def _run_save_batch_local(
+        self,
+        lib: Mapping[str, str],
+        album_name: str,
+        staged_items: Sequence[tuple[dict[str, Any], str]],
+        import_runner: Callable[..., tuple[int, str, str]] | None,
+        should_stop: Callable[[], bool],
+    ) -> tuple[int, str, str]:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="wa_photos_save_"))
+        os.chmod(tmp_dir, 0o700)
+        try:
+            staged_paths: list[str] = []
+            for item, staged_name in staged_items:
+                dst = tmp_dir / staged_name
+                shutil.copyfile(item["path"], dst)
+                sent_ts = float(item["sent_ts"] or 0.0)
+                if sent_ts > 0:
+                    os.utime(dst, (sent_ts, sent_ts))
+                staged_paths.append(str(dst))
+            cmd = _build_photos_script_cmd(
+                _photos_add_only_script_path(),
+                ("import", lib["library_path"], album_name, *staged_paths),
+                "local",
+                "",
+            )
+            return _invoke_runner(import_runner, cmd, should_stop=should_stop)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _run_save_batch_ssh(
+        self,
+        lib: Mapping[str, str],
+        album_name: str,
+        staged_items: Sequence[tuple[dict[str, Any], str]],
+        import_runner: Callable[..., tuple[int, str, str]] | None,
+        should_stop: Callable[[], bool],
+    ) -> tuple[int, str, str]:
+        ssh_host = lib["ssh_host"]
+        mk_cmd = _build_ssh_cmd(
+            ssh_host,
+            'd=$(mktemp -d /tmp/wa_photos_save.XXXXXX) && chmod 700 "$d" && printf \'%s\\n\' "$d"',
+        )
+        rc, stdout, stderr = _invoke_runner(import_runner, mk_cmd, should_stop=should_stop)
+        if rc != 0:
+            return rc, stdout, stderr or "Failed to create remote staging directory."
+        rtmp_lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+        if not rtmp_lines:
+            return 1, "", "Remote staging directory command returned empty path."
+        rtmp = rtmp_lines[0]
+
+        try:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                for item, staged_name in staged_items:
+                    src_path = Path(item["path"])
+                    ti = tf.gettarinfo(str(src_path), arcname=staged_name)
+                    sent_ts = float(item["sent_ts"] or 0.0)
+                    if sent_ts > 0:
+                        ti.mtime = int(sent_ts)
+                    ti.mode = 0o600
+                    with src_path.open("rb") as fh:
+                        tf.addfile(ti, fh)
+            tar_bytes = buf.getvalue()
+
+            tar_cmd = _build_ssh_cmd(ssh_host, f"tar -xf - -C {shlex.quote(rtmp)}")
+            rc_tar, out_tar, err_tar = _invoke_runner(
+                import_runner,
+                tar_cmd,
+                stdin_bytes=tar_bytes,
+                should_stop=should_stop,
+            )
+            if rc_tar != 0:
+                return rc_tar, out_tar, err_tar or "Failed to stream media batch over SSH."
+
+            remote_files = [f"{rtmp.rstrip('/')}/{name}" for _, name in staged_items]
+            imp_cmd = _build_photos_script_cmd(
+                _photos_add_only_script_path(),
+                ("import", lib["library_path"], album_name, *remote_files),
+                "ssh",
+                ssh_host,
+            )
+            return _invoke_runner(import_runner, imp_cmd, should_stop=should_stop)
+        finally:
+            rm_cmd = _build_ssh_cmd(ssh_host, f"rm -rf -- {shlex.quote(rtmp)}")
+            try:
+                _invoke_runner(import_runner, rm_cmd)
+            except Exception:
+                pass
+
+    def _run_bulk_save_worker(
+        self,
+        lib: dict[str, str],
+        album_name: str,
+        items: list[dict[str, Any]],
+        batch_size: int,
+        eff_settings: Any | None,
+        import_runner: Callable[..., tuple[int, str, str]] | None,
+    ) -> None:
+        used_names: set[str] = set()
+        should_stop = lambda: self._save_cancel_event.is_set() or self._stop_event.is_set()
+        saved_any = False
+
+        try:
+            for start in range(0, len(items), batch_size):
+                if should_stop():
+                    break
+                chunk = items[start : start + batch_size]
+                valid_items: list[dict[str, Any]] = []
+                missing_items: list[dict[str, Any]] = []
+                for item in chunk:
+                    p = item["path"]
+                    if p and Path(p).is_file():
+                        valid_items.append(item)
+                    else:
+                        missing_items.append(item)
+
+                if missing_items:
+                    self._record_save_batch_failures(missing_items, "Media file missing from Vault.")
+                if not valid_items or should_stop():
+                    continue
+
+                staged_items = [
+                    (
+                        item,
+                        build_export_filename(
+                            item["sha256"],
+                            item["filename"],
+                            item["mime"],
+                            item["sent_ts"],
+                            used_names,
+                        ),
+                    )
+                    for item in valid_items
+                ]
+
+                try:
+                    if lib["mode"] == "local":
+                        rc, stdout, stderr = self._run_save_batch_local(
+                            lib, album_name, staged_items, import_runner, should_stop
+                        )
+                    elif lib["mode"] == "ssh":
+                        rc, stdout, stderr = self._run_save_batch_ssh(
+                            lib, album_name, staged_items, import_runner, should_stop
+                        )
+                    else:
+                        rc, stdout, stderr = 1, "", f"Unsupported mode: {lib['mode']}"
+                except Exception as exc:
+                    self._record_save_batch_failures(valid_items, str(exc))
+                    continue
+
+                if should_stop():
+                    break
+
+                imported_ids: list[str] = []
+                for line in (stdout or "").splitlines():
+                    if line.startswith("IMPORTED\t"):
+                        raw_id = line.split("\t", 1)[1].strip()
+                        if raw_id:
+                            imported_ids.append(raw_id)
+
+                if rc == 42:
+                    self._record_save_batch_failures(
+                        valid_items,
+                        "Photos.app is not running with the target library.",
+                        error_code="photos_not_running",
+                    )
+                    break
+                if rc == 43:
+                    self._record_save_batch_failures(
+                        valid_items,
+                        "Photos.app currently has a different library open.",
+                        error_code="different_library_open",
+                    )
+                    break
+                if rc != 0 or len(imported_ids) != len(valid_items):
+                    err_msg = (stderr or "").strip() or (
+                        f"Photos import failed (rc={rc}, imported={len(imported_ids)}/{len(valid_items)})."
+                    )
+                    self._record_save_batch_failures(valid_items, err_msg)
+                    continue
+
+                self._record_save_batch_success(lib["id"], valid_items, imported_ids)
+                saved_any = True
+        except Exception as exc:
+            with self._lock:
+                self._save_job["error_code"] = self._save_job["error_code"] or "save_error"
+                self._save_job["error"] = str(exc)
+        finally:
+            cancelled = self._save_cancel_event.is_set() or self._stop_event.is_set()
+            with self._lock:
+                if cancelled and self._save_job["error_code"] is None:
+                    self._save_job["error_code"] = "cancelled"
+                    self._save_job["error"] = "Save job cancelled."
+                self._save_job["running"] = False
+                self._save_job["finished_at"] = int(time.time())
+
+        if saved_any and not cancelled:
+            self.start_sync(eff_settings, library_id=lib["id"], force=True)
+
+    def cancel_bulk_save(self) -> bool:
+        with self._lock:
+            was_running = bool(self._save_job.get("running"))
+            self._save_cancel_event.set()
+            return was_running
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            active = self._running or bool(self._save_job.get("running"))
+            self._cancel_event.set()
+            self._save_cancel_event.set()
+        return {"ok": True, "cancelling": active}
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            active = self._running or bool(self._save_job.get("running"))
+            self._cancel_event.set()
+            self._save_cancel_event.set()
+            self._stop_event.set()
+            self._wake_event.set()
+        return {"ok": True, "cancelling": active}
+
+    def status(self, settings: Any | None = None) -> dict[str, Any]:
+        s = settings if settings is not None else self.settings
+        libs = self._effective_libraries(s)
+        db_counts: dict[str, tuple[int, int]] = {}
+        if has_enrich_db(self.vault_dir):
+            conn = connect_enrich(self.vault_dir, readonly=True)
+            try:
+                if _has_photos_sync_tables(conn):
+                    for r in conn.execute(
+                        """
+                        SELECT library_id, COUNT(*) AS cnt
+                        FROM photos_library_assets
+                        WHERE is_trashed = 0 AND is_hidden = 0
+                        GROUP BY library_id
+                        """
+                    ).fetchall():
+                        db_counts[str(r["library_id"])] = (int(r["cnt"] or 0), 0)
+                    for r in conn.execute(
+                        """
+                        SELECT m.library_id, COUNT(DISTINCT m.sha256) AS cnt
+                        FROM photos_asset_matches m
+                        JOIN photos_library_assets a
+                          ON a.library_id = m.library_id AND a.asset_uuid = m.asset_uuid
+                        WHERE a.is_trashed = 0 AND a.is_hidden = 0
+                        GROUP BY m.library_id
+                        """
+                    ).fetchall():
+                        lid = str(r["library_id"])
+                        acnt, _ = db_counts.get(lid, (0, 0))
+                        db_counts[lid] = (acnt, int(r["cnt"] or 0))
+            finally:
+                conn.close()
+
+        with self._lock:
+            lib_items: list[dict[str, Any]] = []
+            total_assets = 0
+            total_matched = 0
+            for lib in libs:
+                lid = lib["id"]
+                mem = self._lib_states.get(lid, {})
+                db_assets, db_matched = db_counts.get(lid, (0, 0))
+                asset_count = max(int(mem.get("asset_count") or 0), db_assets)
+                matched_count = db_matched if has_enrich_db(self.vault_dir) else int(mem.get("matched_count") or 0)
+                total_assets += asset_count
+                total_matched += matched_count
+                lib_items.append(
+                    {
+                        "id": lid,
+                        "label": lib["label"],
+                        "mode": lib["mode"],
+                        "ssh_host": lib["ssh_host"],
+                        "library_path": lib["library_path"],
+                        "state": mem.get("state") or ("done" if db_assets > 0 else "idle"),
+                        "last_sync_ts": mem.get("last_sync_ts"),
+                        "last_check_ts": mem.get("last_check_ts"),
+                        "asset_count": asset_count,
+                        "matched_count": matched_count,
+                        "error_code": mem.get("error_code"),
+                        "error_hint": mem.get("error_hint") or "",
+                    }
+                )
+
+            return {
+                "running": self._running,
+                "stage": self._stage,
+                "error": self._error,
+                "libraries": lib_items,
+                "total_assets": total_assets,
+                "total_matched": total_matched,
+                "save_job": self._snapshot_save_job_locked(),
+                "photos_sync_enabled": bool(getattr(s, "photos_sync_enabled", True)) if s is not None else True,
+                "photos_sync_interval_s": int(getattr(s, "photos_sync_interval_s", 900)) if s is not None else 900,
+                "photos_import_album": str(getattr(s, "photos_import_album", "WhatsApp Vault")) if s is not None else "WhatsApp Vault",
+            }

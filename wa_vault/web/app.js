@@ -182,6 +182,34 @@
     personMediaItems: [],
     personMediaTotal: 0,
     personMediaHasMore: false,
+    mediaBucket: "in",
+    mediaStatus: "unsaved",
+    mediaLibraryId: "",
+    mediaType: "all",
+    mediaHasNamedPerson: false,
+    mediaPersonUuid: "",
+    mediaChatJid: "",
+    mediaSort: "most_faces",
+    mediaQ: "",
+    mediaFromDate: "",
+    mediaToDate: "",
+    mediaItems: [],
+    mediaTotal: 0,
+    mediaCounts: {
+      unsaved: 0,
+      queued: 0,
+      saved: 0,
+      ignored: 0,
+      total: 0,
+      queued_bytes: 0,
+      in_total: 0,
+      out_total: 0,
+    },
+    mediaLastToggledSha: null,
+    mediaLibrariesOpen: false,
+    photosSyncStatus: null,
+    mediaBulkErrorsExpanded: false,
+    mediaBulkAlert: null,
     latestSnapshotDate: null,
     snapshotCount: 0,
     sourcesCache: [],
@@ -447,6 +475,13 @@
     if (viewName === "people" && !opts.skipLoad) {
       loadPeopleView(opts.personUuid || null);
     }
+    if (viewName === "media") {
+      loadMediaView();
+    } else {
+      const st = state.photosSyncStatus;
+      const activeJob = Boolean(st && (st.sync_running || st.running || st.save_job?.running));
+      if (!activeJob) clearMediaStatusPoll();
+    }
     if (viewName === "receipts") {
       loadReceiptsView();
     }
@@ -484,6 +519,7 @@
   function reloadActivePanelView() {
     if (state.view === "topics") loadTopicsSection();
     if (state.view === "people") loadPeopleView(state.activePersonUuids);
+    if (state.view === "media") loadMediaView();
     if (state.view === "receipts") loadReceiptsView();
     if (state.view === "actions") loadActionsView();
     if (state.view === "storage") loadStorageTable();
@@ -2794,6 +2830,7 @@
     const faceSeq = ++lightboxFacesSeq;
     peopleEl.innerHTML = "";
     peopleEl.classList.add("hidden");
+    updateLightboxPhotosBar(sha, meta);
     if (sha) {
       api(`/api/media/${encodeURIComponent(sha)}/faces${vaultQueryParam("?")}`)
         .then((data) => {
@@ -2871,6 +2908,10 @@
     const peopleEl = $("#lightbox-people");
     peopleEl.innerHTML = "";
     peopleEl.classList.add("hidden");
+    const photosBar = $("#lightbox-photos-bar");
+    if (photosBar) photosBar.classList.add("hidden");
+    const photosBadge = $("#lightbox-photos-badge");
+    if (photosBadge) photosBadge.innerHTML = "";
     state.lightboxStanzaId = null;
     state.lightboxChatJid = null;
     state.lightboxItems = [];
@@ -6983,6 +7024,8 @@
         mime: it.mime || "",
         msgType: it.msg_type ?? null,
         poster: isVid ? mediaUrlFor(it.sha256, "thumb=1") : "",
+        savedLibraries: Array.isArray(it.photos_saved_libraries) ? it.photos_saved_libraries : [],
+        triage: it.photos_triage ?? null,
       };
     });
 
@@ -6992,6 +7035,7 @@
       const playBadge = isVid
         ? `<span class="info-play-badge people-video-badge">${Number(it.msg_type) === 11 ? "GIF" : "▶ Video"}</span>`
         : "";
+      const photosBadge = renderPhotosStatusBadge(it.photos_saved_libraries, it.photos_triage);
       const chatName = it.chat_name || it.chat_jid || "";
       const dateStr = fmtDate(it.sent_ts ?? it.ts);
       const aiAttr = aiTargetAttr(
@@ -7004,7 +7048,7 @@
       return `
         <div class="people-media-card" data-person-lb-idx="${idx}" ${aiAttr}>
           <div class="people-media-thumb-wrap">
-            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">${playBadge}
+            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">${photosBadge}${playBadge}
           </div>
           <div class="people-media-meta">
             <span class="people-media-chat" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
@@ -7153,6 +7197,1284 @@
   $("#people-refresh-btn").addEventListener("click", () => loadPeopleView(state.activePersonUuids));
   $("#people-load-more-btn").addEventListener("click", () => {
     if (state.activePersonUuids.length) loadPersonMedia(state.activePersonUuids, true);
+  });
+
+  // =========================================================================
+  // Media Gallery, Multi-Library Manager, Triage & Bulk Save to Apple Photos
+  // =========================================================================
+  let mediaLoadSeq = 0;
+  let mediaStatusPollTimer = null;
+  let mediaSearchDebounce = null;
+  let prevSyncRunning = false;
+  let prevSaveRunning = false;
+  let prevSaveCount = 0;
+
+  function renderPhotosStatusBadge(savedLibraries, triage, opts = {}) {
+    const libs = Array.isArray(savedLibraries) ? savedLibraries : [];
+    if (libs.length > 0) {
+      const names = libs.map((l) => l.label || l.id).filter(Boolean);
+      const text = libs.length === 1
+        ? `Saved · ${names[0] || "Photos"}`
+        : `Saved · ${libs.length} libs`;
+      const title = `Saved in ${names.join(", ")}`;
+      return `<span class="photos-status-badge photos-badge-saved" title="${escapeHtml(title)}">${escapeHtml(text)}</span>`;
+    }
+    if (triage === "queued") {
+      return `<span class="photos-status-badge photos-badge-queued" title="Marked to save to Apple Photos">Queued</span>`;
+    }
+    if (triage === "ignored") {
+      return `<span class="photos-status-badge photos-badge-ignored" title="Ignored">Ignored</span>`;
+    }
+    if (opts.showUnsaved) {
+      return `<span class="photos-status-badge photos-badge-unsaved" title="Not yet saved in Apple Photos">Not Saved</span>`;
+    }
+    return "";
+  }
+
+  function updateLightboxPhotosBar(sha, meta = null) {
+    const bar = $("#lightbox-photos-bar");
+    const badgeEl = $("#lightbox-photos-badge");
+    const saveBtn = $("#lightbox-triage-save-btn");
+    const ignoreBtn = $("#lightbox-triage-ignore-btn");
+    if (!bar || !badgeEl || !saveBtn || !ignoreBtn) return;
+
+    if (!sha) {
+      bar.classList.add("hidden");
+      badgeEl.innerHTML = "";
+      return;
+    }
+
+    const item = (state.lightboxIndex >= 0 && state.lightboxItems[state.lightboxIndex]) || meta || {};
+    const savedLibs = item.savedLibraries ?? item.saved_libraries ?? item.photos_saved_libraries ?? [];
+    const triage = item.triage ?? item.photos_triage ?? null;
+
+    badgeEl.innerHTML = renderPhotosStatusBadge(savedLibs, triage, { showUnsaved: true });
+    if (triage === "queued") {
+      saveBtn.textContent = "Unmark";
+      saveBtn.dataset.triageState = "clear";
+    } else {
+      saveBtn.textContent = "Mark to Save";
+      saveBtn.dataset.triageState = "queued";
+    }
+    if (triage === "ignored") {
+      ignoreBtn.textContent = "Restore";
+      ignoreBtn.dataset.triageState = "clear";
+    } else {
+      ignoreBtn.textContent = "Ignore";
+      ignoreBtn.dataset.triageState = "ignored";
+    }
+    bar.classList.remove("hidden");
+  }
+
+  function applyLightboxTriageToViews(sha, newTriage) {
+    const normSha = String(sha || "").trim().toLowerCase();
+    if (!normSha) return;
+
+    for (const lbItem of state.lightboxItems) {
+      if (String(lbItem?.sha256 || "").trim().toLowerCase() === normSha) {
+        lbItem.triage = newTriage;
+        lbItem.photos_triage = newTriage;
+      }
+    }
+
+    const peopleIdx = state.personMediaItems.findIndex(
+      (it) => String(it.sha256 || "").trim().toLowerCase() === normSha,
+    );
+    if (peopleIdx >= 0) {
+      state.personMediaItems[peopleIdx].photos_triage = newTriage;
+      const peopleCard = document.querySelector(
+        `#people-media-grid .people-media-card[data-person-lb-idx="${peopleIdx}"] .people-media-thumb-wrap`,
+      );
+      if (peopleCard) {
+        peopleCard.querySelector(".photos-status-badge")?.remove();
+        const badgeHtml = renderPhotosStatusBadge(
+          state.personMediaItems[peopleIdx].photos_saved_libraries,
+          newTriage,
+        );
+        if (badgeHtml) peopleCard.insertAdjacentHTML("beforeend", badgeHtml);
+      }
+    }
+
+    const mediaIdx = state.mediaItems.findIndex(
+      (it) => String(it.sha256 || "").trim().toLowerCase() === normSha,
+    );
+    if (mediaIdx >= 0) {
+      const it = state.mediaItems[mediaIdx];
+      applyItemTriageLocal(it, newTriage);
+      if (state.view === "media") {
+        refreshMediaGalleryInPlace();
+      }
+    } else if (state.view === "media") {
+      refreshMediaGalleryInPlace();
+    }
+  }
+
+  async function handleLightboxTriageClick(nextState) {
+    const item = state.lightboxItems[state.lightboxIndex];
+    const sha = item && item.sha256 ? String(item.sha256).trim() : "";
+    if (!sha || !nextState) return;
+    try {
+      await api("/api/media/triage" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ state: nextState, shas: [sha] }),
+      });
+      const newTriage = nextState === "clear" ? null : nextState;
+      applyLightboxTriageToViews(sha, newTriage);
+      updateLightboxPhotosBar(sha, item);
+      showToast(
+        nextState === "queued"
+          ? "Marked to save to Photos"
+          : (nextState === "ignored" ? "Moved to Ignored" : "Mark cleared"),
+      );
+    } catch (err) {
+      showToast(`Failed: ${err.message}`);
+    }
+  }
+
+  $("#lightbox-triage-save-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    handleLightboxTriageClick(ev.currentTarget.dataset.triageState || "queued");
+  });
+  $("#lightbox-triage-ignore-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    handleLightboxTriageClick(ev.currentTarget.dataset.triageState || "ignored");
+  });
+
+  function fmtRelativeTime(rawTs) {
+    const n = Number(rawTs || 0);
+    if (!n) return "never";
+    const sec = n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+    if (diff < 60) return "just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  }
+
+  function fmtVideoDuration(durationS) {
+    const sec = Math.max(0, Math.round(Number(durationS || 0)));
+    if (!sec) return "▶ Video";
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `▶ ${mins}:${String(rem).padStart(2, "0")}`;
+  }
+
+  function fmtMediaBulkBytes(bytes) {
+    const val = Number(bytes || 0);
+    if (val >= 1024 * 1024 * 1024) {
+      return `${(val / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+    }
+    return fmtBytes(val);
+  }
+
+  function clearMediaStatusPoll() {
+    if (mediaStatusPollTimer !== null) {
+      clearTimeout(mediaStatusPollTimer);
+      mediaStatusPollTimer = null;
+    }
+  }
+
+  function updateMediaAddLibModeUi() {
+    const mode = ($("#media-lib-mode")?.value || "ssh").trim();
+    const hostField = $("#media-lib-ssh-host-field");
+    const hostInput = $("#media-lib-ssh-host");
+    const isSsh = mode === "ssh";
+    if (hostField) hostField.classList.toggle("hidden", !isSsh);
+    if (hostInput) hostInput.disabled = !isSsh;
+  }
+
+  function showMediaLibTestResult(kind, text) {
+    const box = $("#media-lib-test-result");
+    if (!box) return;
+    if (!text) {
+      box.textContent = "";
+      box.className = "face-test-result hidden";
+      return;
+    }
+    box.textContent = text;
+    box.className = `face-test-result ${kind === "ok" ? "is-ok" : (kind === "err" ? "is-err" : "")}`;
+  }
+
+  function setMediaBulkAlert(kind, text) {
+    state.mediaBulkAlert = text ? { kind, text } : null;
+    const el = $("#media-bulk-alert");
+    if (!el) return;
+    if (!text) {
+      el.textContent = "";
+      el.className = "media-bulk-alert hidden";
+      return;
+    }
+    el.textContent = text;
+    const cls = kind === "ok" ? "is-ok" : (kind === "warn" ? "is-warn" : (kind === "err" ? "is-err" : ""));
+    el.className = `media-bulk-alert ${cls}`;
+  }
+
+  function populateMediaLibrarySelects(libraries) {
+    const libs = Array.isArray(libraries) ? libraries : [];
+    const filterSel = $("#media-library-filter");
+    if (filterSel) {
+      const prev = state.mediaLibraryId || "";
+      const prefix = state.mediaStatus === "unsaved" ? "Not saved in " : "Library: ";
+      filterSel.innerHTML = `<option value="">Any Library</option>` + libs.map((l) => (
+        `<option value="${escapeHtml(l.id)}">${escapeHtml(prefix + (l.label || l.id))}</option>`
+      )).join("");
+      filterSel.value = libs.some((l) => l.id === prev) ? prev : "";
+      state.mediaLibraryId = filterSel.value;
+    }
+
+    const bulkSel = $("#media-bulk-library");
+    if (bulkSel) {
+      const prevBulk = bulkSel.value;
+      if (!libs.length) {
+        bulkSel.innerHTML = `<option value="">No libraries configured</option>`;
+      } else {
+        bulkSel.innerHTML = libs.map((l) => (
+          `<option value="${escapeHtml(l.id)}">${escapeHtml(l.label || l.id)}</option>`
+        )).join("");
+        bulkSel.value = libs.some((l) => l.id === prevBulk) ? prevBulk : libs[0].id;
+      }
+    }
+  }
+
+  function renderMediaLibrariesManager(st) {
+    const listEl = $("#media-libraries-list");
+    if (!listEl) return;
+    const libs = Array.isArray(st?.libraries) ? st.libraries : [];
+    if (!libs.length) {
+      listEl.innerHTML = `<div class="muted small" style="padding:6px 0">No Apple Photos libraries configured yet. Add one below to check which WhatsApp media is already saved.</div>`;
+    } else {
+      listEl.innerHTML = libs.map((lib) => {
+        const libState = String(lib.state || "idle");
+        const pillCls = libState === "done" ? "is-done" : (libState === "syncing" ? "is-syncing" : (libState === "offline" ? "is-offline" : (libState === "error" ? "is-error" : "")));
+        const syncTs = lib.last_synced_at ?? lib.last_sync_ts;
+        const errMsg = lib.error ?? lib.error_hint ?? "";
+        const statusText = libState === "syncing"
+          ? "Syncing…"
+          : (libState === "done"
+            ? `Synced ${fmtRelativeTime(syncTs)}`
+            : (libState === "offline" ? "Offline" : (libState === "error" ? "Error" : "Idle")));
+        const locDesc = lib.mode === "ssh"
+          ? `SSH · ${lib.ssh_host || "—"} : ${lib.library_path}`
+          : `Local · ${lib.library_path}`;
+        const countsText = `${Number(lib.matched_count || 0).toLocaleString()} matched · ${Number(lib.asset_count || 0).toLocaleString()} assets`;
+        return `
+          <div class="media-library-row" data-lib-id="${escapeHtml(lib.id)}">
+            <div class="media-library-row-main">
+              <div class="media-library-row-title">
+                <span>${escapeHtml(lib.label || lib.id)}</span>
+                <span class="media-lib-pill ${pillCls}" title="${escapeHtml(errMsg || countsText)}">
+                  <span class="media-lib-dot"></span>${escapeHtml(statusText)}
+                </span>
+                <span class="muted small">${escapeHtml(countsText)}</span>
+              </div>
+              <div class="media-library-row-path">${escapeHtml(locDesc)}${errMsg ? ` — <span class="accent-warn">${escapeHtml(errMsg)}</span>` : ""}</div>
+            </div>
+            <div class="media-library-row-actions">
+              <button type="button" class="btn btn-xs btn-ghost" data-sync-lib-id="${escapeHtml(lib.id)}">Sync</button>
+              <button type="button" class="btn btn-xs btn-danger-ghost" data-remove-lib-id="${escapeHtml(lib.id)}">Remove</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      listEl.querySelectorAll("[data-sync-lib-id]").forEach((btn) => {
+        btn.addEventListener("click", () => startPhotosSync(btn.dataset.syncLibId));
+      });
+      listEl.querySelectorAll("[data-remove-lib-id]").forEach((btn) => {
+        btn.addEventListener("click", () => removePhotosLibrary(btn.dataset.removeLibId));
+      });
+    }
+
+    const syncEnabledEl = $("#media-sync-enabled");
+    if (syncEnabledEl) {
+      syncEnabledEl.checked = Boolean(st?.photos_sync_enabled ?? st?.enabled ?? true);
+    }
+    const importAlbumEl = $("#media-import-album");
+    if (importAlbumEl && document.activeElement !== importAlbumEl) {
+      importAlbumEl.value = st?.photos_import_album ?? st?.import_album ?? "WhatsApp Vault";
+    }
+  }
+
+  function applyPhotosSyncStatus(st) {
+    state.photosSyncStatus = st;
+    const pillsEl = $("#media-lib-pills");
+    const summaryEl = $("#media-sync-summary");
+    const syncBtn = $("#media-sync-btn");
+    const libs = Array.isArray(st?.libraries) ? st.libraries : [];
+    const syncRunning = Boolean(st && (st.sync_running ?? st.running));
+
+    if (pillsEl) {
+      if (!libs.length) {
+        pillsEl.innerHTML = `<span class="media-lib-pill"><span class="media-lib-dot"></span>No Apple Photos libraries configured</span>`;
+      } else {
+        pillsEl.innerHTML = libs.map((lib) => {
+          const libState = String(lib.state || "idle");
+          const pillCls = libState === "done" ? "is-done" : (libState === "syncing" ? "is-syncing" : (libState === "offline" ? "is-offline" : (libState === "error" ? "is-error" : "")));
+          const syncTs = lib.last_synced_at ?? lib.last_sync_ts;
+          const errMsg = lib.error ?? lib.error_hint ?? "";
+          let suffix = "Idle";
+          if (libState === "syncing") suffix = "Syncing…";
+          else if (libState === "done") suffix = `Synced ${fmtRelativeTime(syncTs)}`;
+          else if (libState === "offline") suffix = "Offline";
+          else if (libState === "error") suffix = "Error";
+          const tip = errMsg || `${Number(lib.matched_count || 0).toLocaleString()} matched / ${Number(lib.asset_count || 0).toLocaleString()} assets`;
+          return `<span class="media-lib-pill ${pillCls}" title="${escapeHtml(tip)}"><span class="media-lib-dot"></span>${escapeHtml(lib.label || lib.id)} · ${escapeHtml(suffix)}</span>`;
+        }).join("");
+      }
+    }
+
+    if (summaryEl) {
+      const matched = Number(st?.total_matched || 0);
+      const assets = Number(st?.total_assets || 0);
+      summaryEl.textContent = libs.length
+        ? `${matched.toLocaleString()} matched · ${assets.toLocaleString()} library assets`
+        : "Click Libraries to add an Apple Photos library";
+    }
+
+    if (syncBtn) {
+      syncBtn.disabled = syncRunning || !libs.length;
+      syncBtn.textContent = syncRunning ? "Syncing…" : "Sync Now";
+    }
+
+    populateMediaLibrarySelects(libs);
+    renderMediaLibrariesManager(st);
+
+    const bulkAlbum = $("#media-bulk-album");
+    if (bulkAlbum && !bulkAlbum.dataset.dirty && document.activeElement !== bulkAlbum) {
+      bulkAlbum.value = st?.photos_import_album ?? st?.import_album ?? "WhatsApp Vault";
+    }
+
+    renderMediaBulkBar();
+  }
+
+  async function loadPhotosSyncStatus({ schedulePoll = true } = {}) {
+    clearMediaStatusPoll();
+    let st = null;
+    try {
+      st = await api("/api/photos-sync/status" + vaultQueryParam("?"));
+    } catch (_) {
+      return null;
+    }
+
+    const syncRunning = Boolean(st && (st.sync_running ?? st.running));
+    const saveJob = (st && st.save_job) || {};
+    const saveRunning = Boolean(saveJob.running);
+    const savedCount = Number(saveJob.saved || 0);
+
+    const syncFinished = prevSyncRunning && !syncRunning;
+    const saveFinished = prevSaveRunning && !saveRunning;
+    const saveProgressed = saveRunning && savedCount !== prevSaveCount;
+
+    prevSyncRunning = syncRunning;
+    prevSaveRunning = saveRunning;
+    prevSaveCount = savedCount;
+
+    applyPhotosSyncStatus(st);
+
+    if ((syncFinished || saveFinished || saveProgressed) && state.view === "media") {
+      refreshMediaGalleryInPlace();
+    }
+    if (saveFinished && saveJob.error && Number(saveJob.failed || 0) === 0) {
+      setMediaBulkAlert("err", saveJob.error);
+    }
+
+    if (schedulePoll) {
+      const activeJob = syncRunning || saveRunning;
+      const isMediaView = state.view === "media" && $("#view-media")?.classList.contains("active");
+      if (activeJob || isMediaView) {
+        const delay = activeJob ? 1500 : 30000;
+        mediaStatusPollTimer = setTimeout(() => loadPhotosSyncStatus({ schedulePoll: true }), delay);
+      }
+    }
+    return st;
+  }
+
+  async function loadMediaFilterOptions() {
+    const personSel = $("#media-person-filter");
+    const chatSel = $("#media-chat-filter");
+
+    if (personSel && (!state.syncedPeople || !state.syncedPeople.length)) {
+      try {
+        const data = await api("/api/people" + vaultQueryParam("?"));
+        if (Array.isArray(data?.people)) state.syncedPeople = data.people;
+      } catch (_) {}
+    }
+    if (personSel) {
+      const prev = state.mediaPersonUuid || "";
+      const opts = (state.syncedPeople || []).map((p) => (
+        `<option value="${escapeHtml(p.person_uuid)}">${escapeHtml(p.display_name)} (${Number(p.matched_photo_count || 0).toLocaleString()})</option>`
+      ));
+      personSel.innerHTML = `<option value="">All People</option>` + opts.join("");
+      personSel.value = (state.syncedPeople || []).some((p) => p.person_uuid === prev) ? prev : "";
+      state.mediaPersonUuid = personSel.value;
+    }
+
+    if (chatSel && (!state.allChats || !state.allChats.length)) {
+      try {
+        const data = await api("/api/chats?sort=last_post_desc");
+        if (Array.isArray(data?.chats)) state.allChats = data.chats;
+      } catch (_) {}
+    }
+    if (chatSel) {
+      const prev = state.mediaChatJid || "";
+      const opts = (state.allChats || []).map((c) => (
+        `<option value="${escapeHtml(c.chat_jid)}">${escapeHtml(c.display_name || c.chat_jid)}</option>`
+      ));
+      chatSel.innerHTML = `<option value="">All Chats</option>` + opts.join("");
+      chatSel.value = (state.allChats || []).some((c) => c.chat_jid === prev) ? prev : "";
+      state.mediaChatJid = chatSel.value;
+    }
+  }
+
+  function dateInputToUnixTs(val, endOfDay = false) {
+    const s = String(val || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+    const [y, m, d] = s.split("-").map(Number);
+    const dt = endOfDay
+      ? new Date(y, m - 1, d, 23, 59, 59, 999)
+      : new Date(y, m - 1, d, 0, 0, 0, 0);
+    const ts = dt.getTime() / 1000;
+    return Number.isFinite(ts) ? ts : null;
+  }
+
+  function buildMediaFilterPayload() {
+    const payload = {
+      bucket: state.mediaBucket,
+      status: state.mediaStatus,
+      media_type: state.mediaType,
+      has_named_person: state.mediaHasNamedPerson,
+      sort: state.mediaSort,
+    };
+    if (state.mediaLibraryId) payload.library_id = state.mediaLibraryId;
+    if (state.mediaPersonUuid) payload.person_uuid = state.mediaPersonUuid;
+    if (state.mediaChatJid) payload.chat_jid = state.mediaChatJid;
+    if (state.mediaQ) payload.q = state.mediaQ;
+    const fromTs = dateInputToUnixTs(state.mediaFromDate, false);
+    const toTs = dateInputToUnixTs(state.mediaToDate, true);
+    if (fromTs !== null) payload.from_ts = fromTs;
+    if (toTs !== null) payload.to_ts = toTs;
+    return payload;
+  }
+
+  function buildMediaQueryString({ offset = 0, limit = 60, idsOnly = false } = {}) {
+    const params = new URLSearchParams({
+      bucket: state.mediaBucket,
+      status: state.mediaStatus,
+      media_type: state.mediaType,
+      has_named_person: state.mediaHasNamedPerson ? "1" : "0",
+      sort: state.mediaSort,
+      offset: String(offset),
+      limit: String(limit),
+    });
+    if (state.mediaLibraryId) params.set("library_id", state.mediaLibraryId);
+    if (state.mediaPersonUuid) params.set("person_uuid", state.mediaPersonUuid);
+    if (state.mediaChatJid) params.set("chat_jid", state.mediaChatJid);
+    if (state.mediaQ) params.set("q", state.mediaQ);
+    const fromTs = dateInputToUnixTs(state.mediaFromDate, false);
+    const toTs = dateInputToUnixTs(state.mediaToDate, true);
+    if (fromTs !== null) params.set("from_ts", String(fromTs));
+    if (toTs !== null) params.set("to_ts", String(toTs));
+    if (idsOnly) params.set("ids_only", "1");
+    if (state.activeLocationId) params.set("vault", state.activeLocationId);
+    return params.toString();
+  }
+
+  function renderMediaGalleryCounts() {
+    const c = state.mediaCounts || {};
+    const inEl = $("#media-bucket-in-count");
+    const outEl = $("#media-bucket-out-count");
+    if (inEl) inEl.textContent = Number(c.in_total || 0).toLocaleString();
+    if (outEl) outEl.textContent = Number(c.out_total || 0).toLocaleString();
+
+    $$("#media-bucket-tabs .media-bucket-tab").forEach((tab) => {
+      const isAct = (tab.dataset.mediaBucket || "in") === state.mediaBucket;
+      tab.classList.toggle("active", isAct);
+      tab.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+
+    const cntMap = {
+      unsaved: "#media-count-unsaved",
+      queued: "#media-count-queued",
+      saved: "#media-count-saved",
+      ignored: "#media-count-ignored",
+      all: "#media-count-all",
+    };
+    Object.entries(cntMap).forEach(([k, sel]) => {
+      const el = $(sel);
+      if (!el) return;
+      const val = k === "all" ? Number(c.total || 0) : Number(c[k] || 0);
+      el.textContent = val.toLocaleString();
+    });
+
+    $$("#media-status-pills .pill").forEach((pill) => {
+      pill.classList.toggle("active", (pill.dataset.mediaStatus || "unsaved") === state.mediaStatus);
+    });
+    $$("#media-type-pills [data-media-type]").forEach((btn) => {
+      const isAct = (btn.dataset.mediaType || "all") === state.mediaType;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-pressed", isAct ? "true" : "false");
+    });
+
+    const total = Number(state.mediaTotal || 0);
+    const markBtn = $("#media-mark-filtered-btn");
+    const ignBtn = $("#media-ignore-filtered-btn");
+    if (markBtn) {
+      markBtn.textContent = `Mark all ${total.toLocaleString()} filtered`;
+      markBtn.disabled = total === 0;
+    }
+    if (ignBtn) {
+      ignBtn.textContent = `Ignore all ${total.toLocaleString()} filtered`;
+      ignBtn.disabled = total === 0;
+    }
+
+    const metaEl = $("#media-results-meta");
+    if (metaEl) {
+      metaEl.textContent = total
+        ? `Showing ${state.mediaItems.length.toLocaleString()} of ${total.toLocaleString()} items`
+        : "0 items match current filters";
+    }
+  }
+
+  function renderMediaBulkBar() {
+    const bar = $("#media-bulk-bar");
+    if (!bar) return;
+    const c = state.mediaCounts || {};
+    const queued = Number(c.queued || 0);
+    const queuedBytes = Number(c.queued_bytes || 0);
+    const saveJob = state.photosSyncStatus?.save_job || {};
+    const running = Boolean(saveJob.running);
+    const failed = Number(saveJob.failed || 0);
+    const hasAlert = Boolean(state.mediaBulkAlert);
+
+    const visible = queued > 0 || running || failed > 0 || hasAlert;
+    bar.classList.toggle("hidden", !visible);
+
+    const summaryEl = $("#media-bulk-summary");
+    if (summaryEl) {
+      summaryEl.textContent = `${queued.toLocaleString()} marked to save · ${fmtMediaBulkBytes(queuedBytes)}`;
+    }
+
+    const libSel = $("#media-bulk-library");
+    const hasLib = Boolean(libSel && libSel.value);
+    const saveBtn = $("#media-bulk-save-btn");
+    const exportBtn = $("#media-bulk-export-btn");
+    const clearBtn = $("#media-bulk-clear-btn");
+
+    if (saveBtn) {
+      saveBtn.textContent = `Save to Photos (${queued.toLocaleString()})`;
+      saveBtn.disabled = queued === 0 || running || !hasLib;
+    }
+    if (exportBtn) {
+      exportBtn.textContent = `Export to Folder (${queued.toLocaleString()})`;
+      exportBtn.disabled = queued === 0;
+    }
+    if (clearBtn) {
+      clearBtn.disabled = queued === 0 || running;
+    }
+
+    const progWrap = $("#media-save-progress-wrap");
+    const progText = $("#media-save-progress-text");
+    const progBar = $("#media-save-progress-bar");
+    const cancelBtn = $("#media-save-cancel-btn");
+    const retryBtn = $("#media-save-retry-btn");
+    const errToggle = $("#media-save-errors-toggle");
+    const errList = $("#media-save-errors-list");
+
+    const showProgress = running || failed > 0;
+    if (progWrap) progWrap.classList.toggle("hidden", !showProgress);
+
+    if (showProgress) {
+      const total = Math.max(0, Number(saveJob.total || 0));
+      const done = Math.max(0, Number(saveJob.done || 0));
+      const saved = Math.max(0, Number(saveJob.saved || 0));
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      if (progBar) progBar.style.width = `${pct}%`;
+
+      if (progText) {
+        if (running) {
+          progText.textContent = `Saving ${done.toLocaleString()} / ${total.toLocaleString()} to ${saveJob.library_label || "Photos"}… (${saved.toLocaleString()} saved)`;
+        } else {
+          progText.textContent = `Finished: ${saved.toLocaleString()} saved, ${failed.toLocaleString()} failed`;
+        }
+      }
+      if (cancelBtn) cancelBtn.classList.toggle("hidden", !running);
+      const failedShas = Array.isArray(saveJob.failed_shas) ? saveJob.failed_shas : [];
+      if (retryBtn) {
+        retryBtn.classList.toggle("hidden", running || failed === 0 || !failedShas.length);
+        retryBtn.textContent = `Retry Failed (${failed.toLocaleString()})`;
+      }
+      const errs = Array.isArray(saveJob.errors) ? saveJob.errors : [];
+      if (errToggle) {
+        errToggle.classList.toggle("hidden", !errs.length);
+        errToggle.textContent = state.mediaBulkErrorsExpanded ? "Hide Details" : `Details (${errs.length})`;
+      }
+      if (errList) {
+        errList.classList.toggle("hidden", !state.mediaBulkErrorsExpanded || !errs.length);
+        errList.innerHTML = errs.map((e) => `<div>${escapeHtml(typeof e === "string" ? e : JSON.stringify(e))}</div>`).join("");
+      }
+    }
+  }
+
+  function applyItemTriageLocal(it, newTriage) {
+    const oldStatus = it.status;
+    it.triage = newTriage;
+    const savedLibs = Array.isArray(it.saved_libraries) ? it.saved_libraries : [];
+    const isSaved = state.mediaLibraryId
+      ? savedLibs.some((l) => l.id === state.mediaLibraryId)
+      : savedLibs.length > 0;
+    const newStatus = isSaved
+      ? "saved"
+      : (newTriage === "queued" ? "queued" : (newTriage === "ignored" ? "ignored" : "unsaved"));
+    it.status = newStatus;
+
+    if (oldStatus !== newStatus && state.mediaCounts) {
+      if (typeof state.mediaCounts[oldStatus] === "number") {
+        state.mediaCounts[oldStatus] = Math.max(0, state.mediaCounts[oldStatus] - 1);
+      }
+      if (typeof state.mediaCounts[newStatus] === "number") {
+        state.mediaCounts[newStatus] += 1;
+      }
+      const sz = Number(it.size || 0);
+      if (oldStatus === "queued") {
+        state.mediaCounts.queued_bytes = Math.max(0, Number(state.mediaCounts.queued_bytes || 0) - sz);
+      }
+      if (newStatus === "queued") {
+        state.mediaCounts.queued_bytes = Number(state.mediaCounts.queued_bytes || 0) + sz;
+      }
+    }
+  }
+
+  function updateMediaCardElementInPlace(cardEl, it) {
+    if (!cardEl || !it) return;
+    cardEl.classList.toggle("is-queued", it.triage === "queued");
+    const cb = cardEl.querySelector("[data-media-check]");
+    if (cb) cb.checked = it.triage === "queued";
+    const actBtn = cardEl.querySelector(".media-card-ignore-btn");
+    if (actBtn) {
+      const isIgnored = it.status === "ignored" || it.triage === "ignored";
+      actBtn.classList.toggle("is-restore", isIgnored);
+      actBtn.title = isIgnored ? "Restore from Ignored" : "Ignore";
+      actBtn.textContent = isIgnored ? "↺" : "✕";
+    }
+    const bottomLeft = cardEl.querySelector(".media-card-bottom-left");
+    if (bottomLeft) {
+      bottomLeft.querySelector(".photos-status-badge")?.remove();
+      const badgeHtml = renderPhotosStatusBadge(it.saved_libraries, it.triage);
+      if (badgeHtml) bottomLeft.insertAdjacentHTML("afterbegin", badgeHtml);
+    }
+  }
+
+  async function handleMediaCheckboxClick(idx, wantQueued, shiftKey) {
+    const clicked = state.mediaItems[idx];
+    if (!clicked) return;
+    const targetState = wantQueued ? "queued" : "clear";
+    let indices = [idx];
+
+    if (shiftKey && state.mediaLastToggledSha) {
+      const lastIdx = state.mediaItems.findIndex((it) => it.sha256 === state.mediaLastToggledSha);
+      if (lastIdx >= 0) {
+        const lo = Math.min(lastIdx, idx);
+        const hi = Math.max(lastIdx, idx);
+        indices = [];
+        for (let i = lo; i <= hi; i++) indices.push(i);
+      }
+    }
+    state.mediaLastToggledSha = clicked.sha256;
+
+    const shas = indices.map((i) => state.mediaItems[i]?.sha256).filter(Boolean);
+    if (!shas.length) return;
+
+    try {
+      await api("/api/media/triage" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ state: targetState, shas }),
+      });
+    } catch (err) {
+      showToast(`Failed to update mark: ${err.message}`);
+      const cb = document.querySelector(`#media-gallery-grid [data-media-check="${idx}"]`);
+      if (cb) cb.checked = !wantQueued;
+      return;
+    }
+
+    const newTriage = targetState === "queued" ? "queued" : null;
+    for (const i of indices) {
+      const item = state.mediaItems[i];
+      if (!item) continue;
+      applyItemTriageLocal(item, newTriage);
+      const lb = state.mediaLightboxItems?.[i];
+      if (lb) lb.triage = newTriage;
+      const cardEl = document.querySelector(`#media-gallery-grid .media-card[data-media-idx="${i}"]`);
+      updateMediaCardElementInPlace(cardEl, item);
+    }
+    renderMediaGalleryCounts();
+    renderMediaBulkBar();
+  }
+
+  async function triageSingleMediaCard(idx, nextState) {
+    const item = state.mediaItems[idx];
+    if (!item) return;
+    const cardEl = document.querySelector(`#media-gallery-grid .media-card[data-media-idx="${idx}"]`);
+
+    try {
+      await api("/api/media/triage" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ state: nextState, shas: [item.sha256] }),
+      });
+    } catch (err) {
+      showToast(`Action failed: ${err.message}`);
+      return;
+    }
+
+    const newTriage = nextState === "clear" ? null : nextState;
+    applyItemTriageLocal(item, newTriage);
+    const lb = state.mediaLightboxItems?.[idx];
+    if (lb) lb.triage = newTriage;
+
+    const shouldRemove =
+      (nextState === "ignored" && state.mediaStatus !== "all" && state.mediaStatus !== "ignored") ||
+      (nextState === "clear" && state.mediaStatus === "ignored");
+
+    if (shouldRemove && cardEl) {
+      cardEl.classList.add("is-removing");
+      state.mediaTotal = Math.max(0, Number(state.mediaTotal || 0) - 1);
+      setTimeout(() => {
+        const rmIdx = state.mediaItems.findIndex((x) => x.sha256 === item.sha256);
+        if (rmIdx >= 0) state.mediaItems.splice(rmIdx, 1);
+        const scrollEl = $("#media-panel-scroll");
+        const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+        renderMediaGalleryGrid();
+        renderMediaGalleryCounts();
+        renderMediaBulkBar();
+        if (scrollEl) scrollEl.scrollTop = prevScroll;
+      }, 150);
+    } else {
+      updateMediaCardElementInPlace(cardEl, item);
+      renderMediaGalleryCounts();
+      renderMediaBulkBar();
+    }
+  }
+
+  function renderMediaGalleryGrid() {
+    const gridEl = $("#media-gallery-grid");
+    const moreWrap = $("#media-load-more-wrap");
+    if (!gridEl || !moreWrap) return;
+
+    if (!state.mediaItems.length) {
+      const msg = state.mediaStatus === "unsaved"
+        ? "No unsaved media matches your filters."
+        : "No media items match your current filters.";
+      gridEl.innerHTML = `<div class="muted small" style="padding:24px 0">${msg}</div>`;
+      moreWrap.classList.add("hidden");
+      state.mediaLightboxItems = [];
+      return;
+    }
+
+    const lbItems = state.mediaItems.map((it) => {
+      const isVid = it.media_type === "video" || isVideoMediaItem(it);
+      return {
+        src: mediaUrlFor(it.sha256),
+        caption: it.caption || it.filename || "",
+        stanzaId: it.stanza_id || null,
+        sha256: it.sha256,
+        chatJid: it.chat_jid || null,
+        mentions: null,
+        mime: it.mime || "",
+        msgType: isVid ? 2 : 1,
+        poster: isVid ? mediaUrlFor(it.sha256, "thumb=1") : "",
+        savedLibraries: Array.isArray(it.saved_libraries) ? it.saved_libraries : [],
+        triage: it.triage ?? null,
+      };
+    });
+    state.mediaLightboxItems = lbItems;
+
+    gridEl.innerHTML = state.mediaItems.map((it, idx) => {
+      const isVid = it.media_type === "video" || isVideoMediaItem(it);
+      const thumbUrl = mediaUrlFor(it.sha256, "thumb=1");
+      const isQueued = it.triage === "queued";
+      const isIgnored = it.status === "ignored" || it.triage === "ignored";
+      const photosBadge = renderPhotosStatusBadge(it.saved_libraries, it.triage);
+      const named = Array.isArray(it.named_people) ? it.named_people : [];
+      const faceCount = Number(it.face_count || 0);
+      let facePill = "";
+      if (faceCount > 0) {
+        const hint = named.length
+          ? `${faceCount} · ${named.slice(0, 2).map((p) => p.display_name).join(", ")}${named.length > 2 ? "…" : ""}`
+          : String(faceCount);
+        facePill = `<span class="media-face-pill" title="${escapeHtml(named.map((p) => p.display_name).join(", ") || `${faceCount} face(s)`)}">👤 ${escapeHtml(hint)}</span>`;
+      }
+      const videoBadge = isVid
+        ? `<span class="info-play-badge people-video-badge">${escapeHtml(fmtVideoDuration(it.duration_s))}</span>`
+        : "";
+      const actionBtn = isIgnored
+        ? `<button type="button" class="media-card-ignore-btn is-restore" data-media-action-idx="${idx}" title="Restore from Ignored">↺</button>`
+        : `<button type="button" class="media-card-ignore-btn" data-media-action-idx="${idx}" title="Ignore">✕</button>`;
+      const chatName = it.chat_name || it.chat_jid || "";
+      const dateStr = fmtDate(it.latest_ts);
+      const subParts = [fmtBytes(it.size)];
+      if (it.caption) subParts.push(it.caption);
+      else if (it.filename) subParts.push(it.filename);
+
+      return `
+        <div class="people-media-card media-card${isQueued ? " is-queued" : ""}" data-media-idx="${idx}">
+          <div class="people-media-thumb-wrap">
+            <label class="media-card-check-wrap" title="Mark to save (Shift+click for range)">
+              <input type="checkbox" data-media-check="${idx}" ${isQueued ? "checked" : ""}>
+            </label>
+            ${actionBtn}
+            <img loading="lazy" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(it.caption || chatName)}">
+            <div class="media-card-bottom-left">${photosBadge}${facePill}</div>
+            ${videoBadge}
+          </div>
+          <div class="media-card-meta-stack">
+            <div class="media-card-meta-top">
+              <span class="people-media-chat" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
+              <span class="muted small">${escapeHtml(dateStr)}</span>
+            </div>
+            <div class="media-card-sub" title="${escapeHtml(subParts.join(" · "))}">${escapeHtml(subParts.join(" · "))}</div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    gridEl.querySelectorAll(".media-card-check-wrap").forEach((lbl) => {
+      lbl.addEventListener("click", (ev) => ev.stopPropagation());
+    });
+    gridEl.querySelectorAll("[data-media-check]").forEach((cb) => {
+      cb.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const idx = Number(cb.dataset.mediaCheck);
+        handleMediaCheckboxClick(idx, cb.checked, ev.shiftKey);
+      });
+    });
+    gridEl.querySelectorAll("[data-media-action-idx]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const nextState = btn.classList.contains("is-restore") ? "clear" : "ignored";
+        triageSingleMediaCard(Number(btn.dataset.mediaActionIdx), nextState);
+      });
+    });
+    gridEl.querySelectorAll("[data-media-idx]").forEach((card) => {
+      card.addEventListener("click", () => {
+        const idx = Number(card.dataset.mediaIdx);
+        const item = lbItems[idx];
+        if (!item) return;
+        openLightbox(item.src, item.caption, item.stanzaId, lbItems, idx, item);
+      });
+    });
+
+    moreWrap.classList.toggle("hidden", state.mediaItems.length >= Number(state.mediaTotal || 0));
+  }
+
+  async function loadMediaGallery({ append = false, preserveScroll = false, silent = false, limitOverride = null } = {}) {
+    const seq = ++mediaLoadSeq;
+    const gridEl = $("#media-gallery-grid");
+    const moreWrap = $("#media-load-more-wrap");
+    const scrollEl = $("#media-panel-scroll");
+    const prevScroll = preserveScroll && scrollEl ? scrollEl.scrollTop : 0;
+
+    if (!append && !silent && gridEl) {
+      gridEl.innerHTML = loadingMarkup("Loading media…");
+      if (moreWrap) moreWrap.classList.add("hidden");
+    }
+
+    const offset = append ? state.mediaItems.length : 0;
+    const limit = limitOverride || 60;
+    const qs = buildMediaQueryString({ offset, limit });
+
+    let data;
+    try {
+      data = await api(`/api/media?${qs}`);
+    } catch (err) {
+      if (seq !== mediaLoadSeq) return;
+      if (gridEl && !silent) {
+        gridEl.innerHTML = `<div class="chat-loading-state chat-loading-error" role="alert">Failed to load media: ${escapeHtml(err.message)}</div>`;
+      }
+      return;
+    }
+    if (seq !== mediaLoadSeq) return;
+
+    const newItems = Array.isArray(data?.items) ? data.items : [];
+    state.mediaItems = append ? [...state.mediaItems, ...newItems] : newItems;
+    state.mediaTotal = Number(data?.total || 0);
+    if (data?.counts && typeof data.counts === "object") {
+      state.mediaCounts = data.counts;
+    }
+
+    renderMediaGalleryCounts();
+    renderMediaGalleryGrid();
+    renderMediaBulkBar();
+    if (preserveScroll && scrollEl) {
+      scrollEl.scrollTop = prevScroll;
+    }
+  }
+
+  function refreshMediaGalleryInPlace() {
+    const limit = Math.min(500, Math.max(60, state.mediaItems.length || 60));
+    return loadMediaGallery({ append: false, preserveScroll: true, silent: true, limitOverride: limit });
+  }
+
+  async function loadMediaView() {
+    updateMediaAddLibModeUi();
+    await loadPhotosSyncStatus({ schedulePoll: true });
+    await loadMediaFilterOptions();
+    await loadMediaGallery({ append: false });
+  }
+
+  async function startPhotosSync(libraryId = null) {
+    const syncBtn = $("#media-sync-btn");
+    if (syncBtn) syncBtn.disabled = true;
+    try {
+      const body = libraryId ? { library_id: libraryId } : {};
+      await api("/api/photos-sync/sync" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      await loadPhotosSyncStatus({ schedulePoll: true });
+      showToast("Apple Photos library sync started");
+    } catch (err) {
+      showToast(`Sync failed: ${err.message}`);
+      await loadPhotosSyncStatus({ schedulePoll: true });
+    }
+  }
+
+  async function removePhotosLibrary(libId) {
+    const libs = Array.isArray(state.photosSyncStatus?.libraries) ? state.photosSyncStatus.libraries : [];
+    const remaining = libs
+      .filter((l) => l.id !== libId)
+      .map((l) => ({
+        label: l.label || "",
+        mode: l.mode || "ssh",
+        ssh_host: l.ssh_host || "",
+        library_path: l.library_path || "",
+      }));
+    try {
+      const st = await api("/api/photos-sync/libraries" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ libraries: remaining }),
+      });
+      applyPhotosSyncStatus(st);
+      loadMediaGallery({ preserveScroll: true });
+      showToast("Library removed");
+    } catch (err) {
+      showToast(`Failed to remove library: ${err.message}`);
+    }
+  }
+
+  $("#media-sync-btn").addEventListener("click", () => startPhotosSync(null));
+  $("#media-libraries-toggle-btn").addEventListener("click", () => {
+    state.mediaLibrariesOpen = !state.mediaLibrariesOpen;
+    $("#media-libraries-panel").classList.toggle("hidden", !state.mediaLibrariesOpen);
+  });
+  $("#media-libraries-close-btn").addEventListener("click", () => {
+    state.mediaLibrariesOpen = false;
+    $("#media-libraries-panel").classList.add("hidden");
+  });
+  $("#media-lib-mode").addEventListener("change", updateMediaAddLibModeUi);
+
+  $("#media-lib-test-btn").addEventListener("click", async () => {
+    const mode = ($("#media-lib-mode").value || "ssh").trim();
+    const ssh_host = ($("#media-lib-ssh-host").value || "").trim();
+    const library_path = ($("#media-lib-path").value || "").trim();
+    const btn = $("#media-lib-test-btn");
+    btn.disabled = true;
+    showMediaLibTestResult("", "Testing library connection…");
+    try {
+      const res = await api("/api/photos-sync/test-library" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ mode, ssh_host, library_path }),
+      });
+      if (res.ok) {
+        let activeNote = "";
+        if (res.active_in_photos === "active" || res.active_in_photos === true) {
+          activeNote = " · Active in Photos.app";
+        } else if (res.active_in_photos === "not_running") {
+          activeNote = " · Photos.app not running";
+        } else if (res.active_in_photos === "different_library" || res.active_in_photos === false) {
+          activeNote = " · Different library open in Photos.app";
+        }
+        showMediaLibTestResult("ok", `Connected: ${Number(res.asset_count || 0).toLocaleString()} assets${activeNote}`);
+      } else {
+        showMediaLibTestResult("err", res.error || res.error_hint || res.error_code || "Connection failed");
+      }
+    } catch (err) {
+      showMediaLibTestResult("err", err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("#media-library-add-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const label = ($("#media-lib-label").value || "").trim();
+    const mode = ($("#media-lib-mode").value || "ssh").trim();
+    const ssh_host = ($("#media-lib-ssh-host").value || "").trim();
+    const library_path = ($("#media-lib-path").value || "").trim();
+    if (!library_path) {
+      showMediaLibTestResult("err", "Library path is required.");
+      return;
+    }
+    if (mode === "ssh" && !ssh_host) {
+      showMediaLibTestResult("err", "SSH host is required for Remote Mac mode.");
+      return;
+    }
+    const existing = (state.photosSyncStatus?.libraries || []).map((l) => ({
+      label: l.label || "",
+      mode: l.mode || "ssh",
+      ssh_host: l.ssh_host || "",
+      library_path: l.library_path || "",
+    }));
+    existing.push({ label, mode, ssh_host, library_path });
+    const addBtn = $("#media-lib-add-btn");
+    addBtn.disabled = true;
+    try {
+      const st = await api("/api/photos-sync/libraries" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({
+          libraries: existing,
+          photos_sync_enabled: Boolean($("#media-sync-enabled").checked),
+          photos_import_album: ($("#media-import-album").value || "").trim(),
+        }),
+      });
+      $("#media-lib-label").value = "";
+      $("#media-lib-path").value = "";
+      showMediaLibTestResult("ok", "Library saved.");
+      applyPhotosSyncStatus(st);
+      loadMediaGallery({ preserveScroll: true });
+      showToast("Apple Photos library added");
+    } catch (err) {
+      showMediaLibTestResult("err", err.message);
+    } finally {
+      addBtn.disabled = false;
+    }
+  });
+
+  $("#media-settings-save-btn").addEventListener("click", async () => {
+    const btn = $("#media-settings-save-btn");
+    btn.disabled = true;
+    try {
+      const st = await api("/api/photos-sync/libraries" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({
+          photos_sync_enabled: Boolean($("#media-sync-enabled").checked),
+          photos_import_album: ($("#media-import-album").value || "").trim(),
+        }),
+      });
+      applyPhotosSyncStatus(st);
+      showToast("Photos sync settings saved");
+    } catch (err) {
+      showToast(`Failed to save settings: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Bucket, Status, Type, and Filter Bar Listeners
+  $$("#media-bucket-tabs .media-bucket-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const next = tab.dataset.mediaBucket || "in";
+      if (state.mediaBucket === next) return;
+      state.mediaBucket = next;
+      state.mediaLastToggledSha = null;
+      loadMediaGallery();
+    });
+  });
+
+  $$("#media-status-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      const next = pill.dataset.mediaStatus || "unsaved";
+      if (state.mediaStatus === next) return;
+      state.mediaStatus = next;
+      state.mediaLastToggledSha = null;
+      populateMediaLibrarySelects(state.photosSyncStatus?.libraries || []);
+      loadMediaGallery();
+    });
+  });
+
+  $$("#media-type-pills [data-media-type]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.mediaType || "all";
+      if (state.mediaType === next) return;
+      state.mediaType = next;
+      state.mediaLastToggledSha = null;
+      loadMediaGallery();
+    });
+  });
+
+  $("#media-has-named-person").addEventListener("change", (ev) => {
+    state.mediaHasNamedPerson = Boolean(ev.target.checked);
+    loadMediaGallery();
+  });
+  $("#media-library-filter").addEventListener("change", (ev) => {
+    state.mediaLibraryId = ev.target.value || "";
+    loadMediaGallery();
+  });
+  $("#media-person-filter").addEventListener("change", (ev) => {
+    state.mediaPersonUuid = ev.target.value || "";
+    loadMediaGallery();
+  });
+  $("#media-chat-filter").addEventListener("change", (ev) => {
+    state.mediaChatJid = ev.target.value || "";
+    loadMediaGallery();
+  });
+  $("#media-sort").addEventListener("change", (ev) => {
+    state.mediaSort = ev.target.value || "most_faces";
+    loadMediaGallery();
+  });
+  $("#media-search").addEventListener("input", (ev) => {
+    state.mediaQ = (ev.target.value || "").trim();
+    clearTimeout(mediaSearchDebounce);
+    mediaSearchDebounce = setTimeout(() => loadMediaGallery(), 200);
+  });
+  $("#media-from-date").addEventListener("change", (ev) => {
+    state.mediaFromDate = ev.target.value || "";
+    loadMediaGallery();
+  });
+  $("#media-to-date").addEventListener("change", (ev) => {
+    state.mediaToDate = ev.target.value || "";
+    loadMediaGallery();
+  });
+  $("#media-load-more-btn").addEventListener("click", () => loadMediaGallery({ append: true }));
+
+  async function triageFilteredMedia(targetState) {
+    const total = Number(state.mediaTotal || 0);
+    if (!total) return;
+    if (targetState === "ignored" && total > 20) {
+      if (!window.confirm(`Ignore all ${total.toLocaleString()} filtered media items?`)) return;
+    }
+    try {
+      const res = await api("/api/media/triage" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ state: targetState, filter: buildMediaFilterPayload() }),
+      });
+      await loadMediaGallery({ preserveScroll: true });
+      showToast(
+        targetState === "queued"
+          ? `Marked ${Number(res.updated ?? total).toLocaleString()} items to save`
+          : `Ignored ${Number(res.updated ?? total).toLocaleString()} items`,
+      );
+    } catch (err) {
+      showToast(`Bulk triage failed: ${err.message}`);
+    }
+  }
+
+  $("#media-mark-filtered-btn").addEventListener("click", () => triageFilteredMedia("queued"));
+  $("#media-ignore-filtered-btn").addEventListener("click", () => triageFilteredMedia("ignored"));
+
+  // Bulk Save Bar Actions
+  $("#media-bulk-album").addEventListener("input", (ev) => {
+    ev.target.dataset.dirty = "1";
+  });
+  $("#media-bulk-library").addEventListener("change", () => renderMediaBulkBar());
+
+  async function startBulkSaveToPhotos(overrideShas = null, overrideLibId = null, overrideAlbum = null) {
+    const library_id = overrideLibId || ($("#media-bulk-library")?.value || "").trim();
+    const bulkAlbumEl = $("#media-bulk-album");
+    const album = overrideAlbum !== null
+      ? overrideAlbum
+      : (bulkAlbumEl ? bulkAlbumEl.value.trim() : null);
+    if (!library_id) {
+      setMediaBulkAlert("warn", "Select a target Apple Photos library first.");
+      return;
+    }
+    setMediaBulkAlert("", "");
+    const payload = { library_id };
+    if (album !== null && album !== undefined) payload.album = album;
+    if (Array.isArray(overrideShas) && overrideShas.length) payload.shas = overrideShas;
+
+    try {
+      await api("/api/media/save-to-photos" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      await loadPhotosSyncStatus({ schedulePoll: true });
+      showToast("Saving queued media to Apple Photos…");
+    } catch (err) {
+      const code = err?.data?.error_code || "";
+      if (err.status === 409 && (code === "different_library_open" || code === "photos_not_running")) {
+        const msg = err.data?.error || (code === "photos_not_running"
+          ? "Photos.app is not running with the target library."
+          : "A different Apple Photos library is currently open in Photos.app.");
+        setMediaBulkAlert("warn", `${msg} Switch library in Photos.app (Hold Option while opening Photos), or click "Export to Folder".`);
+      } else if (err.status === 409 && code === "save_in_progress") {
+        setMediaBulkAlert("warn", err.data?.error || "A save job is already in progress.");
+        loadPhotosSyncStatus({ schedulePoll: true });
+      } else {
+        setMediaBulkAlert("err", err.message || "Failed to start bulk save.");
+      }
+      renderMediaBulkBar();
+    }
+  }
+
+  $("#media-bulk-save-btn").addEventListener("click", () => startBulkSaveToPhotos());
+
+  $("#media-bulk-export-btn").addEventListener("click", async () => {
+    const btn = $("#media-bulk-export-btn");
+    btn.disabled = true;
+    setMediaBulkAlert("", "");
+    try {
+      const res = await api("/api/media/export-folder" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const exported = Number(res.exported || 0);
+      const failed = Number(res.failed || 0);
+      const dest = res.dest_dir || "folder";
+      const msg = failed > 0
+        ? `Exported ${exported.toLocaleString()} item(s) to ${dest} (${failed.toLocaleString()} failed).`
+        : `Exported ${exported.toLocaleString()} item(s) to ${dest}.`;
+      setMediaBulkAlert("ok", msg);
+      showToast(`Exported ${exported.toLocaleString()} item(s)`);
+    } catch (err) {
+      setMediaBulkAlert("err", `Export failed: ${err.message}`);
+    } finally {
+      renderMediaBulkBar();
+    }
+  });
+
+  $("#media-bulk-clear-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/media/triage" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({
+          state: "clear",
+          filter: {
+            bucket: state.mediaBucket,
+            status: "queued",
+            ...(state.mediaLibraryId ? { library_id: state.mediaLibraryId } : {}),
+          },
+        }),
+      });
+      setMediaBulkAlert("", "");
+      await loadMediaGallery({ preserveScroll: true });
+      showToast("Cleared queued marks");
+    } catch (err) {
+      showToast(`Clear failed: ${err.message}`);
+    }
+  });
+
+  $("#media-save-cancel-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/media/save-to-photos/cancel" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await loadPhotosSyncStatus({ schedulePoll: true });
+      showToast("Cancelling save job…");
+    } catch (err) {
+      showToast(`Cancel failed: ${err.message}`);
+    }
+  });
+
+  $("#media-save-retry-btn").addEventListener("click", () => {
+    const saveJob = state.photosSyncStatus?.save_job || {};
+    const failedShas = Array.isArray(saveJob.failed_shas) ? saveJob.failed_shas : [];
+    if (!failedShas.length) return;
+    startBulkSaveToPhotos(failedShas, saveJob.library_id || null, saveJob.album ?? null);
+  });
+
+  $("#media-save-errors-toggle").addEventListener("click", () => {
+    state.mediaBulkErrorsExpanded = !state.mediaBulkErrorsExpanded;
+    renderMediaBulkBar();
   });
 
   // Contextual AI wiring (unified sheet + AI settings panel)

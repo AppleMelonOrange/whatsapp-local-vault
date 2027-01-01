@@ -43,6 +43,13 @@ from wa_vault.enrich import (
 )
 from wa_vault.enrich_manager import ENRICH_TIERS, EnrichmentManager
 from wa_vault.face_sync import FaceSyncManager, get_faces_for_shas, list_synced_people
+from wa_vault.photos_sync import (
+    PhotosLibrarySyncManager,
+    export_media_to_folder,
+    get_media_photos_status_map,
+    query_media_gallery,
+    set_media_triage,
+)
 from wa_vault.mlx_lock import get_mlx_lock
 from wa_vault.identity import (
     IdentityResolver,
@@ -410,6 +417,7 @@ class VaultApp:
         self._desktop_syncs: dict[str, DesktopSyncManager] = {}
         self._enrich_managers: dict[str, EnrichmentManager] = {}
         self._face_sync_managers: dict[str, FaceSyncManager] = {}
+        self._photos_sync_managers: dict[str, PhotosLibrarySyncManager] = {}
         self.mover = VaultMoveManager()
         self._transcode_lock = threading.Lock()
         self._thumb_sem = threading.Semaphore(2)
@@ -438,6 +446,9 @@ class VaultApp:
         mgr = self.get_enrich_manager(target)
         if mgr is not None:
             mgr.notify_vault_changed(reason)
+        pmgr = self.get_photos_sync_manager(target)
+        if pmgr is not None:
+            pmgr.notify_vault_changed(reason, settings=self.settings)
 
     def get_enrich_manager(self, vault_dir: Path | None = None) -> EnrichmentManager | None:
         target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
@@ -488,6 +499,23 @@ class VaultApp:
                     overlay_dir=self.overlay_dir_for(target),
                 )
                 self._face_sync_managers[key] = mgr
+            return mgr
+
+    def get_photos_sync_manager(self, vault_dir: Path | None = None) -> PhotosLibrarySyncManager | None:
+        target = canonical_path(vault_dir) if vault_dir is not None else self.vault_dir
+        if target is None:
+            return None
+        key = str(target)
+        with self._lock:
+            mgr = self._photos_sync_managers.get(key)
+            if mgr is None:
+                mgr = PhotosLibrarySyncManager(
+                    target,
+                    settings=self.settings,
+                    overlay_dir=self.overlay_dir_for(target),
+                    scheduler_enabled=self._start_auto_enrich,
+                )
+                self._photos_sync_managers[key] = mgr
             return mgr
 
     def get_importer(self, vault_dir: Path | None = None) -> ImportManager | None:
@@ -561,12 +589,15 @@ class VaultApp:
         with self._lock:
             enrich_managers = list(self._enrich_managers.values())
             face_sync_managers = list(self._face_sync_managers.values())
+            photos_sync_managers = list(self._photos_sync_managers.values())
             importers = list(self._importers.values())
             desktop_syncs = list(self._desktop_syncs.values())
         for em in enrich_managers:
             em.stop()
         for fm in face_sync_managers:
             fm.cancel()
+        for pm in photos_sync_managers:
+            pm.stop()
         for ds in desktop_syncs:
             ds.stop()
         for imp in importers:
@@ -920,6 +951,10 @@ def _make_handler(app: VaultApp):
                 return self._handle_enrich_status(qs)
             if path == "/api/faces/status":
                 return self._handle_faces_status(qs)
+            if path == "/api/photos-sync/status":
+                return self._handle_photos_sync_status(qs)
+            if path == "/api/media":
+                return self._handle_media_gallery(qs)
             if path == "/api/people":
                 return self._handle_people_list(qs)
             # Must precede /api/people/<uuid>/media so "media" is never parsed as a UUID.
@@ -1026,6 +1061,20 @@ def _make_handler(app: VaultApp):
                 return self._handle_faces_scan(qs)
             if path == "/api/faces/cancel":
                 return self._handle_faces_cancel(qs)
+            if path == "/api/photos-sync/sync":
+                return self._handle_photos_sync_start(qs)
+            if path == "/api/photos-sync/test-library":
+                return self._handle_photos_sync_test_library(qs)
+            if path == "/api/photos-sync/libraries":
+                return self._handle_photos_sync_libraries(qs)
+            if path == "/api/media/triage":
+                return self._handle_media_triage(qs)
+            if path == "/api/media/save-to-photos":
+                return self._handle_media_save_to_photos(qs)
+            if path == "/api/media/save-to-photos/cancel":
+                return self._handle_media_save_to_photos_cancel(qs)
+            if path == "/api/media/export-folder":
+                return self._handle_media_export_folder(qs)
             return self._send_json({"error": "Not found"}, 404)
 
         def do_PUT(self) -> None:
@@ -2903,6 +2952,10 @@ def _make_handler(app: VaultApp):
                 "face_match_threshold",
                 "face_match_margin",
                 "face_scan_scope_days",
+                "photos_libraries",
+                "photos_sync_enabled",
+                "photos_sync_interval_s",
+                "photos_import_album",
             )
             updates: dict[str, Any] = {}
             for key in allowed_fields:
@@ -2957,6 +3010,10 @@ def _make_handler(app: VaultApp):
                         fmgr = app.get_face_sync_manager(active_vdir)
                         if fmgr is not None:
                             fmgr.rematch_now(app.settings)
+                    if any(k.startswith("photos_") for k in updates):
+                        pmgr = app.get_photos_sync_manager(active_vdir)
+                        if pmgr is not None:
+                            pmgr.notify_vault_changed("settings", settings=app.settings)
             self._send_json(app.settings.to_public_dict())
 
         def _handle_annotations_list(self, qs: dict[str, list[str]]) -> None:
@@ -3334,6 +3391,7 @@ def _make_handler(app: VaultApp):
                 )
             if payload is None:
                 return self._send_json({"error": "Person not found."}, 404)
+            self._attach_photos_status(vdir, payload["items"])
             payload["has_more"] = (payload["offset"] + len(payload["items"])) < payload["total"]
             self._send_json(payload)
 
@@ -3365,8 +3423,379 @@ def _make_handler(app: VaultApp):
                 )
             if payload is None:
                 return self._send_json({"error": "Person not found."}, 404)
+            self._attach_photos_status(vdir, payload["items"])
             payload["has_more"] = (payload["offset"] + len(payload["items"])) < payload["total"]
             self._send_json(payload)
+
+        def _attach_photos_status(self, vdir: Path, items: list[dict[str, Any]]) -> None:
+            if not items or app.settings is None:
+                return
+            libs = app.settings.effective_photos_libraries()
+            smap = get_media_photos_status_map(
+                vdir,
+                [str(it.get("sha256") or "") for it in items],
+                libs,
+            )
+            for it in items:
+                sha = str(it.get("sha256") or "").strip().lower()
+                st = smap.get(sha)
+                it["photos_saved_libraries"] = list(st["photos_saved_libraries"]) if st else []
+                it["photos_triage"] = st["photos_triage"] if st else None
+
+        def _parse_bool_flag(self, raw: Any, default: bool = False) -> bool:
+            if raw is None:
+                return default
+            if isinstance(raw, bool):
+                return raw
+            s = str(raw).strip().lower()
+            if not s:
+                return default
+            if s in ("1", "true", "yes", "on"):
+                return True
+            if s in ("0", "false", "no", "off"):
+                return False
+            raise ValueError(f"Invalid boolean flag: {raw!r}")
+
+        def _parse_opt_float(self, raw: Any) -> float | None:
+            if raw is None:
+                return None
+            s = str(raw).strip()
+            if not s:
+                return None
+            return float(s)
+
+        def _handle_media_gallery(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            bucket = (qs.get("bucket", ["in"])[0] or "in").strip().lower()
+            status = (qs.get("status", ["unsaved"])[0] or "unsaved").strip().lower()
+            library_id = (qs.get("library_id", [""])[0] or "").strip() or None
+            media_type = (qs.get("media_type", ["all"])[0] or "all").strip().lower()
+            person_uuid = (qs.get("person_uuid", [""])[0] or "").strip() or None
+            chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
+            q = (qs.get("q", [""])[0] or "").strip() or None
+            sort = (qs.get("sort", ["most_faces"])[0] or "most_faces").strip().lower()
+            try:
+                has_named_person = self._parse_bool_flag(qs.get("has_named_person", [""])[0], False)
+                ids_only = self._parse_bool_flag(qs.get("ids_only", [""])[0], False)
+                from_ts = self._parse_opt_float(qs.get("from_ts", [""])[0])
+                to_ts = self._parse_opt_float(qs.get("to_ts", [""])[0])
+                offset = max(0, int(qs.get("offset", ["0"])[0] or 0))
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            limit = self._parse_query_limit(qs, 60, 500)
+
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                if ids_only:
+                    return self._send_json({"total": 0, "shas": []})
+                return self._send_json(
+                    {
+                        "bucket": bucket,
+                        "status": status,
+                        "library_id": library_id,
+                        "sort": sort,
+                        "total": 0,
+                        "offset": offset,
+                        "limit": limit,
+                        "counts": {
+                            "unsaved": 0,
+                            "queued": 0,
+                            "saved": 0,
+                            "ignored": 0,
+                            "total": 0,
+                            "queued_bytes": 0,
+                            "in_total": 0,
+                            "out_total": 0,
+                        },
+                        "items": [],
+                    }
+                )
+
+            libs = app.settings.effective_photos_libraries() if app.settings is not None else []
+            try:
+                payload = query_media_gallery(
+                    vdir,
+                    libraries=libs,
+                    overlay_dir=odir,
+                    bucket=bucket,
+                    status=status,
+                    library_id=library_id,
+                    media_type=media_type,
+                    has_named_person=has_named_person,
+                    person_uuid=person_uuid,
+                    chat_jid=chat_jid,
+                    q=q,
+                    from_ts=from_ts,
+                    to_ts=to_ts,
+                    sort=sort,
+                    offset=offset,
+                    limit=limit,
+                    ids_only=ids_only,
+                )
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            self._send_json(payload)
+
+        def _handle_photos_sync_status(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            mgr = (
+                app.get_photos_sync_manager(vdir)
+                if vdir is not None
+                else PhotosLibrarySyncManager(Path("."), settings=app.settings)
+            )
+            assert mgr is not None
+            self._send_json(mgr.status(app.settings))
+
+        def _handle_photos_sync_start(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            library_id = body.get("library_id")
+            if library_id is not None:
+                if not isinstance(library_id, str):
+                    return self._send_json({"error": "library_id must be a string."}, 400)
+                library_id = library_id.strip() or None
+            force = body.get("force", False)
+            if not isinstance(force, bool):
+                return self._send_json({"error": "force must be a boolean."}, 400)
+
+            mgr = app.get_photos_sync_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            started, reason = mgr.start_sync(app.settings, library_id=library_id, force=force)
+            status_code = 202 if started else (400 if reason in ("no_libraries", "unknown_library") else 409)
+            payload = {"started": started, "reason": reason, **mgr.status(app.settings)}
+            if not started and not payload.get("error"):
+                reason_msgs = {
+                    "no_libraries": "No Apple Photos libraries configured.",
+                    "unknown_library": "Unknown Apple Photos library.",
+                    "already_running": "Photos library sync is already running.",
+                }
+                payload["error"] = reason_msgs.get(reason, f"Photos sync could not start ({reason}).")
+            self._send_json(payload, status=status_code)
+
+        def _handle_photos_sync_test_library(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            mode = body.get("mode", "")
+            ssh_host = body.get("ssh_host", "")
+            library_path = body.get("library_path", "")
+            if not isinstance(mode, str) or not isinstance(ssh_host, str) or not isinstance(library_path, str):
+                return self._send_json({"error": "mode, ssh_host, and library_path must be strings."}, 400)
+
+            mgr = (
+                app.get_photos_sync_manager(vdir)
+                if vdir is not None
+                else PhotosLibrarySyncManager(Path("."), settings=app.settings)
+            )
+            assert mgr is not None
+            self._send_json(mgr.test_library(mode, ssh_host, library_path))
+
+        def _handle_photos_sync_libraries(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            assert app.settings is not None
+            updates: dict[str, Any] = {}
+            for key in ("photos_sync_enabled", "photos_sync_interval_s", "photos_import_album"):
+                if key in body and body[key] is not None:
+                    updates[key] = body[key]
+            if "libraries" in body:
+                updates["photos_libraries"] = body["libraries"]
+            elif "photos_libraries" in body:
+                updates["photos_libraries"] = body["photos_libraries"]
+
+            try:
+                app.settings.update(**updates)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
+            if vdir is not None:
+                pmgr = app.get_photos_sync_manager(vdir)
+                if pmgr is not None:
+                    pmgr.notify_vault_changed("settings", settings=app.settings)
+                    status_payload = pmgr.status(app.settings)
+                else:
+                    status_payload = PhotosLibrarySyncManager(Path("."), settings=app.settings).status(app.settings)
+            else:
+                status_payload = PhotosLibrarySyncManager(Path("."), settings=app.settings).status(app.settings)
+
+            self._send_json({**status_payload, "settings": app.settings.to_public_dict()})
+
+        def _handle_media_triage(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            state = body.get("state")
+            if not isinstance(state, str):
+                return self._send_json({"error": "state must be a string ('queued', 'ignored', or 'clear')."}, 400)
+
+            raw_shas = body.get("shas")
+            raw_filter = body.get("filter")
+            if raw_shas is not None:
+                if not isinstance(raw_shas, list):
+                    return self._send_json({"error": "shas must be a list of SHA-256 strings."}, 400)
+                target_shas = [str(s) for s in raw_shas]
+            elif isinstance(raw_filter, dict):
+                libs = app.settings.effective_photos_libraries() if app.settings is not None else []
+                try:
+                    has_named = self._parse_bool_flag(raw_filter.get("has_named_person"), False)
+                    from_ts_val = self._parse_opt_float(raw_filter.get("from_ts"))
+                    to_ts_val = self._parse_opt_float(raw_filter.get("to_ts"))
+                    res = query_media_gallery(
+                        vdir,
+                        libraries=libs,
+                        overlay_dir=odir,
+                        bucket=str(raw_filter.get("bucket") or "in"),
+                        status=str(raw_filter.get("status") or "unsaved"),
+                        library_id=(str(raw_filter.get("library_id") or "").strip() or None),
+                        media_type=str(raw_filter.get("media_type") or "all"),
+                        has_named_person=has_named,
+                        person_uuid=(str(raw_filter.get("person_uuid") or "").strip() or None),
+                        chat_jid=(str(raw_filter.get("chat_jid") or "").strip() or None),
+                        q=(str(raw_filter.get("q") or "").strip() or None),
+                        from_ts=from_ts_val,
+                        to_ts=to_ts_val,
+                        sort=str(raw_filter.get("sort") or "most_faces"),
+                        ids_only=True,
+                    )
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, 400)
+                target_shas = list(res.get("shas") or [])
+            else:
+                return self._send_json({"error": "Either shas or filter is required."}, 400)
+
+            try:
+                out = set_media_triage(vdir, target_shas, state)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            out["shas_count"] = len(target_shas)
+            self._send_json(out)
+
+        def _handle_media_save_to_photos(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            library_id = body.get("library_id")
+            if not isinstance(library_id, str) or not library_id.strip():
+                return self._send_json(
+                    {"ok": False, "error_code": "unknown_library", "error": "library_id is required."},
+                    400,
+                )
+
+            album = body.get("album")
+            if album is not None and not isinstance(album, str):
+                return self._send_json({"ok": False, "error": "album must be a string."}, 400)
+
+            shas = body.get("shas")
+            if shas is not None:
+                if not isinstance(shas, list):
+                    return self._send_json({"ok": False, "error": "shas must be a list of SHA-256 strings."}, 400)
+                shas = [str(s) for s in shas]
+
+            mgr = app.get_photos_sync_manager(vdir)
+            if mgr is None:
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            status_code, payload = mgr.start_bulk_save(
+                library_id.strip(),
+                album=album,
+                shas=shas,
+                settings=app.settings,
+            )
+            self._send_json(payload, status=status_code)
+
+        def _handle_media_save_to_photos_cancel(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            if vdir is None:
+                return self._send_json({"ok": True, "cancelled": False})
+            mgr = app.get_photos_sync_manager(vdir)
+            cancelled = mgr.cancel_bulk_save() if mgr is not None else False
+            self._send_json({"ok": True, "cancelled": bool(cancelled)})
+
+        def _handle_media_export_folder(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            dest_dir = body.get("dest_dir")
+            if dest_dir is not None and not isinstance(dest_dir, str):
+                return self._send_json({"ok": False, "error": "dest_dir must be a string."}, 400)
+
+            shas = body.get("shas")
+            if shas is not None:
+                if not isinstance(shas, list):
+                    return self._send_json({"ok": False, "error": "shas must be a list of SHA-256 strings."}, 400)
+                shas = [str(s) for s in shas]
+
+            try:
+                result = export_media_to_folder(
+                    vdir,
+                    overlay_dir=odir,
+                    shas=shas,
+                    dest_dir=dest_dir,
+                )
+            except ValueError as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 400)
+            self._send_json(result)
 
         def _handle_media_faces(self, sha256: str, qs: dict[str, list[str]]) -> None:
             sha_norm = (sha256 or "").strip().lower()
@@ -3443,6 +3872,7 @@ def create_server(
             mgr = app.get_enrich_manager(active_vdir)
             if mgr is not None:
                 mgr.notify_vault_changed("startup")
+            app.get_photos_sync_manager(active_vdir)
     return server
 
 

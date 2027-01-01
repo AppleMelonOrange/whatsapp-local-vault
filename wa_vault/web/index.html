@@ -49,6 +49,14 @@
         </svg>
         <span class="rail-label">People</span>
       </button>
+      <button class="rail-btn" data-view="media" title="Media Gallery &amp; Apple Photos Sync">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+          <circle cx="8.5" cy="9.5" r="1.5"/>
+          <path d="M21 15.5l-5-4.5L6.5 20"/>
+        </svg>
+        <span class="rail-label">Media</span>
+      </button>
       <button class="rail-btn" data-view="receipts" title="Receipts">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M5 3h14v18l-2.5-1.5L14 21l-2-1.5L10 21l-2.5-1.5L5 21V3z"/>
@@ -939,6 +947,182 @@
           </div>
         </div>
       </section>
+
+      <!-- MEDIA GALLERY & APPLE PHOTOS SYNC VIEW -->
+      <section id="view-media" class="view view-media">
+        <div id="media-panel-scroll" class="panel-page media-panel-page">
+          <header class="panel-header">
+            <div>
+              <h1>Media Gallery</h1>
+              <p class="muted">Compare vaulted WhatsApp photos &amp; videos against your Apple Photos libraries, triage what to keep, and save in bulk.</p>
+            </div>
+            <div class="header-actions">
+              <button id="media-sync-btn" type="button" class="btn btn-sm btn-primary">Sync Now</button>
+              <button id="media-libraries-toggle-btn" type="button" class="btn btn-sm btn-ghost">Libraries</button>
+            </div>
+          </header>
+
+          <!-- Live Per-Library Sync Status Strip -->
+          <div id="media-status-strip" class="media-status-strip">
+            <div id="media-lib-pills" class="media-lib-pills"></div>
+            <div id="media-sync-summary" class="media-sync-summary muted small"></div>
+          </div>
+
+          <!-- Collapsible Multi-Library Manager -->
+          <div id="media-libraries-panel" class="card media-libraries-panel hidden">
+            <div class="row-between" style="margin-bottom:10px">
+              <h2 class="section-heading" style="margin:0">Apple Photos Libraries</h2>
+              <button id="media-libraries-close-btn" type="button" class="icon-btn" title="Close">✕</button>
+            </div>
+
+            <div id="media-libraries-list" class="media-libraries-list"></div>
+
+            <form id="media-library-add-form" class="media-lib-add-form">
+              <div class="media-lib-form-grid">
+                <label class="field">
+                  <span class="field-label">Label</span>
+                  <input id="media-lib-label" type="text" class="compact-input" placeholder="e.g. iCloud Photos" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span class="field-label">Mode</span>
+                  <select id="media-lib-mode" class="compact-select">
+                    <option value="ssh">Remote Mac (SSH)</option>
+                    <option value="local">Local Mac</option>
+                  </select>
+                </label>
+                <label id="media-lib-ssh-host-field" class="field">
+                  <span class="field-label">SSH Host</span>
+                  <input id="media-lib-ssh-host" type="text" class="compact-input" placeholder="user@mac.local" autocomplete="off">
+                </label>
+                <label class="field media-lib-path-field">
+                  <span class="field-label">Library Path (.photoslibrary)</span>
+                  <input id="media-lib-path" type="text" class="compact-input" placeholder="/Users/me/Pictures/Photos Library.photoslibrary" autocomplete="off">
+                </label>
+              </div>
+              <div class="row-between" style="margin-top:8px">
+                <div class="row-gap">
+                  <button id="media-lib-test-btn" type="button" class="btn btn-sm btn-ghost">Test</button>
+                  <button id="media-lib-add-btn" type="submit" class="btn btn-sm btn-primary">Add Library</button>
+                </div>
+                <span class="muted small">Changes persist immediately to Vault settings.</span>
+              </div>
+              <div id="media-lib-test-result" class="face-test-result hidden" role="status"></div>
+            </form>
+
+            <div class="media-lib-settings-row">
+              <label class="inline-check">
+                <input type="checkbox" id="media-sync-enabled">
+                Auto-sync libraries in background
+              </label>
+              <label class="inline-label">
+                Default Album
+                <input id="media-import-album" type="text" class="compact-input" placeholder="WhatsApp Vault" autocomplete="off">
+              </label>
+              <button id="media-settings-save-btn" type="button" class="btn btn-sm btn-ghost">Save Settings</button>
+            </div>
+          </div>
+
+          <!-- Primary Bucket Tabs (IN / OUT) -->
+          <div id="media-bucket-tabs" class="media-bucket-tabs" role="tablist" aria-label="Media bucket">
+            <button type="button" class="media-bucket-tab active" data-media-bucket="in" role="tab" aria-selected="true">
+              Received (IN) <span id="media-bucket-in-count" class="media-tab-count">0</span>
+            </button>
+            <button type="button" class="media-bucket-tab" data-media-bucket="out" role="tab" aria-selected="false">
+              Sent (OUT) <span id="media-bucket-out-count" class="media-tab-count">0</span>
+            </button>
+          </div>
+
+          <!-- Filter & Sort Bar -->
+          <div id="media-filter-bar" class="media-filter-bar">
+            <div class="media-filter-row">
+              <div id="media-status-pills" class="filter-pills domain-filter-pills media-pills-group" role="group" aria-label="Status filter">
+                <button type="button" class="pill active" data-media-status="unsaved">Not Saved <span id="media-count-unsaved" class="pill-count">0</span></button>
+                <button type="button" class="pill" data-media-status="queued">Queued <span id="media-count-queued" class="pill-count">0</span></button>
+                <button type="button" class="pill" data-media-status="saved">Saved <span id="media-count-saved" class="pill-count">0</span></button>
+                <button type="button" class="pill" data-media-status="ignored">Ignored <span id="media-count-ignored" class="pill-count">0</span></button>
+                <button type="button" class="pill" data-media-status="all">All <span id="media-count-all" class="pill-count">0</span></button>
+              </div>
+              <div id="media-type-pills" class="people-match-toggle" role="group" aria-label="Media type filter">
+                <button type="button" class="btn btn-xs active" data-media-type="all" aria-pressed="true">All</button>
+                <button type="button" class="btn btn-xs" data-media-type="photo" aria-pressed="false">Photos</button>
+                <button type="button" class="btn btn-xs" data-media-type="video" aria-pressed="false">Videos</button>
+              </div>
+              <label class="inline-check media-named-toggle">
+                <input type="checkbox" id="media-has-named-person">
+                Has Named Person
+              </label>
+            </div>
+
+            <div class="toolbar media-toolbar">
+              <select id="media-library-filter" class="compact-select" title="Library scope">
+                <option value="">Any Library</option>
+              </select>
+              <select id="media-person-filter" class="compact-select" title="Filter by person">
+                <option value="">All People</option>
+              </select>
+              <select id="media-chat-filter" class="compact-select" title="Filter by chat">
+                <option value="">All Chats</option>
+              </select>
+              <select id="media-sort" class="compact-select" title="Sort order">
+                <option value="most_faces" selected>Sort: Most Faces</option>
+                <option value="newest">Sort: Newest</option>
+                <option value="oldest">Sort: Oldest</option>
+                <option value="largest">Sort: Largest</option>
+              </select>
+              <input id="media-search" type="search" class="compact-input flex-1" placeholder="Search captions, filenames, chats, people…">
+              <input id="media-from-date" type="date" class="compact-input" title="From date" aria-label="From date">
+              <input id="media-to-date" type="date" class="compact-input" title="To date" aria-label="To date">
+              <button id="media-mark-filtered-btn" type="button" class="btn btn-sm btn-ghost">Mark all 0 filtered</button>
+              <button id="media-ignore-filtered-btn" type="button" class="btn btn-sm btn-ghost">Ignore all 0 filtered</button>
+            </div>
+          </div>
+
+          <div id="media-results-meta" class="media-results-meta muted small"></div>
+          <div id="media-gallery-grid" class="people-media-grid media-gallery-grid"></div>
+          <div id="media-load-more-wrap" class="drawer-load-more hidden">
+            <button id="media-load-more-btn" type="button" class="btn btn-ghost btn-sm">Load more</button>
+          </div>
+        </div>
+
+        <!-- Sticky Bottom Bulk Save Bar -->
+        <div id="media-bulk-bar" class="media-bulk-bar hidden" role="region" aria-label="Bulk save to Apple Photos">
+          <div id="media-bulk-alert" class="media-bulk-alert hidden" role="status"></div>
+          <div id="media-save-progress-wrap" class="media-save-progress-wrap hidden">
+            <div class="row-between small">
+              <span id="media-save-progress-text">Saving 0 / 0…</span>
+              <div class="row-gap">
+                <button id="media-save-cancel-btn" type="button" class="btn btn-xs btn-ghost hidden">Cancel</button>
+                <button id="media-save-retry-btn" type="button" class="btn btn-xs btn-primary hidden">Retry Failed (0)</button>
+                <button id="media-save-errors-toggle" type="button" class="btn btn-xs btn-ghost hidden">Details</button>
+              </div>
+            </div>
+            <div class="progress-track">
+              <div id="media-save-progress-bar" class="progress-fill" style="width:0%"></div>
+            </div>
+            <div id="media-save-errors-list" class="media-save-errors-list hidden"></div>
+          </div>
+          <div class="media-bulk-controls">
+            <div class="media-bulk-summary-wrap">
+              <strong id="media-bulk-summary">0 marked to save · 0 B</strong>
+            </div>
+            <div class="media-bulk-inputs">
+              <label class="inline-label small">
+                Library
+                <select id="media-bulk-library" class="compact-select"></select>
+              </label>
+              <label class="inline-label small">
+                Album
+                <input id="media-bulk-album" type="text" class="compact-input" placeholder="WhatsApp Vault" autocomplete="off">
+              </label>
+            </div>
+            <div class="media-bulk-actions">
+              <button id="media-bulk-save-btn" type="button" class="btn btn-sm btn-primary">Save to Photos (0)</button>
+              <button id="media-bulk-export-btn" type="button" class="btn btn-sm btn-ghost">Export to Folder (0)</button>
+              <button id="media-bulk-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear Marks</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -1071,6 +1255,11 @@
     <video id="lightbox-video" class="hidden" controls playsinline preload="metadata"></video>
     <div id="lightbox-caption" class="lightbox-caption"></div>
     <div id="lightbox-people" class="lightbox-people hidden" aria-label="People in this media"></div>
+    <div id="lightbox-photos-bar" class="lightbox-photos-bar hidden" aria-label="Apple Photos status and triage">
+      <span id="lightbox-photos-badge"></span>
+      <button id="lightbox-triage-save-btn" type="button" class="btn btn-xs lightbox-jump">Mark to Save</button>
+      <button id="lightbox-triage-ignore-btn" type="button" class="btn btn-xs lightbox-jump">Ignore</button>
+    </div>
     <div class="lightbox-actions">
       <button id="lightbox-jump" class="btn btn-sm btn-ghost lightbox-jump hidden" title="Jump to message in chat">Jump to message ↗</button>
       <button type="button" id="lightbox-ai-btn" class="card-ai-btn lightbox-ai-btn hidden" title="Ask AI &amp; Notes">AI</button>

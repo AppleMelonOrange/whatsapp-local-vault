@@ -22,6 +22,7 @@ from wa_vault.settings import (
     AppSettings,
     default_settings_path,
     is_start_at_login_enabled,
+    photos_library_id,
     set_start_at_login,
 )
 
@@ -79,6 +80,10 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
                     "face_match_threshold": 0.42,
                     "face_match_margin": 0.05,
                     "face_scan_scope_days": 0,
+                    "photos_libraries": [],
+                    "photos_sync_enabled": True,
+                    "photos_sync_interval_s": 900,
+                    "photos_import_album": "WhatsApp Vault",
                 },
             )
             self.assertEqual(s1.host(), "0.0.0.0")
@@ -87,6 +92,54 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
             s2 = AppSettings(settings_path)
             self.assertEqual(s2.to_dict(), updated)
             self.assertEqual(s2.host(), "0.0.0.0")
+            self.assertEqual(s2.effective_photos_libraries(), [])
+
+            # Legacy face_photos_* fallback when photos_libraries is empty.
+            s2.update(
+                face_photos_source_mode="local",
+                face_photos_library_path="/tmp/Legacy.photoslibrary/",
+            )
+            derived = s2.effective_photos_libraries()
+            self.assertEqual(len(derived), 1)
+            self.assertEqual(derived[0]["label"], "Legacy.photoslibrary")
+            self.assertEqual(
+                derived[0]["id"],
+                photos_library_id("local", "", "/tmp/Legacy.photoslibrary"),
+            )
+
+            # Explicit photos_libraries overrides fallback, normalizes labels, and deduplicates by id.
+            lib_a = {
+                "mode": "local",
+                "ssh_host": "",
+                "library_path": "/tmp/LibA.photoslibrary/",
+                "label": "",
+            }
+            lib_a_dup = {
+                "mode": "local",
+                "ssh_host": "",
+                "library_path": "/tmp/LibA.photoslibrary",
+                "label": "Duplicate",
+            }
+            lib_b = {
+                "mode": "ssh",
+                "ssh_host": "mac.local",
+                "library_path": "/Users/test/Pictures/LibB.photoslibrary",
+                "label": "Mini",
+            }
+            s2.update(
+                photos_libraries=[lib_a, lib_a_dup, lib_b],
+                photos_sync_enabled=False,
+                photos_sync_interval_s=120,
+                photos_import_album="",
+            )
+            s3 = AppSettings(settings_path)
+            self.assertEqual(len(s3.photos_libraries), 2)
+            self.assertEqual(s3.photos_libraries[0]["label"], "LibA.photoslibrary")
+            self.assertEqual(s3.photos_libraries[1]["label"], "Mini")
+            self.assertEqual(s3.effective_photos_libraries(), s3.photos_libraries)
+            self.assertFalse(s3.photos_sync_enabled)
+            self.assertEqual(s3.photos_sync_interval_s, 120)
+            self.assertEqual(s3.photos_import_album, "")
 
             with self.assertRaises(ValueError):
                 s2.update(bind_mode="public")
@@ -94,6 +147,18 @@ class SettingsAndLaunchAgentTests(unittest.TestCase):
                 s2.update(port=-1)
             with self.assertRaises(ValueError):
                 s2.update(port=70000)
+            with self.assertRaises(ValueError):
+                s2.update(photos_sync_interval_s=30)
+            with self.assertRaises(ValueError):
+                s2.update(photos_sync_interval_s=90000)
+            with self.assertRaises(ValueError):
+                s2.update(photos_import_album="x" * 121)
+            with self.assertRaises(ValueError):
+                s2.update(photos_import_album="bad\nname")
+            with self.assertRaises(ValueError):
+                s2.update(photos_libraries=[{"mode": "ssh", "ssh_host": "", "library_path": "/tmp/a"}])
+            with self.assertRaises(ValueError):
+                s2.update(photos_libraries=[{"mode": "local", "ssh_host": "", "library_path": ""}])
 
     def test_default_settings_path_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
