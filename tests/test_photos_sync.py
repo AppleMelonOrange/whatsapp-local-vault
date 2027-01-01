@@ -27,6 +27,7 @@ from wa_vault.layered import LIVE_OVERLAY_SUBDIR
 from wa_vault.photos_sync import (
     _photos_index_script_path,
     get_media_triage_map,
+    open_photos_asset_in_app,
     query_media_gallery,
     rematch_local,
     set_media_triage,
@@ -979,6 +980,27 @@ class PhotosSyncAndGalleryTests(unittest.TestCase):
                     [it["sha256"] for it in gal_prio["items"]],
                     [sha_two, sha_one, sha_shared, sha_zero, sha_noise],
                 )
+
+                # Priority-people-only filter: only items containing at least one starred priority person.
+                gal_prio_only = query_media_gallery(vdir, bucket="in", status="unsaved", has_priority_person=True)
+                self.assertEqual([it["sha256"] for it in gal_prio_only["items"]], [sha_two, sha_one])
+                code, http_prio_only = _http_json(f"{base}/api/media?bucket=in&status=unsaved&has_priority_person=1")
+                self.assertEqual(code, 200)
+                self.assertEqual([it["sha256"] for it in http_prio_only["items"]], [sha_two, sha_one])
+                code, tri_prio = _http_json(
+                    f"{base}/api/media/triage",
+                    method="POST",
+                    body={
+                        "state": "queued",
+                        "filter": {"bucket": "in", "status": "unsaved", "has_priority_person": True},
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(tri_prio["updated"], 2)
+                code, gal_prio_q = _http_json(f"{base}/api/media?bucket=in&status=queued")
+                self.assertEqual(code, 200)
+                self.assertEqual({it["sha256"] for it in gal_prio_q["items"]}, {sha_two, sha_one})
+                set_media_triage(vdir, [sha_two, sha_one], "clear")
 
                 # 3. Ignored chats summary shows noise_suggestions before ignoring.
                 code, ig_init = _http_json(f"{base}/api/media/ignored-chats")

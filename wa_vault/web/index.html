@@ -1083,6 +1083,10 @@
                   <input type="checkbox" id="media-has-named-person">
                   Has Named Person
                 </label>
+                <label class="inline-check media-named-toggle">
+                  <input type="checkbox" id="media-has-priority-person">
+                  ★ Priority People Only
+                </label>
                 <button id="media-priority-people-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Choose high-priority people for Priority sort">★ Priority People <span id="media-priority-people-count" class="pill-count">0</span></button>
                 <button id="media-ignored-chats-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Manage ignored / noise chats">Ignored Chats <span id="media-ignored-chats-count" class="pill-count">0</span></button>
               </div>
@@ -1377,6 +1381,12 @@
           </div>
         </div>
         <div class="lightbox-vc-actions">
+          <div class="lightbox-vc-open-actions">
+            <button id="lightbox-vc-open-photos-btn" type="button" class="btn btn-xs btn-ghost">Open in Photos (Mac)</button>
+            <button id="lightbox-vc-copy-date-btn" type="button" class="btn btn-xs btn-ghost">Copy Date</button>
+            <a id="lightbox-vc-ios-photos-link" class="btn btn-xs btn-ghost hidden" href="photos-redirect://">Photos App ↗</a>
+            <span id="lightbox-vc-open-status" class="lightbox-vc-open-status hidden" aria-live="polite"></span>
+          </div>
           <button id="lightbox-vc-ignore-btn" type="button" class="btn btn-sm lightbox-vc-ignore-btn">Ignore (Keep Photos Original)</button>
         </div>
       </div>

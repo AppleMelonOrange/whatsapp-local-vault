@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import re
 import shlex
@@ -60,6 +61,7 @@ TRIAGE_STATES: tuple[str, ...] = ("queued", "ignored", "clear")
 _QUALITY_SORT_RANK: dict[str, int] = {"vault_better": 0, "same": 1, "photos_better": 2}
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ASSET_UUID_RE = re.compile(r"^[A-Fa-f0-9-]{8,64}$")
 _VISIBLE_MEDIA_MSG_SQL = (
     "(m.msg_type IN (1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 14, 15, 38, 46, 59)"
     " OR COALESCE(m.text, '') != ''"
@@ -148,10 +150,11 @@ def _build_photos_index_cmd(
     mode: str,
     ssh_host: str,
     library_path: str,
+    *extra_args: str,
 ) -> list[str]:
     return _build_photos_script_cmd(
         _photos_index_script_path(),
-        (action, library_path),
+        (action, library_path, *extra_args),
         mode,
         ssh_host,
     )
@@ -654,6 +657,141 @@ def test_library(
         "db_size": 0,
         "error_code": code,
         "error_hint": hint,
+    }
+
+
+def open_photos_asset_in_app(
+    library: Mapping[str, Any],
+    asset_uuid: str,
+    *,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Focus/spotlight an existing Apple Photos asset inside Photos.app (local or via SSH)."""
+    uuid_clean = str(asset_uuid or "").strip()
+    if not _ASSET_UUID_RE.fullmatch(uuid_clean):
+        return {
+            "ok": False,
+            "status": 400,
+            "error_code": "invalid_asset_uuid",
+            "error": "Invalid asset UUID.",
+        }
+
+    try:
+        mode, ssh_host, norm_path = _validate_photos_source_config(
+            str(library.get("mode") or ""),
+            str(library.get("ssh_host") or ""),
+            str(library.get("library_path") or ""),
+        )
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "status": 400,
+            "error_code": "invalid_config",
+            "error": str(exc),
+        }
+
+    lib_id = str(library.get("id") or photos_library_id(mode, ssh_host, norm_path))
+    cmd = _build_photos_index_cmd("open-asset", mode, ssh_host, norm_path, uuid_clean)
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    timed_out = False
+
+    def _timeout_stop() -> bool:
+        nonlocal timed_out
+        if time.monotonic() >= deadline:
+            timed_out = True
+            return True
+        return False
+
+    try:
+        rc, stdout, stderr = _invoke_runner(
+            runner,
+            cmd,
+            should_stop=_timeout_stop if timeout_s > 0 else None,
+        )
+    except Exception as exc:
+        if mode == "ssh":
+            return {
+                "ok": False,
+                "status": 503,
+                "error_code": "host_unreachable",
+                "error": str(exc),
+            }
+        return {
+            "ok": False,
+            "status": 502,
+            "error_code": "photos_open_failed",
+            "error": str(exc),
+        }
+
+    if timed_out:
+        if mode == "ssh":
+            return {
+                "ok": False,
+                "status": 503,
+                "error_code": "host_unreachable",
+                "error": f"Timed out connecting to {ssh_host}.",
+            }
+        return {
+            "ok": False,
+            "status": 502,
+            "error_code": "timeout",
+            "error": "Timed out opening asset in Photos.",
+        }
+
+    if rc != 0:
+        code, reachable, hint = _classify_extract_error(mode, ssh_host, norm_path, rc, stderr)
+        if not reachable or code == "host_unreachable":
+            return {
+                "ok": False,
+                "status": 503,
+                "error_code": "host_unreachable",
+                "error": hint,
+            }
+        low_err = (stderr or "").lower()
+        if rc == 2 or "invalid_uuid" in low_err:
+            return {
+                "ok": False,
+                "status": 400,
+                "error_code": "invalid_asset_uuid",
+                "error": (stderr or "").strip() or "Invalid asset UUID.",
+            }
+        if any(
+            tok in low_err
+            for tok in ("can't get media item", "not found", "missing", "does not exist")
+        ):
+            return {
+                "ok": False,
+                "status": 404,
+                "error_code": "not_found",
+                "error": (stderr or "").strip() or hint,
+            }
+        return {
+            "ok": False,
+            "status": 502,
+            "error_code": code if code != "sqlite_error" else "photos_open_failed",
+            "error": (stderr or "").strip() or hint,
+        }
+
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                return {
+                    "ok": False,
+                    "status": 502,
+                    "error_code": str(parsed.get("error_code") or "photos_open_failed"),
+                    "error": str(parsed.get("error") or "Failed to open asset in Photos."),
+                }
+
+    return {
+        "ok": True,
+        "library_id": lib_id,
+        "asset_uuid": uuid_clean,
     }
 
 
@@ -1683,6 +1821,7 @@ def query_media_gallery(
     library_id: str | None = None,
     media_type: str = "all",
     has_named_person: bool = False,
+    has_priority_person: bool = False,
     person_uuid: str | None = None,
     chat_jid: str | None = None,
     q: str | None = None,
@@ -1773,6 +1912,12 @@ def query_media_gallery(
         if has_named_person and not npeople:
             item.pop("_all_chat_names", None)
             continue
+        item_priority_people_count = sum(
+            1 for p in npeople if p["person_uuid"] in priority_uuids
+        )
+        if has_priority_person and item_priority_people_count <= 0:
+            item.pop("_all_chat_names", None)
+            continue
         if eff_person_uuid:
             matched_uuids = all_matched_uuids.get(sha, set())
             if eff_person_uuid not in matched_uuids and not any(
@@ -1840,9 +1985,6 @@ def query_media_gallery(
         chat_priority_people_count = max(
             (len(chat_priority_people.get(cj, ())) for cj in active_chat_jids),
             default=0,
-        )
-        item_priority_people_count = sum(
-            1 for p in npeople if p["person_uuid"] in priority_uuids
         )
 
         item["saved_libraries"] = saved_libs
@@ -3644,11 +3786,13 @@ class PhotosLibrarySyncManager:
         except ValueError as exc:
             return 400, {"error_code": "invalid_config", "error": str(exc)}
 
-        cmd = _build_photos_script_cmd(
-            _photos_index_script_path(),
-            ("preview-thumb", norm_path, uuid_clean, rel_orig_path),
+        cmd = _build_photos_index_cmd(
+            "preview-thumb",
             mode,
             ssh_host,
+            norm_path,
+            uuid_clean,
+            rel_orig_path,
         )
         try:
             rc, stdout, stderr = _invoke_runner(self._runner, cmd)

@@ -188,6 +188,7 @@
     mediaLibraryId: "",
     mediaType: "all",
     mediaHasNamedPerson: false,
+    mediaHasPriorityPerson: false,
     mediaPersonUuid: "",
     mediaChatJid: "",
     mediaSort: "priority",
@@ -234,6 +235,7 @@
     mediaBulkAlert: null,
     mediaBulkLikelyWarnOpen: false,
     lightboxVisualCompareCollapsed: false,
+    lightboxVisualMatch: null,
     latestSnapshotDate: null,
     snapshotCount: 0,
     sourcesCache: [],
@@ -328,6 +330,22 @@
     if (Number.isNaN(d.getTime())) return s;
     const pad2 = (n) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function fmtLocalDateTime(rawTs) {
+    const n = Number(rawTs || 0);
+    if (!n) return "";
+    const sec = n > 1e12 ? n / 1000 : n;
+    const d = new Date(sec * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad2 = (v) => String(v).padStart(2, "0");
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function isIosUserAgent() {
+    const ua = navigator.userAgent || "";
+    if (/iPhone|iPad|iPod/i.test(ua)) return true;
+    return navigator.platform === "MacIntel" && Number(navigator.maxTouchPoints || 0) > 1;
   }
 
   function colorFor(seed) {
@@ -2958,6 +2976,12 @@
     }
     const vcOff = $("#lightbox-vc-photos-offline");
     if (vcOff) vcOff.classList.add("hidden");
+    state.lightboxVisualMatch = null;
+    const vcStatusEl = $("#lightbox-vc-open-status");
+    if (vcStatusEl) {
+      vcStatusEl.textContent = "";
+      vcStatusEl.className = "lightbox-vc-open-status hidden";
+    }
     state.lightboxStanzaId = null;
     state.lightboxChatJid = null;
     state.lightboxItems = [];
@@ -7500,6 +7524,10 @@
     const photosImg = $("#lightbox-vc-photos-img");
     const photosOffline = $("#lightbox-vc-photos-offline");
     const photosSpecsEl = $("#lightbox-vc-photos-specs");
+    const openPhotosBtn = $("#lightbox-vc-open-photos-btn");
+    const copyDateBtn = $("#lightbox-vc-copy-date-btn");
+    const iosPhotosLink = $("#lightbox-vc-ios-photos-link");
+    const openStatusEl = $("#lightbox-vc-open-status");
     const ignoreBtn = $("#lightbox-vc-ignore-btn");
     if (!panel || !lbEl) return;
 
@@ -7507,7 +7535,13 @@
     const visualMatches = item?.visualMatches ?? item?.visual_matches ?? item?.photos_visual_matches ?? [];
     const triage = item?.triage ?? item?.photos_triage ?? null;
 
+    if (openStatusEl) {
+      openStatusEl.textContent = "";
+      openStatusEl.className = "lightbox-vc-open-status hidden";
+    }
+
     if (!sha || (Array.isArray(savedLibs) && savedLibs.length > 0) || !Array.isArray(visualMatches) || !visualMatches.length) {
+      state.lightboxVisualMatch = null;
       panel.classList.add("hidden");
       lbEl.classList.remove("has-visual-compare");
       if (verdictEl) {
@@ -7525,6 +7559,11 @@
     }
 
     const match = visualMatches[0] || {};
+    state.lightboxVisualMatch = {
+      library_id: match.library_id || "",
+      asset_uuid: match.asset_uuid || "",
+      created_ts: match.created_ts || 0,
+    };
     const libLabel = match.library_label || match.library_id || "Photos";
     const pct = formatMatchSimilarityPct(match.distance);
     if (titleEl) {
@@ -7586,6 +7625,17 @@
         photosImg.removeAttribute("src");
         photosOffline.classList.remove("hidden");
       }
+    }
+
+    if (openPhotosBtn) {
+      openPhotosBtn.disabled = !(match.library_id && match.asset_uuid);
+    }
+    if (copyDateBtn) {
+      copyDateBtn.textContent = "Copy Date";
+      copyDateBtn.disabled = !fmtLocalDateTime(match.created_ts);
+    }
+    if (iosPhotosLink) {
+      iosPhotosLink.classList.toggle("hidden", !isIosUserAgent());
     }
 
     if (ignoreBtn) {
@@ -7778,6 +7828,68 @@
   $("#lightbox-vc-ignore-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
     handleLightboxTriageClick("ignored");
+  });
+  let lightboxOpenStatusSeq = 0;
+  function setLightboxVcOpenStatus(text, kind = "") {
+    const el = $("#lightbox-vc-open-status");
+    if (!el) return;
+    lightboxOpenStatusSeq += 1;
+    if (!text) {
+      el.textContent = "";
+      el.className = "lightbox-vc-open-status hidden";
+      return;
+    }
+    el.textContent = text;
+    el.className = `lightbox-vc-open-status${kind ? ` is-${kind}` : ""}`;
+  }
+  $("#lightbox-vc-open-photos-btn")?.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const btn = ev.currentTarget;
+    const active = state.lightboxVisualMatch;
+    if (!active || !active.library_id || !active.asset_uuid) return;
+    btn.disabled = true;
+    setLightboxVcOpenStatus("Opening…");
+    const seq = lightboxOpenStatusSeq;
+    try {
+      await api("/api/photos-sync/open-asset" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({
+          library_id: active.library_id,
+          asset_uuid: active.asset_uuid,
+        }),
+      });
+      setLightboxVcOpenStatus("Opened in Photos", "ok");
+      const clearSeq = lightboxOpenStatusSeq;
+      setTimeout(() => {
+        if (lightboxOpenStatusSeq === clearSeq) setLightboxVcOpenStatus("");
+      }, 3000);
+    } catch (err) {
+      const isOffline = err?.status === 503 || err?.data?.error_code === "host_unreachable";
+      if (lightboxOpenStatusSeq === seq || true) {
+        setLightboxVcOpenStatus(isOffline ? "Mac offline" : (err?.message || "Failed to open"), "err");
+      }
+    } finally {
+      const cur = state.lightboxVisualMatch;
+      btn.disabled = !(cur && cur.library_id && cur.asset_uuid);
+    }
+  });
+  $("#lightbox-vc-copy-date-btn")?.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const btn = ev.currentTarget;
+    const dateText = fmtLocalDateTime(state.lightboxVisualMatch?.created_ts);
+    if (!dateText) return;
+    const ok = await copyTextToClipboard(dateText);
+    if (!ok) {
+      showToast("Could not copy date");
+      return;
+    }
+    btn.textContent = "Copied";
+    setTimeout(() => {
+      if (btn && btn.textContent === "Copied") btn.textContent = "Copy Date";
+    }, 2000);
+  });
+  $("#lightbox-vc-ios-photos-link")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
   });
   $("#lightbox-vc-toggle-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
@@ -8219,6 +8331,7 @@
       status: state.mediaStatus,
       media_type: state.mediaType,
       has_named_person: state.mediaHasNamedPerson,
+      has_priority_person: state.mediaHasPriorityPerson,
       sort: state.mediaSort || "priority",
     };
     if (state.mediaStatus === "likely" && state.mediaLikelyQuality && state.mediaLikelyQuality !== "all") {
@@ -8248,6 +8361,7 @@
     if (state.mediaStatus === "likely" && state.mediaLikelyQuality && state.mediaLikelyQuality !== "all") {
       params.set("quality", state.mediaLikelyQuality);
     }
+    if (state.mediaHasPriorityPerson) params.set("has_priority_person", "1");
     if (state.mediaLibraryId) params.set("library_id", state.mediaLibraryId);
     if (state.mediaPersonUuid) params.set("person_uuid", state.mediaPersonUuid);
     if (state.mediaChatJid) params.set("chat_jid", state.mediaChatJid);
@@ -8267,6 +8381,7 @@
     if (state.mediaSort && state.mediaSort !== "priority") n += 1;
     if (state.mediaType && state.mediaType !== "all") n += 1;
     if (state.mediaHasNamedPerson) n += 1;
+    if (state.mediaHasPriorityPerson) n += 1;
     if (state.mediaLibraryId) n += 1;
     if (state.mediaPersonUuid) n += 1;
     if (state.mediaChatJid) n += 1;
@@ -9100,6 +9215,10 @@
 
   $("#media-has-named-person").addEventListener("change", (ev) => {
     state.mediaHasNamedPerson = Boolean(ev.target.checked);
+    loadMediaGallery();
+  });
+  $("#media-has-priority-person")?.addEventListener("change", (ev) => {
+    state.mediaHasPriorityPerson = Boolean(ev.target.checked);
     loadMediaGallery();
   });
   $("#media-library-filter").addEventListener("change", (ev) => {

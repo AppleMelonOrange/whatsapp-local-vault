@@ -55,6 +55,7 @@ from wa_vault.photos_sync import (
     get_media_photos_status_map,
     get_queued_triage_summary,
     list_ignored_chats_summary,
+    open_photos_asset_in_app,
     query_media_gallery,
     set_ignored_chats,
     set_media_triage,
@@ -1085,6 +1086,8 @@ def _make_handler(app: VaultApp):
                 return self._handle_photos_sync_test_library(qs)
             if path == "/api/photos-sync/libraries":
                 return self._handle_photos_sync_libraries(qs)
+            if path == "/api/photos-sync/open-asset":
+                return self._handle_photos_sync_open_asset(qs)
             if path == "/api/media/triage":
                 return self._handle_media_triage(qs)
             if path == "/api/media/ignored-chats":
@@ -3519,6 +3522,7 @@ def _make_handler(app: VaultApp):
             sort = (qs.get("sort", ["priority"])[0] or "priority").strip().lower()
             try:
                 has_named_person = self._parse_bool_flag(qs.get("has_named_person", [""])[0], False)
+                has_priority_person = self._parse_bool_flag(qs.get("has_priority_person", [""])[0], False)
                 ids_only = self._parse_bool_flag(qs.get("ids_only", [""])[0], False)
                 from_ts = self._parse_opt_float(qs.get("from_ts", [""])[0])
                 to_ts = self._parse_opt_float(qs.get("to_ts", [""])[0])
@@ -3574,6 +3578,7 @@ def _make_handler(app: VaultApp):
                     library_id=library_id,
                     media_type=media_type,
                     has_named_person=has_named_person,
+                    has_priority_person=has_priority_person,
                     person_uuid=person_uuid,
                     chat_jid=chat_jid,
                     q=q,
@@ -3744,6 +3749,7 @@ def _make_handler(app: VaultApp):
                 libs = app.settings.effective_photos_libraries() if app.settings is not None else []
                 try:
                     has_named = self._parse_bool_flag(raw_filter.get("has_named_person"), False)
+                    has_priority = self._parse_bool_flag(raw_filter.get("has_priority_person"), False)
                     from_ts_val = self._parse_opt_float(raw_filter.get("from_ts"))
                     to_ts_val = self._parse_opt_float(raw_filter.get("to_ts"))
                     res = query_media_gallery(
@@ -3755,6 +3761,7 @@ def _make_handler(app: VaultApp):
                         library_id=(str(raw_filter.get("library_id") or "").strip() or None),
                         media_type=str(raw_filter.get("media_type") or "all"),
                         has_named_person=has_named,
+                        has_priority_person=has_priority,
                         person_uuid=(str(raw_filter.get("person_uuid") or "").strip() or None),
                         chat_jid=(str(raw_filter.get("chat_jid") or "").strip() or None),
                         q=(str(raw_filter.get("q") or "").strip() or None),
@@ -3965,6 +3972,70 @@ def _make_handler(app: VaultApp):
                 self.wfile.write(raw)
                 return
             self._send_json(result if isinstance(result, dict) else {"error": "Preview unavailable."}, status=code)
+
+        def _handle_photos_sync_open_asset(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": f"Invalid JSON body: {exc}"}, 400)
+
+            library_id = body.get("library_id")
+            asset_uuid = body.get("asset_uuid")
+            if not isinstance(library_id, str) or not library_id.strip():
+                return self._send_json(
+                    {"ok": False, "error_code": "invalid_input", "error": "library_id is required."},
+                    400,
+                )
+            if not isinstance(asset_uuid, str) or not asset_uuid.strip():
+                return self._send_json(
+                    {"ok": False, "error_code": "invalid_asset_uuid", "error": "asset_uuid is required."},
+                    400,
+                )
+
+            libs = app.settings.effective_photos_libraries() if app.settings is not None else []
+            lib_id_clean = library_id.strip()
+            target_lib = next((lib for lib in libs if lib["id"] == lib_id_clean), None)
+            if target_lib is None:
+                return self._send_json(
+                    {"ok": False, "error_code": "unknown_library", "error": "Unknown Photos library."},
+                    404,
+                )
+
+            mgr = app.get_photos_sync_manager(vdir) if vdir is not None else None
+            runner = mgr._runner if mgr is not None else None
+            if runner is not None:
+                res = open_photos_asset_in_app(target_lib, asset_uuid.strip(), runner=runner)
+            else:
+                res = open_photos_asset_in_app(target_lib, asset_uuid.strip())
+
+            if res.get("ok"):
+                return self._send_json(
+                    {
+                        "ok": True,
+                        "library_id": str(res.get("library_id") or lib_id_clean),
+                        "asset_uuid": str(res.get("asset_uuid") or asset_uuid.strip()),
+                    },
+                    200,
+                )
+
+            err_code = str(res.get("error_code") or "photos_open_failed")
+            status = int(res.get("status") or 0)
+            if status not in (400, 404, 502, 503):
+                if err_code in ("invalid_asset_uuid", "invalid_config", "invalid_input"):
+                    status = 400
+                elif err_code == "host_unreachable":
+                    status = 503
+                elif err_code == "not_found":
+                    status = 404
+                else:
+                    status = 502
+            payload = {k: v for k, v in res.items() if k != "status"}
+            return self._send_json(payload, status=status)
 
         def _handle_media_save_to_photos_cancel(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)

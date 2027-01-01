@@ -11,9 +11,10 @@ BASE64="/usr/bin/base64"
 AWK="/usr/bin/awk"
 MKTEMP="/usr/bin/mktemp"
 TR="/usr/bin/tr"
+OSASCRIPT="/usr/bin/osascript"
 
 usage() {
-  printf 'Usage: %s {test|stat|list|hash|people|thumbs|preview-thumb} <library_path> [args...]\n' "$0" >&2
+  printf 'Usage: %s {test|stat|list|hash|people|thumbs|preview-thumb|open-asset} <library_path> [args...]\n' "$0" >&2
   exit 2
 }
 
@@ -496,6 +497,51 @@ if [ "$MODE" = "hash" ]; then
       printf 'MISS\t%s\n' "$h_uuid"
     fi
   done
+  exit 0
+fi
+
+if [ "$MODE" = "open-asset" ]; then
+  [ "$#" -ge 3 ] || usage
+  O_UUID="$3"
+  # Enforce ^[A-Fa-f0-9-]{8,64}$ before passing to osascript argv or JSON output.
+  if [ "${#O_UUID}" -lt 8 ] || [ "${#O_UUID}" -gt 64 ]; then
+    printf 'invalid_uuid: Invalid asset UUID.\n' >&2
+    exit 2
+  fi
+  case "$O_UUID" in
+    *[!A-Fa-f0-9-]*)
+      printf 'invalid_uuid: Invalid asset UUID.\n' >&2
+      exit 2
+      ;;
+  esac
+  if [ ! -x "$OSASCRIPT" ]; then
+    printf 'osascript_missing: /usr/bin/osascript is required\n' >&2
+    exit 1
+  fi
+  err_file="$TMP_DIR/osascript.err"
+  if ! "$OSASCRIPT" - "$O_UUID" <<'APPLESCRIPT' >/dev/null 2>"$err_file"; then
+on run argv
+  set u to item 1 of argv
+  tell application "Photos"
+    activate
+    try
+      set targetItem to media item id (u & "/L0/001")
+    on error
+      set targetItem to media item id u
+    end try
+    try
+      spotlight targetItem
+    on error
+      set selection to {targetItem}
+    end try
+  end tell
+end run
+APPLESCRIPT
+    err_txt=$("$TR" '\r\n' '  ' < "$err_file" 2>/dev/null || true)
+    printf 'photos_open_failed: %s\n' "${err_txt:-Failed to open asset in Photos.}" >&2
+    exit 1
+  fi
+  printf '{"ok": true, "asset_uuid": "%s"}\n' "$O_UUID"
   exit 0
 fi
 

@@ -30,6 +30,7 @@ from wa_vault.face_sync import DEFAULT_FACE_ENGINE, encode_embedding_f16
 from wa_vault.photos_sync import (
     PhotosLibrarySyncManager,
     _photos_index_script_path,
+    open_photos_asset_in_app,
     query_media_gallery,
     set_media_triage,
     sync_library,
@@ -463,6 +464,16 @@ class PhotosIndexVisualSubcommandsTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(res_bad.returncode, 0)
+
+            # open-asset: invalid UUIDs rejected with exit code 2 before osascript.
+            for bad_uuid in ("short", "../EVIL", "12345678;id", "ZZZZZZZZ"):
+                res_open_bad = subprocess.run(
+                    ["/bin/sh", script, "open-asset", str(lib_dir), bad_uuid],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res_open_bad.returncode, 2)
+                self.assertIn("invalid_uuid", res_open_bad.stderr)
 
 
 class VisualScanAndGalleryIntegrationTests(unittest.TestCase):
@@ -1130,6 +1141,150 @@ class VisualQualityTests(unittest.TestCase):
                 self.assertEqual(gal_after["counts"]["likely"], 2)
                 self.assertEqual(gal_after["counts"]["likely_photos_better"], 0)
                 self.assertEqual(gal_after["counts"]["ignored"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
+
+    def test_open_photos_asset_unit_and_http_routes(self) -> None:
+        valid_uuid = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
+        local_lib = {
+            "id": photos_library_id("local", "", "/Users/test/Pictures/Photos Library.photoslibrary"),
+            "mode": "local",
+            "ssh_host": "",
+            "library_path": "/Users/test/Pictures/Photos Library.photoslibrary",
+        }
+        ssh_lib = {
+            "id": photos_library_id("ssh", "mac-mini", "/Users/test/Pictures/Photos Library.photoslibrary"),
+            "mode": "ssh",
+            "ssh_host": "mac-mini",
+            "library_path": "/Users/test/Pictures/Photos Library.photoslibrary",
+        }
+
+        # 1. Invalid UUIDs rejected locally without invoking runner.
+        called: list[list[str]] = []
+
+        def _never_runner(cmd: list[str]) -> tuple[int, str, str]:
+            called.append(cmd)
+            return 0, "", ""
+
+        for bad_uuid in ("", "abc", "../escape", "12345678;rm -rf", "G1B2C3D4-0000"):
+            res = open_photos_asset_in_app(local_lib, bad_uuid, runner=_never_runner)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], 400)
+            self.assertEqual(res["error_code"], "invalid_asset_uuid")
+        self.assertEqual(called, [])
+
+        # 2. Local & SSH command build + success JSON handling.
+        seen_cmds: list[list[str]] = []
+
+        def _ok_runner(cmd: list[str]) -> tuple[int, str, str]:
+            seen_cmds.append(cmd)
+            return 0, json.dumps({"ok": True, "asset_uuid": valid_uuid}) + "\n", ""
+
+        res_local = open_photos_asset_in_app(local_lib, valid_uuid, runner=_ok_runner)
+        self.assertTrue(res_local["ok"])
+        self.assertEqual(res_local["asset_uuid"], valid_uuid)
+        self.assertEqual(seen_cmds[-1][0:3], ["/bin/sh", str(_photos_index_script_path()), "open-asset"])
+        self.assertEqual(seen_cmds[-1][3:], [local_lib["library_path"], valid_uuid])
+
+        res_ssh = open_photos_asset_in_app(ssh_lib, valid_uuid, runner=_ok_runner)
+        self.assertTrue(res_ssh["ok"])
+        self.assertEqual(seen_cmds[-1][0], "ssh")
+        self.assertIn("mac-mini", seen_cmds[-1])
+        self.assertIn("open-asset", seen_cmds[-1][-1])
+        self.assertIn(valid_uuid, seen_cmds[-1][-1])
+
+        # 3. Error classification: host_unreachable -> 503, missing item -> 404, other error -> 502.
+        res_offline = open_photos_asset_in_app(
+            ssh_lib,
+            valid_uuid,
+            runner=lambda _cmd: (255, "", "ssh: connect to host mac-mini port 22: Connection refused"),
+        )
+        self.assertFalse(res_offline["ok"])
+        self.assertEqual(res_offline["status"], 503)
+        self.assertEqual(res_offline["error_code"], "host_unreachable")
+
+        res_missing = open_photos_asset_in_app(
+            local_lib,
+            valid_uuid,
+            runner=lambda _cmd: (1, "", "photos_open_failed: Photos got an error: Can't get media item id"),
+        )
+        self.assertFalse(res_missing["ok"])
+        self.assertEqual(res_missing["status"], 404)
+        self.assertEqual(res_missing["error_code"], "not_found")
+
+        # 4. HTTP endpoint POST /api/photos-sync/open-asset (200, 400, 404, 503).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / "vault"
+            init_vault_db(vdir)
+            init_enrich_db(vdir)
+
+            lib_dir = root / "OpenHttp.photoslibrary"
+            _create_photos_lib(lib_dir, assets=[])
+            lib_id = photos_library_id("local", "", str(lib_dir))
+            ssh_id = photos_library_id("ssh", "mac-mini", "/Users/mac/Pictures/Photos Library.photoslibrary")
+            settings = AppSettings(root / "settings.json")
+            settings.update(
+                photos_libraries=[
+                    {"mode": "local", "ssh_host": "", "library_path": str(lib_dir), "label": "Local"},
+                    {"mode": "ssh", "ssh_host": "mac-mini", "library_path": "/Users/mac/Pictures/Photos Library.photoslibrary", "label": "Mac"},
+                ]
+            )
+
+            srv = create_server(
+                vdir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root / "locations.json",
+                settings=settings,
+                start_auto_enrich=False,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                mgr = srv.vault_app.get_photos_sync_manager(vdir)  # type: ignore[attr-defined]
+                assert mgr is not None
+
+                # 400 invalid uuid
+                code, bad_res = _http_json(
+                    f"{base}/api/photos-sync/open-asset",
+                    method="POST",
+                    body={"library_id": lib_id, "asset_uuid": "bad!"},
+                )
+                self.assertEqual(code, 400)
+                self.assertFalse(bad_res["ok"])
+
+                # 404 unknown library
+                code, unk_res = _http_json(
+                    f"{base}/api/photos-sync/open-asset",
+                    method="POST",
+                    body={"library_id": "nonexistent-lib", "asset_uuid": valid_uuid},
+                )
+                self.assertEqual(code, 404)
+                self.assertEqual(unk_res["error_code"], "unknown_library")
+
+                # 200 ok via stub runner
+                mgr._runner = lambda _cmd: (0, json.dumps({"ok": True, "asset_uuid": valid_uuid}) + "\n", "")
+                code, ok_res = _http_json(
+                    f"{base}/api/photos-sync/open-asset",
+                    method="POST",
+                    body={"library_id": lib_id, "asset_uuid": valid_uuid},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(ok_res, {"ok": True, "library_id": lib_id, "asset_uuid": valid_uuid})
+
+                # 503 host_unreachable when SSH Mac is offline
+                mgr._runner = lambda _cmd: (255, "", "ssh: connect to host mac-mini: Operation timed out")
+                code, off_res = _http_json(
+                    f"{base}/api/photos-sync/open-asset",
+                    method="POST",
+                    body={"library_id": ssh_id, "asset_uuid": valid_uuid},
+                )
+                self.assertEqual(code, 503)
+                self.assertEqual(off_res["error_code"], "host_unreachable")
             finally:
                 srv.shutdown()
                 srv.server_close()
