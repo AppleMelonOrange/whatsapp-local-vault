@@ -22,6 +22,9 @@ SIPS_BIN = "/usr/bin/sips"
 _PIXEL_WIDTH_RE = re.compile(r"pixelWidth:\s*(\d+)")
 _PIXEL_HEIGHT_RE = re.compile(r"pixelHeight:\s*(\d+)")
 
+VISUAL_QUALITY_TIERS: tuple[str, ...] = ("vault_better", "same", "photos_better")
+GALLERY_LIKELY_QUALITIES: tuple[str, ...] = ("all", *VISUAL_QUALITY_TIERS)
+
 
 def _mask_shift_and_bits(mask: int) -> tuple[int, int]:
     if mask <= 0:
@@ -415,3 +418,71 @@ def match_visual_candidates(
             results.append((sha, best_uuid, best_dist))
 
     return results
+
+
+def _compare_size_quality(v_sz: int, p_sz: int) -> dict[str, Any]:
+    sz_ratio = v_sz / p_sz
+    if sz_ratio >= 1.20:
+        return {"tier": "vault_better", "metric": "size", "ratio": round(sz_ratio, 2)}
+    if sz_ratio <= 1.0 / 1.20:
+        return {"tier": "photos_better", "metric": "size", "ratio": round(p_sz / v_sz, 2)}
+    return {"tier": "same", "metric": "size", "ratio": round(max(sz_ratio, 1.0 / sz_ratio), 2)}
+
+
+def compare_visual_quality(
+    vault_width: int,
+    vault_height: int,
+    vault_size: int,
+    photos_width: int,
+    photos_height: int,
+    photos_size: int,
+) -> dict[str, Any]:
+    """Compare Vault vs Apple Photos copy quality (SSOT: pixel area >=1.15x, else file size >=1.20x)."""
+    v_px = max(0, int(vault_width or 0)) * max(0, int(vault_height or 0))
+    p_px = max(0, int(photos_width or 0)) * max(0, int(photos_height or 0))
+    v_sz = max(0, int(vault_size or 0))
+    p_sz = max(0, int(photos_size or 0))
+
+    if v_px > 0 and p_px > 0:
+        px_ratio = v_px / p_px
+        if px_ratio >= 1.15:
+            return {"tier": "vault_better", "metric": "pixels", "ratio": round(px_ratio, 2)}
+        if px_ratio <= 1.0 / 1.15:
+            return {"tier": "photos_better", "metric": "pixels", "ratio": round(p_px / v_px, 2)}
+        if v_sz > 0 and p_sz > 0:
+            size_cmp = _compare_size_quality(v_sz, p_sz)
+            if size_cmp["tier"] != "same":
+                return size_cmp
+        return {"tier": "same", "metric": "pixels", "ratio": round(max(px_ratio, 1.0 / px_ratio), 2)}
+
+    if v_sz > 0 and p_sz > 0:
+        return _compare_size_quality(v_sz, p_sz)
+
+    return {"tier": "same", "metric": "unknown", "ratio": None}
+
+
+def summarize_item_visual_quality(
+    vault_width: int,
+    vault_height: int,
+    vault_size: int,
+    visual_matches: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Summarize item quality against the highest-resolution/largest Apple Photos visual match."""
+    if not visual_matches:
+        return None
+    best = max(
+        visual_matches,
+        key=lambda m: (
+            max(0, int(m.get("width") or 0)) * max(0, int(m.get("height") or 0)),
+            max(0, int(m.get("orig_size") or 0)),
+            -float(m.get("distance") if m.get("distance") is not None else 999.0),
+        ),
+    )
+    return compare_visual_quality(
+        vault_width,
+        vault_height,
+        vault_size,
+        int(best.get("width") or 0),
+        int(best.get("height") or 0),
+        int(best.get("orig_size") or 0),
+    )

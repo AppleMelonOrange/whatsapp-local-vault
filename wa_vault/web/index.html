@@ -923,6 +923,7 @@
             <div class="people-gallery-head">
               <div class="people-gallery-head-left">
                 <h2 id="people-selected-title" class="section-heading" style="margin:0"></h2>
+                <button id="people-active-star-btn" type="button" class="people-star-btn hidden" title="Toggle high-priority person" aria-pressed="false">★</button>
                 <span id="people-selected-count" class="muted small"></span>
               </div>
               <div class="people-gallery-controls">
@@ -1027,13 +1028,16 @@
             </div>
           </div>
 
-          <!-- Primary Bucket Tabs (IN / OUT) -->
+          <!-- Primary Bucket Tabs (IN / OUT) + Mobile Filters Toggle -->
           <div id="media-bucket-tabs" class="media-bucket-tabs" role="tablist" aria-label="Media bucket">
             <button type="button" class="media-bucket-tab active" data-media-bucket="in" role="tab" aria-selected="true">
               Received (IN) <span id="media-bucket-in-count" class="media-tab-count">0</span>
             </button>
             <button type="button" class="media-bucket-tab" data-media-bucket="out" role="tab" aria-selected="false">
               Sent (OUT) <span id="media-bucket-out-count" class="media-tab-count">0</span>
+            </button>
+            <button id="media-filters-toggle-btn" type="button" class="btn btn-xs btn-ghost media-filters-toggle-btn" aria-expanded="false" aria-controls="media-filters-drawer">
+              Filters <span id="media-filters-badge" class="pill-count hidden">0</span>
             </button>
           </div>
 
@@ -1048,95 +1052,126 @@
                 <button type="button" class="pill" data-media-status="ignored">Ignored <span id="media-count-ignored" class="pill-count">0</span></button>
                 <button type="button" class="pill" data-media-status="all">All <span id="media-count-all" class="pill-count">0</span></button>
               </div>
-              <div id="media-type-pills" class="people-match-toggle" role="group" aria-label="Media type filter">
-                <button type="button" class="btn btn-xs active" data-media-type="all" aria-pressed="true">All</button>
-                <button type="button" class="btn btn-xs" data-media-type="photo" aria-pressed="false">Photos</button>
-                <button type="button" class="btn btn-xs" data-media-type="video" aria-pressed="false">Videos</button>
-              </div>
-              <label class="inline-check media-named-toggle">
-                <input type="checkbox" id="media-has-named-person">
-                Has Named Person
-              </label>
             </div>
 
-            <div class="toolbar media-toolbar">
-              <select id="media-library-filter" class="compact-select" title="Library scope">
-                <option value="">Any Library</option>
-              </select>
-              <select id="media-person-filter" class="compact-select" title="Filter by person">
-                <option value="">All People</option>
-              </select>
-              <select id="media-chat-filter" class="compact-select" title="Filter by chat">
-                <option value="">All Chats</option>
-              </select>
-              <select id="media-sort" class="compact-select" title="Sort order">
-                <option value="most_faces" selected>Sort: Most Faces</option>
-                <option value="newest">Sort: Newest</option>
-                <option value="oldest">Sort: Oldest</option>
-                <option value="largest">Sort: Largest</option>
-              </select>
-              <input id="media-search" type="search" class="compact-input flex-1" placeholder="Search captions, filenames, chats, people…">
-              <input id="media-from-date" type="date" class="compact-input" title="From date" aria-label="From date">
-              <input id="media-to-date" type="date" class="compact-input" title="To date" aria-label="To date">
-              <button id="media-mark-filtered-btn" type="button" class="btn btn-sm btn-ghost">Mark all 0 filtered</button>
-              <button id="media-ignore-filtered-btn" type="button" class="btn btn-sm btn-ghost">Ignore all 0 filtered</button>
+            <!-- Likely Quality Sub-Tabs Bar (only visible when status === 'likely') -->
+            <div id="media-likely-quality-bar" class="media-likely-quality-bar hidden" role="group" aria-label="Likely quality filter">
+              <div class="media-likely-quality-tabs">
+                <button type="button" class="pill pill-sub active" data-media-quality="all">All</button>
+                <button type="button" class="pill pill-sub" data-media-quality="vault_better">↑ Vault Better <span id="media-quality-count-vault-better" class="pill-count">0</span></button>
+                <button type="button" class="pill pill-sub" data-media-quality="same">≈ Same <span id="media-quality-count-same" class="pill-count">0</span></button>
+                <button type="button" class="pill pill-sub" data-media-quality="photos_better">↓ Photos Better <span id="media-quality-count-photos-better" class="pill-count">0</span></button>
+              </div>
+              <button id="media-ignore-photos-better-btn" type="button" class="btn btn-xs btn-ghost media-ignore-pb-btn hidden">Ignore Photos Better (0)</button>
+            </div>
+
+            <div id="media-filters-drawer" class="media-filters-drawer">
+              <div class="toolbar media-toolbar media-drawer-row">
+                <input id="media-search" type="search" class="compact-input flex-1" placeholder="Search captions, filenames, chats, people…">
+                <select id="media-sort" class="compact-select" title="Sort order">
+                  <option value="priority" selected>Priority (People First)</option>
+                  <option value="newest">Newest First</option>
+                  <option value="oldest">Oldest First</option>
+                  <option value="largest">Largest First</option>
+                </select>
+                <div id="media-type-pills" class="people-match-toggle" role="group" aria-label="Media type filter">
+                  <button type="button" class="btn btn-xs active" data-media-type="all" aria-pressed="true">All</button>
+                  <button type="button" class="btn btn-xs" data-media-type="photo" aria-pressed="false">Photos</button>
+                  <button type="button" class="btn btn-xs" data-media-type="video" aria-pressed="false">Videos</button>
+                </div>
+                <label class="inline-check media-named-toggle">
+                  <input type="checkbox" id="media-has-named-person">
+                  Has Named Person
+                </label>
+                <button id="media-priority-people-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Choose high-priority people for Priority sort">★ Priority People <span id="media-priority-people-count" class="pill-count">0</span></button>
+                <button id="media-ignored-chats-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Manage ignored / noise chats">Ignored Chats <span id="media-ignored-chats-count" class="pill-count">0</span></button>
+              </div>
+              <div class="toolbar media-toolbar media-drawer-row">
+                <select id="media-library-filter" class="compact-select" title="Library scope">
+                  <option value="">Any Library</option>
+                </select>
+                <select id="media-person-filter" class="compact-select" title="Filter by person">
+                  <option value="">All People</option>
+                </select>
+                <div class="media-chat-filter-wrap">
+                  <select id="media-chat-filter" class="compact-select" title="Filter by chat">
+                    <option value="">All Chats</option>
+                  </select>
+                  <button id="media-chat-ignore-btn" type="button" class="btn btn-xs btn-ghost hidden" title="Ignore or un-ignore this chat in Media Gallery">Ignore Chat</button>
+                </div>
+                <input id="media-from-date" type="date" class="compact-input" title="From date" aria-label="From date">
+                <input id="media-to-date" type="date" class="compact-input" title="To date" aria-label="To date">
+              </div>
             </div>
           </div>
 
-          <div id="media-results-meta" class="media-results-meta muted small"></div>
+          <div id="media-results-strip" class="media-results-strip">
+            <div id="media-results-meta" class="media-results-meta muted small"></div>
+            <div class="media-results-actions">
+              <button id="media-mark-filtered-btn" type="button" class="btn btn-xs btn-ghost">Mark Filtered</button>
+              <button id="media-ignore-filtered-btn" type="button" class="btn btn-xs btn-ghost">Ignore Filtered</button>
+            </div>
+          </div>
           <div id="media-gallery-grid" class="people-media-grid media-gallery-grid"></div>
           <div id="media-load-more-wrap" class="drawer-load-more hidden">
             <button id="media-load-more-btn" type="button" class="btn btn-ghost btn-sm">Load more</button>
           </div>
         </div>
+      </section>
 
-        <!-- Sticky Bottom Bulk Save Bar -->
-        <div id="media-bulk-bar" class="media-bulk-bar hidden" role="region" aria-label="Bulk save to Apple Photos">
-          <div id="media-bulk-alert" class="media-bulk-alert hidden" role="status"></div>
-          <div id="media-bulk-likely-warn" class="media-bulk-likely-warn hidden" role="alert">
-            <span id="media-bulk-likely-warn-text"></span>
-            <div class="media-bulk-likely-warn-actions">
-              <button id="media-bulk-skip-likely-btn" type="button" class="btn btn-xs btn-primary">Skip Similar &amp; Save Rest</button>
-              <button id="media-bulk-save-anyway-btn" type="button" class="btn btn-xs btn-ghost">Save All Anyway</button>
-              <button id="media-bulk-likely-cancel-btn" type="button" class="btn btn-xs btn-ghost">Cancel</button>
-            </div>
-          </div>
-          <div id="media-save-progress-wrap" class="media-save-progress-wrap hidden">
-            <div class="row-between small">
-              <span id="media-save-progress-text">Saving 0 / 0…</span>
-              <div class="row-gap">
-                <button id="media-save-cancel-btn" type="button" class="btn btn-xs btn-ghost hidden">Cancel</button>
-                <button id="media-save-retry-btn" type="button" class="btn btn-xs btn-primary hidden">Retry Failed (0)</button>
-                <button id="media-save-errors-toggle" type="button" class="btn btn-xs btn-ghost hidden">Details</button>
-              </div>
-            </div>
-            <div class="progress-track">
-              <div id="media-save-progress-bar" class="progress-fill" style="width:0%"></div>
-            </div>
-            <div id="media-save-errors-list" class="media-save-errors-list hidden"></div>
-          </div>
-          <div class="media-bulk-controls">
-            <div class="media-bulk-summary-wrap">
-              <strong id="media-bulk-summary">0 marked to save · 0 B</strong>
-            </div>
-            <div class="media-bulk-inputs">
-              <label class="inline-label small">
-                Library
-                <select id="media-bulk-library" class="compact-select"></select>
-              </label>
-              <label class="inline-label small">
-                Album
-                <input id="media-bulk-album" type="text" class="compact-input" placeholder="WhatsApp Vault" autocomplete="off">
-              </label>
-            </div>
-            <div class="media-bulk-actions">
-              <button id="media-bulk-save-btn" type="button" class="btn btn-sm btn-primary">Save to Photos (0)</button>
-              <button id="media-bulk-export-btn" type="button" class="btn btn-sm btn-ghost">Export to Folder (0)</button>
-              <button id="media-bulk-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear Marks</button>
-            </div>
+      <!-- Shared Sticky Bottom Bulk Save Dock (Media & People views) -->
+      <div id="media-bulk-bar" class="media-bulk-bar hidden" role="region" aria-label="Bulk save to Apple Photos">
+        <div id="media-bulk-alert" class="media-bulk-alert hidden" role="status"></div>
+        <div id="media-bulk-likely-warn" class="media-bulk-likely-warn hidden" role="alert">
+          <span id="media-bulk-likely-warn-text"></span>
+          <div class="media-bulk-likely-warn-actions">
+            <button id="media-bulk-skip-likely-btn" type="button" class="btn btn-xs btn-primary">Skip Similar &amp; Save Rest</button>
+            <button id="media-bulk-save-anyway-btn" type="button" class="btn btn-xs btn-ghost">Save All Anyway</button>
+            <button id="media-bulk-likely-cancel-btn" type="button" class="btn btn-xs btn-ghost">Cancel</button>
           </div>
         </div>
-      </section>
+        <div id="media-save-progress-wrap" class="media-save-progress-wrap hidden">
+          <div class="row-between small">
+            <span id="media-save-progress-text">Saving 0 / 0…</span>
+            <div class="row-gap">
+              <button id="media-save-cancel-btn" type="button" class="btn btn-xs btn-ghost hidden">Cancel</button>
+              <button id="media-save-retry-btn" type="button" class="btn btn-xs btn-primary hidden">Retry Failed (0)</button>
+              <button id="media-save-errors-toggle" type="button" class="btn btn-xs btn-ghost hidden">Details</button>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div id="media-save-progress-bar" class="progress-fill" style="width:0%"></div>
+          </div>
+          <div id="media-save-errors-list" class="media-save-errors-list hidden"></div>
+        </div>
+        <div id="media-bulk-sheet" class="media-bulk-sheet hidden" role="dialog" aria-label="Save options">
+          <div class="media-bulk-sheet-inputs">
+            <label class="inline-label small">
+              Library
+              <select id="media-bulk-library" class="compact-select"></select>
+            </label>
+            <label class="inline-label small">
+              Album
+              <input id="media-bulk-album" type="text" class="compact-input" placeholder="WhatsApp Vault" autocomplete="off">
+            </label>
+          </div>
+          <div class="media-bulk-sheet-actions">
+            <button id="media-bulk-view-queued-btn" type="button" class="btn btn-sm btn-ghost">View Queued</button>
+            <button id="media-bulk-export-btn" type="button" class="btn btn-sm btn-ghost">Export to Folder</button>
+            <button id="media-bulk-clear-btn" type="button" class="btn btn-sm btn-danger-ghost">Clear Marks</button>
+          </div>
+        </div>
+        <div class="media-bulk-dock-row">
+          <button id="media-bulk-expand-btn" type="button" class="media-bulk-expand-btn" aria-expanded="false" aria-controls="media-bulk-sheet">✓ 0 · 0 B ▴</button>
+          <div class="media-bulk-dock-right">
+            <button id="media-bulk-save-btn" type="button" class="btn btn-sm btn-primary">
+              <span class="dock-save-label-full">Save to Photos</span>
+              <span class="dock-save-label-compact">Save (0)</span>
+            </button>
+            <button id="media-bulk-more-btn" type="button" class="btn btn-sm btn-ghost media-bulk-more-btn" aria-label="More save options" aria-expanded="false" aria-controls="media-bulk-sheet">⋯</button>
+          </div>
+        </div>
+      </div>
     </main>
   </div>
 
@@ -1262,6 +1297,50 @@
     </div>
   </div>
 
+  <!-- Priority People Modal -->
+  <div id="priority-people-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Priority People">
+    <div class="modal-card modal-card-sm">
+      <header class="modal-header">
+        <h3>★ Priority People</h3>
+        <button id="priority-people-close" type="button" class="icon-btn" title="Close">✕</button>
+      </header>
+      <div class="modal-body">
+        <p class="muted small" style="margin-top:0">Chats with more ★ people rank first in Priority sort.</p>
+        <div id="priority-people-list" class="media-modal-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ignored Chats Modal -->
+  <div id="ignored-chats-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Ignored Chats">
+    <div class="modal-card">
+      <header class="modal-header">
+        <h3>Ignored Chats</h3>
+        <button id="ignored-chats-close" type="button" class="icon-btn" title="Close">✕</button>
+      </header>
+      <div class="modal-body">
+        <p class="muted small" style="margin-top:0">Hidden from Media Gallery by default (messages remain untouched in Chats).</p>
+        <div class="ignored-chat-add-row">
+          <select id="ignored-chat-add-select" class="compact-select flex-1">
+            <option value="">Choose a chat to ignore…</option>
+          </select>
+          <button id="ignored-chat-add-btn" type="button" class="btn btn-sm btn-primary">Ignore</button>
+        </div>
+        <div id="ignored-chats-suggestions-wrap" class="ignored-chats-section hidden">
+          <div class="row-between" style="margin-bottom:6px">
+            <strong class="small">Suggested Noise Chats</strong>
+            <button id="ignored-chats-ignore-all-btn" type="button" class="btn btn-xs btn-ghost">Ignore All Suggested</button>
+          </div>
+          <div id="ignored-chats-suggestions-list" class="media-modal-list"></div>
+        </div>
+        <div class="ignored-chats-section">
+          <strong class="small" style="display:block;margin-bottom:6px">Currently Ignored</strong>
+          <div id="ignored-chats-list" class="media-modal-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Lightbox Modal for Photos & Videos -->
   <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
     <button id="lightbox-close" class="lightbox-close" title="Close (Esc)">✕</button>
@@ -1276,7 +1355,10 @@
     </div>
     <div id="lightbox-visual-compare" class="lightbox-visual-compare hidden" aria-label="Visual match comparison with Apple Photos">
       <div class="lightbox-vc-header">
-        <span id="lightbox-vc-title" class="lightbox-vc-title">Likely already in Photos</span>
+        <div class="lightbox-vc-header-left">
+          <span id="lightbox-vc-title" class="lightbox-vc-title">Likely already in Photos</span>
+          <span id="lightbox-vc-verdict" class="photos-status-badge hidden"></span>
+        </div>
         <button id="lightbox-vc-toggle-btn" type="button" class="btn btn-xs lightbox-jump">Hide</button>
       </div>
       <div id="lightbox-vc-body" class="lightbox-vc-body">
@@ -1301,6 +1383,7 @@
     </div>
     <div class="lightbox-actions">
       <button id="lightbox-jump" class="btn btn-sm btn-ghost lightbox-jump hidden" title="Jump to message in chat">Jump to message ↗</button>
+      <button id="lightbox-mute-chat-btn" type="button" class="btn btn-sm btn-ghost lightbox-jump hidden" title="Ignore / mute this chat in Media Gallery">Mute Chat</button>
       <button type="button" id="lightbox-ai-btn" class="card-ai-btn lightbox-ai-btn hidden" title="Ask AI &amp; Notes">AI</button>
     </div>
   </div>

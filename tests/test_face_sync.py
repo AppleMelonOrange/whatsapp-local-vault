@@ -216,7 +216,7 @@ class TestFaceSchemaMigration(unittest.TestCase):
                     (sha, DEFAULT_FACE_ENGINE, emb, now),
                 )
                 conn.execute(
-                    "INSERT INTO photos_people VALUES ('p-1', 'Person One', '', '', 1, ?, ?, ?)",
+                    "INSERT INTO photos_people (person_uuid, display_name, full_name, person_uri, sample_count, centroid_f16, engine, synced_at) VALUES ('p-1', 'Person One', '', '', 1, ?, ?, ?)",
                     (emb, DEFAULT_FACE_ENGINE, now),
                 )
                 conn.execute(

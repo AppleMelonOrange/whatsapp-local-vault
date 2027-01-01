@@ -836,7 +836,8 @@ CREATE TABLE IF NOT EXISTS photos_people (
     sample_count INTEGER NOT NULL DEFAULT 0,
     centroid_f16 BLOB NOT NULL,
     engine       TEXT NOT NULL,
-    synced_at    TEXT NOT NULL
+    synced_at    TEXT NOT NULL,
+    is_priority  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS photos_person_seeds (
@@ -940,6 +941,11 @@ CREATE TABLE IF NOT EXISTS media_visual_fingerprints (
     duration_s REAL NOT NULL DEFAULT 0,
     fingerprinted_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS photos_ignored_chats (
+    chat_jid TEXT PRIMARY KEY,
+    ignored_at INTEGER NOT NULL
+);
 """
 
 _PHOTOS_SYNC_TABLES: tuple[str, ...] = (
@@ -948,6 +954,7 @@ _PHOTOS_SYNC_TABLES: tuple[str, ...] = (
     "photos_media_triage",
     "photos_library_asset_people",
     "media_visual_fingerprints",
+    "photos_ignored_chats",
 )
 
 
@@ -976,6 +983,9 @@ _WATERMARK_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
         ("dhash_hex", "TEXT"),
         ("color_sig", "BLOB"),
         ("visual_checked_at", "INTEGER"),
+    ),
+    "photos_people": (
+        ("is_priority", "INTEGER NOT NULL DEFAULT 0"),
     ),
 }
 

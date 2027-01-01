@@ -184,20 +184,27 @@
     personMediaHasMore: false,
     mediaBucket: "in",
     mediaStatus: "unsaved",
+    mediaLikelyQuality: "all",
     mediaLibraryId: "",
     mediaType: "all",
     mediaHasNamedPerson: false,
     mediaPersonUuid: "",
     mediaChatJid: "",
-    mediaSort: "most_faces",
+    mediaSort: "priority",
     mediaQ: "",
     mediaFromDate: "",
     mediaToDate: "",
+    mediaLoaded: false,
+    mediaFiltersDrawerOpen: false,
+    mediaBulkSheetOpen: false,
     mediaItems: [],
     mediaTotal: 0,
     mediaCounts: {
       unsaved: 0,
       likely: 0,
+      likely_vault_better: 0,
+      likely_same: 0,
+      likely_photos_better: 0,
       queued: 0,
       queued_likely: 0,
       saved: 0,
@@ -206,6 +213,19 @@
       queued_bytes: 0,
       in_total: 0,
       out_total: 0,
+      ignored_chats_count: 0,
+      hidden_by_ignored_chats: 0,
+      priority_people_count: 0,
+    },
+    queuedSummary: {
+      queued_count: 0,
+      queued_bytes: 0,
+      queued_likely: 0,
+    },
+    ignoredChatJids: new Set(),
+    ignoredChatsData: {
+      ignored_chats: [],
+      noise_suggestions: [],
     },
     mediaLastToggledSha: null,
     mediaLibrariesOpen: false,
@@ -478,6 +498,7 @@
     }
     if (viewName === "people" && !opts.skipLoad) {
       loadPeopleView(opts.personUuid || null);
+      loadPhotosSyncStatus({ schedulePoll: false });
     }
     if (viewName === "media") {
       loadMediaView();
@@ -486,6 +507,10 @@
       const activeJob = Boolean(st && (st.sync_running || st.running || st.save_job?.running));
       if (!activeJob) clearMediaStatusPoll();
     }
+    if (viewName !== "media" && viewName !== "people") {
+      state.mediaBulkSheetOpen = false;
+    }
+    renderMediaBulkBar();
     if (viewName === "receipts") {
       loadReceiptsView();
     }
@@ -2807,6 +2832,10 @@
     const cj = (meta && meta.chatJid) || state.activeChatJid || null;
     state.lightboxChatJid = cj;
     $("#lightbox-jump").classList.toggle("hidden", !state.lightboxStanzaId);
+    const muteChatBtn = $("#lightbox-mute-chat-btn");
+    if (muteChatBtn) {
+      muteChatBtn.classList.toggle("hidden", !cj);
+    }
 
     const aiBtn = $("#lightbox-ai-btn");
     const lbTarget = sha
@@ -2934,6 +2963,8 @@
     state.lightboxItems = [];
     state.lightboxIndex = -1;
     $("#lightbox-jump").classList.add("hidden");
+    const muteChatBtn = $("#lightbox-mute-chat-btn");
+    if (muteChatBtn) muteChatBtn.classList.add("hidden");
   }
   $("#lightbox-close").addEventListener("click", closeLightbox);
   $("#lightbox-jump").addEventListener("click", () => {
@@ -2946,6 +2977,31 @@
       openChat(chatJid, { aroundStanzaId: stanzaId });
     } else {
       jumpToStanza(stanzaId);
+    }
+  });
+  $("#lightbox-mute-chat-btn").addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const chatJid = state.lightboxChatJid;
+    if (!chatJid) return;
+    const chatMeta = findCachedChatMeta(chatJid);
+    const label = chatMeta?.display_name || chatJid;
+    if (!window.confirm(`Mute / ignore "${label}" in Media Gallery? (Messages remain untouched in Chats.)`)) {
+      return;
+    }
+    try {
+      const res = await api("/api/media/ignored-chats" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ chat_jids: [chatJid], ignored: true }),
+      });
+      applyIgnoredChatsResponse(res);
+      state.mediaLoaded = false;
+      closeLightbox();
+      showToast(`Muted "${label}" in Media Gallery`);
+      if (state.view === "media") {
+        loadMediaGallery({ preserveScroll: true });
+      }
+    } catch (err) {
+      showToast(`Failed to mute chat: ${err.message}`);
     }
   });
   $("#lightbox").addEventListener("click", (ev) => {
@@ -2988,6 +3044,9 @@
       if (!$("#location-choice-modal").classList.contains("hidden")) closeLocationChoiceModal();
       if (!$("#move-conflict-modal").classList.contains("hidden")) closeMoveConflictModal();
       if (!$("#account-mismatch-modal").classList.contains("hidden")) closeAccountMismatchModal();
+      if (!$("#priority-people-modal").classList.contains("hidden")) $("#priority-people-modal").classList.add("hidden");
+      if (!$("#ignored-chats-modal").classList.contains("hidden")) $("#ignored-chats-modal").classList.add("hidden");
+      if (state.mediaBulkSheetOpen) toggleBulkSheet(false);
       closeLightbox();
     }
   });
@@ -6916,6 +6975,19 @@
     });
     const multiWrap = $("#people-multi-controls");
     if (multiWrap) multiWrap.classList.toggle("hidden", state.activePersonUuids.length < 2);
+    const starBtn = $("#people-active-star-btn");
+    if (starBtn) {
+      if (state.activePersonUuids.length === 1) {
+        const activePerson = byUuid.get(state.activePersonUuids[0]);
+        const isPrio = Boolean(activePerson?.is_priority);
+        starBtn.classList.remove("hidden");
+        starBtn.classList.toggle("is-priority", isPrio);
+        starBtn.setAttribute("aria-pressed", isPrio ? "true" : "false");
+        starBtn.title = isPrio ? "Remove ★ priority" : "Mark as ★ priority person";
+      } else {
+        starBtn.classList.add("hidden");
+      }
+    }
     const allBtn = $("#people-match-all");
     const anyBtn = $("#people-match-any");
     if (allBtn) {
@@ -6939,6 +7011,46 @@
       state.activePersonUuids = [puuid];
       syncPeopleControlsUi();
       loadPersonMedia(state.activePersonUuids, false);
+    }
+  }
+
+  function sortSyncedPeoplePriorityFirst(people) {
+    return [...(people || [])].sort((a, b) => {
+      const pa = a?.is_priority ? 1 : 0;
+      const pb = b?.is_priority ? 1 : 0;
+      if (pb !== pa) return pb - pa;
+      const ca = Number(a?.matched_photo_count || 0);
+      const cb = Number(b?.matched_photo_count || 0);
+      if (cb !== ca) return cb - ca;
+      return String(a?.display_name || "").localeCompare(String(b?.display_name || ""));
+    });
+  }
+
+  async function togglePersonPriority(personUuid) {
+    const puuid = String(personUuid || "").trim();
+    if (!puuid) return;
+    const person = state.syncedPeople.find((p) => p.person_uuid === puuid);
+    const nextPriority = !Boolean(person?.is_priority);
+    try {
+      const res = await api(`/api/people/${encodeURIComponent(puuid)}/priority${vaultQueryParam("?")}`, {
+        method: "POST",
+        body: JSON.stringify({ is_priority: nextPriority }),
+      });
+      const confirmed = Boolean(res?.is_priority ?? nextPriority);
+      state.syncedPeople = sortSyncedPeoplePriorityFirst(
+        state.syncedPeople.map((p) => (p.person_uuid === puuid ? { ...p, is_priority: confirmed } : p)),
+      );
+      state.mediaLoaded = false;
+      renderPeopleList(state.syncedPeople);
+      if (!$("#priority-people-modal").classList.contains("hidden")) {
+        renderPriorityPeopleModal();
+      }
+      if (state.view === "media") {
+        loadMediaGallery({ preserveScroll: true });
+      }
+      showToast(confirmed ? "Marked as ★ Priority person" : "Removed ★ Priority");
+    } catch (err) {
+      showToast(`Failed to update priority: ${err.message}`);
     }
   }
 
@@ -6967,20 +7079,35 @@
     const selected = new Set(state.activePersonUuids);
     listEl.innerHTML = people.map((p) => {
       const isAct = selected.has(p.person_uuid);
+      const isPrio = Boolean(p.is_priority);
       const active = isAct ? " active" : "";
       const rawCount = personCountForMediaType(p, state.peopleMediaType);
       const zeroCls = rawCount === 0 && state.peopleMediaType !== "all" ? " people-chip-zero" : "";
       const count = rawCount.toLocaleString();
       return `
-        <button type="button" class="people-chip${active}${zeroCls}" data-person-uuid="${escapeHtml(p.person_uuid)}" aria-pressed="${isAct ? "true" : "false"}">
+        <div class="people-chip${active}${zeroCls}" role="button" tabindex="0" data-person-uuid="${escapeHtml(p.person_uuid)}" aria-pressed="${isAct ? "true" : "false"}">
+          <button type="button" class="people-chip-star${isPrio ? " is-priority" : ""}" data-person-star="${escapeHtml(p.person_uuid)}" title="${isPrio ? "Remove ★ priority" : "Mark as ★ priority person"}" aria-pressed="${isPrio ? "true" : "false"}">★</button>
           <span class="people-chip-name">${escapeHtml(p.display_name)}</span>
           <span class="people-chip-count">${count}</span>
-        </button>
+        </div>
       `;
     }).join("");
 
-    listEl.querySelectorAll("[data-person-uuid]").forEach((btn) => {
-      btn.addEventListener("click", () => togglePersonSelection(btn.dataset.personUuid));
+    listEl.querySelectorAll("[data-person-star]").forEach((starBtn) => {
+      starBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        togglePersonPriority(starBtn.dataset.personStar);
+      });
+    });
+    listEl.querySelectorAll("[data-person-uuid]").forEach((chip) => {
+      chip.addEventListener("click", () => togglePersonSelection(chip.dataset.personUuid));
+      chip.addEventListener("keydown", (ev) => {
+        if (ev.target !== chip) return;
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          togglePersonSelection(chip.dataset.personUuid);
+        }
+      });
     });
     syncPeopleControlsUi();
   }
@@ -7046,9 +7173,11 @@
         savedLibraries: Array.isArray(it.photos_saved_libraries) ? it.photos_saved_libraries : [],
         triage: it.photos_triage ?? null,
         visualMatches: Array.isArray(it.photos_visual_matches) ? it.photos_visual_matches : [],
+        visualQuality: it.visual_quality ?? null,
         width: Number(it.width || 0),
         height: Number(it.height || 0),
         size: Number(it.size || 0),
+        durationS: Number(it.duration_s || 0),
         latestTs: it.sent_ts ?? it.ts ?? 0,
       };
     });
@@ -7056,14 +7185,20 @@
     gridEl.innerHTML = state.personMediaItems.map((it, idx) => {
       const isVid = isVideoMediaItem(it);
       const url = isVid ? mediaUrlFor(it.sha256, "thumb=1") : mediaUrlFor(it.sha256);
+      const isQueued = it.photos_triage === "queued";
+      const isIgnored = it.photos_triage === "ignored";
       const playBadge = isVid
-        ? `<span class="info-play-badge people-video-badge">${Number(it.msg_type) === 11 ? "GIF" : "▶ Video"}</span>`
+        ? `<span class="info-play-badge people-video-badge">${Number(it.msg_type) === 11 ? "GIF" : escapeHtml(fmtVideoDuration(it.duration_s))}</span>`
         : "";
       const photosBadge = renderPhotosStatusBadge(
         it.photos_saved_libraries,
         it.photos_triage,
         it.photos_visual_matches,
+        { visualQuality: it.visual_quality },
       );
+      const actionBtn = isIgnored
+        ? `<button type="button" class="media-card-ignore-btn is-restore" data-people-ignore="${idx}" title="Restore from Ignored">↺</button>`
+        : `<button type="button" class="media-card-ignore-btn" data-people-ignore="${idx}" title="Ignore">✕</button>`;
       const chatName = it.chat_name || it.chat_jid || "";
       const dateStr = fmtDate(it.sent_ts ?? it.ts);
       const aiAttr = aiTargetAttr(
@@ -7074,9 +7209,15 @@
         }),
       );
       return `
-        <div class="people-media-card" data-person-lb-idx="${idx}" ${aiAttr}>
+        <div class="people-media-card${isQueued ? " is-queued" : ""}${isIgnored ? " is-ignored" : ""}" data-person-lb-idx="${idx}" ${aiAttr}>
           <div class="people-media-thumb-wrap">
-            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">${photosBadge}${playBadge}
+            <label class="media-card-check-wrap" title="Mark to save to Apple Photos">
+              <input type="checkbox" class="media-card-check" data-people-check="${idx}" ${isQueued ? "checked" : ""}>
+            </label>
+            ${actionBtn}
+            <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">
+            <div class="media-card-bottom-left">${photosBadge}</div>
+            ${playBadge}
           </div>
           <div class="people-media-meta">
             <span class="people-media-chat" title="${escapeHtml(chatName)}">${escapeHtml(chatName)}</span>
@@ -7086,6 +7227,29 @@
       `;
     }).join("");
 
+    gridEl.querySelectorAll(".media-card-check-wrap").forEach((lbl) => {
+      lbl.addEventListener("click", (ev) => ev.stopPropagation());
+    });
+    gridEl.querySelectorAll("[data-people-check]").forEach((cb) => {
+      cb.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const idx = Number(cb.dataset.peopleCheck);
+        const it = state.personMediaItems[idx];
+        if (!it?.sha256) return;
+        const ok = await triageMediaItem(it.sha256, cb.checked ? "queued" : "clear");
+        if (!ok) cb.checked = !cb.checked;
+      });
+    });
+    gridEl.querySelectorAll("[data-people-ignore]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const idx = Number(btn.dataset.peopleIgnore);
+        const it = state.personMediaItems[idx];
+        if (!it?.sha256) return;
+        const nextState = btn.classList.contains("is-restore") ? "clear" : "ignored";
+        triageMediaItem(it.sha256, nextState);
+      });
+    });
     gridEl.querySelectorAll("[data-person-lb-idx]").forEach((card) => {
       card.addEventListener("click", () => {
         const idx = Number(card.dataset.personLbIdx);
@@ -7223,6 +7387,11 @@
     loadPersonMedia([], false);
   });
   $("#people-refresh-btn").addEventListener("click", () => loadPeopleView(state.activePersonUuids));
+  $("#people-active-star-btn").addEventListener("click", () => {
+    if (state.activePersonUuids.length === 1) {
+      togglePersonPriority(state.activePersonUuids[0]);
+    }
+  });
   $("#people-load-more-btn").addEventListener("click", () => {
     if (state.activePersonUuids.length) loadPersonMedia(state.activePersonUuids, true);
   });
@@ -7243,6 +7412,34 @@
     const d = Number(distance);
     if (!Number.isFinite(d)) return null;
     return Math.max(0, Math.min(100, Math.round((1 - d) * 100)));
+  }
+
+  function formatVisualQualityMeta(vq) {
+    const tier = String(vq?.tier || "same").toLowerCase();
+    const ratio = Number(vq?.ratio || 0);
+    const ratioStr = Number.isFinite(ratio) && ratio >= 1.2 ? ` ${ratio.toFixed(1)}×` : "";
+    if (tier === "vault_better") {
+      return {
+        tier: "vault_better",
+        label: `↑ Vault Better${ratioStr}`,
+        cls: "photos-badge-likely-vault-better",
+        desc: ratioStr ? `Vault copy is higher quality (${ratio.toFixed(1)}×)` : "Vault copy is higher quality",
+      };
+    }
+    if (tier === "photos_better") {
+      return {
+        tier: "photos_better",
+        label: "↓ Photos Better",
+        cls: "photos-badge-likely-photos-better",
+        desc: ratioStr ? `Apple Photos copy is higher quality (${ratio.toFixed(1)}×)` : "Apple Photos copy is higher quality",
+      };
+    }
+    return {
+      tier: "same",
+      label: "≈ Similar",
+      cls: "photos-badge-likely",
+      desc: "Similar quality in Apple Photos",
+    };
   }
 
   function renderPhotosStatusBadge(savedLibraries, triage, visualMatches = [], opts = {}) {
@@ -7279,13 +7476,12 @@
       const top = vMatches[0] || {};
       const label = top.library_label || top.library_id || "Photos";
       const pct = formatMatchSimilarityPct(top.distance);
-      const text = vMatches.length === 1
-        ? `≈ Likely · ${label}`
-        : `≈ Likely · ${vMatches.length} libs`;
+      const vq = opts?.visualQuality || top.quality || null;
+      const qMeta = formatVisualQualityMeta(vq);
       const title = pct !== null
-        ? `Likely already in ${label} (~${pct}% similar)`
-        : `Likely already in ${label}`;
-      return `<span class="photos-status-badge photos-badge-likely" title="${escapeHtml(title)}">${escapeHtml(text)}</span>`;
+        ? `${qMeta.desc} in ${label} (~${pct}% similar)`
+        : `${qMeta.desc} in ${label}`;
+      return `<span class="photos-status-badge ${qMeta.cls}" title="${escapeHtml(title)}">${escapeHtml(qMeta.label)}</span>`;
     }
     if (opts && opts.showUnsaved) {
       return `<span class="photos-status-badge photos-badge-unsaved" title="Not yet saved in Apple Photos">Not Saved</span>`;
@@ -7297,6 +7493,7 @@
     const lbEl = $("#lightbox");
     const panel = $("#lightbox-visual-compare");
     const titleEl = $("#lightbox-vc-title");
+    const verdictEl = $("#lightbox-vc-verdict");
     const bodyEl = $("#lightbox-vc-body");
     const toggleBtn = $("#lightbox-vc-toggle-btn");
     const vaultSpecsEl = $("#lightbox-vc-vault-specs");
@@ -7313,6 +7510,10 @@
     if (!sha || (Array.isArray(savedLibs) && savedLibs.length > 0) || !Array.isArray(visualMatches) || !visualMatches.length) {
       panel.classList.add("hidden");
       lbEl.classList.remove("has-visual-compare");
+      if (verdictEl) {
+        verdictEl.textContent = "";
+        verdictEl.className = "photos-status-badge hidden";
+      }
       if (photosImg) {
         photosImg.onload = null;
         photosImg.onerror = null;
@@ -7331,13 +7532,22 @@
         ? `Likely already in Photos (${libLabel}) · ~${pct}% similar`
         : `Likely already in Photos (${libLabel})`;
     }
+    if (verdictEl) {
+      const vq = item?.visualQuality ?? item?.visual_quality ?? match.quality ?? null;
+      const qMeta = formatVisualQualityMeta(vq);
+      verdictEl.textContent = qMeta.label;
+      verdictEl.className = `photos-status-badge ${qMeta.cls}`;
+      verdictEl.title = qMeta.desc;
+    }
 
     if (vaultSpecsEl) {
       const vw = Number(item?.width || 0);
       const vh = Number(item?.height || 0);
+      const vDur = fmtDuration(item?.durationS ?? item?.duration_s);
       const vParts = [];
       if (vw > 0 && vh > 0) vParts.push(`${vw}×${vh}`);
       if (Number(item?.size || 0) > 0) vParts.push(fmtBytes(item.size));
+      if (vDur) vParts.push(vDur);
       const vTs = item?.latestTs ?? item?.latest_ts ?? item?.sent_ts ?? item?.ts;
       if (vTs) vParts.push(fmtDate(vTs));
       vaultSpecsEl.textContent = vParts.length ? vParts.join(" · ") : "Specs unavailable";
@@ -7346,9 +7556,11 @@
     if (photosSpecsEl) {
       const pw = Number(match.width || 0);
       const ph = Number(match.height || 0);
+      const pDur = fmtDuration(match.duration_s);
       const pParts = [];
       if (pw > 0 && ph > 0) pParts.push(`${pw}×${ph}`);
       if (Number(match.orig_size || 0) > 0) pParts.push(fmtBytes(match.orig_size));
+      if (pDur) pParts.push(pDur);
       if (match.created_ts) pParts.push(fmtDate(match.created_ts));
       photosSpecsEl.textContent = pParts.length ? pParts.join(" · ") : "Specs unavailable";
     }
@@ -7410,8 +7622,9 @@
     const savedLibs = item.savedLibraries ?? item.saved_libraries ?? item.photos_saved_libraries ?? [];
     const triage = item.triage ?? item.photos_triage ?? null;
     const visualMatches = item.visualMatches ?? item.visual_matches ?? item.photos_visual_matches ?? [];
+    const visualQuality = item.visualQuality ?? item.visual_quality ?? null;
 
-    badgeEl.innerHTML = renderPhotosStatusBadge(savedLibs, triage, visualMatches, { showUnsaved: true });
+    badgeEl.innerHTML = renderPhotosStatusBadge(savedLibs, triage, visualMatches, { showUnsaved: true, visualQuality });
     if (triage === "queued") {
       saveBtn.textContent = "Unmark";
       saveBtn.dataset.triageState = "clear";
@@ -7430,7 +7643,34 @@
     updateLightboxVisualCompare(sha, item);
   }
 
-  function applyLightboxTriageToViews(sha, newTriage) {
+  function updatePeopleCardElementInPlace(cardEl, it) {
+    if (!cardEl || !it) return;
+    const isQueued = it.photos_triage === "queued";
+    const isIgnored = it.photos_triage === "ignored";
+    cardEl.classList.toggle("is-queued", isQueued);
+    cardEl.classList.toggle("is-ignored", isIgnored);
+    const cb = cardEl.querySelector("[data-people-check]");
+    if (cb) cb.checked = isQueued;
+    const actBtn = cardEl.querySelector("[data-people-ignore]");
+    if (actBtn) {
+      actBtn.classList.toggle("is-restore", isIgnored);
+      actBtn.title = isIgnored ? "Restore from Ignored" : "Ignore";
+      actBtn.textContent = isIgnored ? "↺" : "✕";
+    }
+    const bottomLeft = cardEl.querySelector(".media-card-bottom-left");
+    if (bottomLeft) {
+      bottomLeft.querySelector(".photos-status-badge")?.remove();
+      const badgeHtml = renderPhotosStatusBadge(
+        it.photos_saved_libraries,
+        it.photos_triage,
+        it.photos_visual_matches,
+        { visualQuality: it.visual_quality },
+      );
+      if (badgeHtml) bottomLeft.insertAdjacentHTML("afterbegin", badgeHtml);
+    }
+  }
+
+  function syncTriageStateAcrossViews(sha, newTriage) {
     const normSha = String(sha || "").trim().toLowerCase();
     if (!normSha) return;
 
@@ -7441,41 +7681,68 @@
       }
     }
 
-    const peopleIdx = state.personMediaItems.findIndex(
-      (it) => String(it.sha256 || "").trim().toLowerCase() === normSha,
-    );
-    if (peopleIdx >= 0) {
-      state.personMediaItems[peopleIdx].photos_triage = newTriage;
+    state.personMediaItems.forEach((it, peopleIdx) => {
+      if (String(it.sha256 || "").trim().toLowerCase() !== normSha) return;
+      it.photos_triage = newTriage;
       const peopleCard = document.querySelector(
-        `#people-media-grid .people-media-card[data-person-lb-idx="${peopleIdx}"] .people-media-thumb-wrap`,
+        `#people-media-grid .people-media-card[data-person-lb-idx="${peopleIdx}"]`,
       );
-      if (peopleCard) {
-        peopleCard.querySelector(".photos-status-badge")?.remove();
-        const badgeHtml = renderPhotosStatusBadge(
-          state.personMediaItems[peopleIdx].photos_saved_libraries,
-          newTriage,
-          state.personMediaItems[peopleIdx].photos_visual_matches,
-        );
-        if (badgeHtml) peopleCard.insertAdjacentHTML("beforeend", badgeHtml);
-      }
-    }
+      updatePeopleCardElementInPlace(peopleCard, it);
+    });
 
-    const mediaIdx = state.mediaItems.findIndex(
-      (it) => String(it.sha256 || "").trim().toLowerCase() === normSha,
-    );
-    if (mediaIdx >= 0) {
-      const it = state.mediaItems[mediaIdx];
+    let touchedMedia = false;
+    state.mediaItems.forEach((it, mediaIdx) => {
+      if (String(it.sha256 || "").trim().toLowerCase() !== normSha) return;
+      touchedMedia = true;
       applyItemTriageLocal(it, newTriage);
+      const lb = state.mediaLightboxItems?.[mediaIdx];
+      if (lb) lb.triage = newTriage;
       const cardEl = document.querySelector(`#media-gallery-grid .media-card[data-media-idx="${mediaIdx}"]`);
       updateMediaCardElementInPlace(cardEl, it);
+    });
+    if (touchedMedia) {
       renderMediaGalleryCounts();
-      renderMediaBulkBar();
+    } else if (state.view !== "media") {
+      state.mediaLoaded = false;
+    }
+  }
+
+  async function refreshQueuedSummary() {
+    await loadPhotosSyncStatus({ schedulePoll: state.view === "media" });
+  }
+
+  async function triageMediaItem(sha, nextState) {
+    const normSha = String(sha || "").trim();
+    if (!normSha || !nextState) return false;
+    try {
+      await api("/api/media/triage" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ state: nextState, shas: [normSha] }),
+      });
+      const newTriage = nextState === "clear" ? null : nextState;
+      syncTriageStateAcrossViews(normSha, newTriage);
       if (state.view === "media") {
         refreshMediaGalleryInPlace();
       }
-    } else if (state.view === "media") {
+      await refreshQueuedSummary();
+      showToast(
+        nextState === "queued"
+          ? "Marked to save to Photos"
+          : (nextState === "ignored" ? "Moved to Ignored" : "Mark cleared"),
+      );
+      return true;
+    } catch (err) {
+      showToast(`Action failed: ${err.message}`);
+      return false;
+    }
+  }
+
+  function applyLightboxTriageToViews(sha, newTriage) {
+    syncTriageStateAcrossViews(sha, newTriage);
+    if (state.view === "media") {
       refreshMediaGalleryInPlace();
     }
+    refreshQueuedSummary();
   }
 
   async function handleLightboxTriageClick(nextState) {
@@ -7531,12 +7798,21 @@
     return `${Math.floor(diff / 86400)}d ago`;
   }
 
-  function fmtVideoDuration(durationS) {
+  function fmtDuration(durationS) {
     const sec = Math.max(0, Math.round(Number(durationS || 0)));
-    if (!sec) return "▶ Video";
-    const mins = Math.floor(sec / 60);
+    if (!sec) return "";
+    const hrs = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
     const rem = sec % 60;
-    return `▶ ${mins}:${String(rem).padStart(2, "0")}`;
+    if (hrs > 0) {
+      return `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+    }
+    return `${mins}:${String(rem).padStart(2, "0")}`;
+  }
+
+  function fmtVideoDuration(durationS) {
+    const d = fmtDuration(durationS);
+    return d ? `▶ ${d}` : "▶ Video";
   }
 
   function fmtMediaBulkBytes(bytes) {
@@ -7682,6 +7958,13 @@
 
   function applyPhotosSyncStatus(st) {
     state.photosSyncStatus = st;
+    if (st && st.queued_summary && typeof st.queued_summary === "object") {
+      state.queuedSummary = {
+        queued_count: Number(st.queued_summary.queued_count || 0),
+        queued_bytes: Number(st.queued_summary.queued_bytes || 0),
+        queued_likely: Number(st.queued_summary.queued_likely || 0),
+      };
+    }
     const pillsEl = $("#media-lib-pills");
     const summaryEl = $("#media-sync-summary");
     const syncBtn = $("#media-sync-btn");
@@ -7828,6 +8111,9 @@
     if ((syncFinished || saveFinished || saveProgressed || visualFinished || visualProgressed) && state.view === "media") {
       refreshMediaGalleryInPlace();
     }
+    if ((syncFinished || saveFinished || saveProgressed) && state.view === "people" && state.activePersonUuids.length) {
+      loadPersonMedia(state.activePersonUuids, false);
+    }
     if (saveFinished && saveJob.error && Number(saveJob.failed || 0) === 0) {
       setMediaBulkAlert("err", saveJob.error);
     }
@@ -7877,7 +8163,43 @@
       chatSel.innerHTML = `<option value="">All Chats</option>` + opts.join("");
       chatSel.value = (state.allChats || []).some((c) => c.chat_jid === prev) ? prev : "";
       state.mediaChatJid = chatSel.value;
+      updateChatFilterIgnoreBtn();
     }
+  }
+
+  function applyIgnoredChatsResponse(data) {
+    const ignored = Array.isArray(data?.ignored_chats) ? data.ignored_chats : [];
+    const suggestions = Array.isArray(data?.noise_suggestions) ? data.noise_suggestions : [];
+    state.ignoredChatsData = { ignored_chats: ignored, noise_suggestions: suggestions };
+    state.ignoredChatJids = new Set(ignored.map((c) => c.chat_jid).filter(Boolean));
+    if (state.mediaCounts) {
+      state.mediaCounts.ignored_chats_count = ignored.length;
+    }
+    updateChatFilterIgnoreBtn();
+    renderMediaGalleryCounts();
+  }
+
+  async function loadIgnoredChatsState() {
+    try {
+      const data = await api("/api/media/ignored-chats" + vaultQueryParam("?"));
+      applyIgnoredChatsResponse(data);
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function updateChatFilterIgnoreBtn() {
+    const btn = $("#media-chat-ignore-btn");
+    if (!btn) return;
+    const jid = state.mediaChatJid || "";
+    if (!jid) {
+      btn.classList.add("hidden");
+      return;
+    }
+    const isIgnored = state.ignoredChatJids.has(jid);
+    btn.classList.remove("hidden");
+    btn.textContent = isIgnored ? "Un-ignore Chat" : "Ignore Chat";
   }
 
   function dateInputToUnixTs(val, endOfDay = false) {
@@ -7897,8 +8219,11 @@
       status: state.mediaStatus,
       media_type: state.mediaType,
       has_named_person: state.mediaHasNamedPerson,
-      sort: state.mediaSort,
+      sort: state.mediaSort || "priority",
     };
+    if (state.mediaStatus === "likely" && state.mediaLikelyQuality && state.mediaLikelyQuality !== "all") {
+      payload.quality = state.mediaLikelyQuality;
+    }
     if (state.mediaLibraryId) payload.library_id = state.mediaLibraryId;
     if (state.mediaPersonUuid) payload.person_uuid = state.mediaPersonUuid;
     if (state.mediaChatJid) payload.chat_jid = state.mediaChatJid;
@@ -7916,10 +8241,13 @@
       status: state.mediaStatus,
       media_type: state.mediaType,
       has_named_person: state.mediaHasNamedPerson ? "1" : "0",
-      sort: state.mediaSort,
+      sort: state.mediaSort || "priority",
       offset: String(offset),
       limit: String(limit),
     });
+    if (state.mediaStatus === "likely" && state.mediaLikelyQuality && state.mediaLikelyQuality !== "all") {
+      params.set("quality", state.mediaLikelyQuality);
+    }
     if (state.mediaLibraryId) params.set("library_id", state.mediaLibraryId);
     if (state.mediaPersonUuid) params.set("person_uuid", state.mediaPersonUuid);
     if (state.mediaChatJid) params.set("chat_jid", state.mediaChatJid);
@@ -7931,6 +8259,19 @@
     if (idsOnly) params.set("ids_only", "1");
     if (state.activeLocationId) params.set("vault", state.activeLocationId);
     return params.toString();
+  }
+
+  function countActiveMediaDrawerFilters() {
+    let n = 0;
+    if (state.mediaQ) n += 1;
+    if (state.mediaSort && state.mediaSort !== "priority") n += 1;
+    if (state.mediaType && state.mediaType !== "all") n += 1;
+    if (state.mediaHasNamedPerson) n += 1;
+    if (state.mediaLibraryId) n += 1;
+    if (state.mediaPersonUuid) n += 1;
+    if (state.mediaChatJid) n += 1;
+    if (state.mediaFromDate || state.mediaToDate) n += 1;
+    return n;
   }
 
   function renderMediaGalleryCounts() {
@@ -7964,49 +8305,126 @@
     $$("#media-status-pills .pill").forEach((pill) => {
       pill.classList.toggle("active", (pill.dataset.mediaStatus || "unsaved") === state.mediaStatus);
     });
+
+    // Likely quality sub-tabs bar
+    const qualityBar = $("#media-likely-quality-bar");
+    const isLikely = state.mediaStatus === "likely";
+    if (!isLikely && state.mediaLikelyQuality !== "all") {
+      state.mediaLikelyQuality = "all";
+    }
+    if (qualityBar) {
+      qualityBar.classList.toggle("hidden", !isLikely);
+      const vbEl = $("#media-quality-count-vault-better");
+      const sameEl = $("#media-quality-count-same");
+      const pbEl = $("#media-quality-count-photos-better");
+      const vbCnt = Number(c.likely_vault_better || 0);
+      const sameCnt = Number(c.likely_same || 0);
+      const pbCnt = Number(c.likely_photos_better || 0);
+      if (vbEl) vbEl.textContent = vbCnt.toLocaleString();
+      if (sameEl) sameEl.textContent = sameCnt.toLocaleString();
+      if (pbEl) pbEl.textContent = pbCnt.toLocaleString();
+      $$("#media-likely-quality-bar [data-media-quality]").forEach((btn) => {
+        btn.classList.toggle("active", (btn.dataset.mediaQuality || "all") === state.mediaLikelyQuality);
+      });
+      const ignPbBtn = $("#media-ignore-photos-better-btn");
+      if (ignPbBtn) {
+        ignPbBtn.classList.toggle("hidden", !isLikely || pbCnt <= 0);
+        ignPbBtn.textContent = `Ignore Photos Better (${pbCnt.toLocaleString()})`;
+      }
+    }
+
     $$("#media-type-pills [data-media-type]").forEach((btn) => {
       const isAct = (btn.dataset.mediaType || "all") === state.mediaType;
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-pressed", isAct ? "true" : "false");
     });
 
+    const prioCntEl = $("#media-priority-people-count");
+    if (prioCntEl) {
+      const prioCnt = c.priority_people_count != null
+        ? Number(c.priority_people_count || 0)
+        : (state.syncedPeople || []).filter((p) => p.is_priority).length;
+      prioCntEl.textContent = prioCnt.toLocaleString();
+    }
+    const ignChatsCntEl = $("#media-ignored-chats-count");
+    if (ignChatsCntEl) {
+      const ignCnt = c.ignored_chats_count != null
+        ? Number(c.ignored_chats_count || 0)
+        : state.ignoredChatJids.size;
+      ignChatsCntEl.textContent = ignCnt.toLocaleString();
+    }
+
+    const activeFilters = countActiveMediaDrawerFilters();
+    const toggleBtn = $("#media-filters-toggle-btn");
+    const badgeEl = $("#media-filters-badge");
+    if (toggleBtn) toggleBtn.classList.toggle("has-active-filters", activeFilters > 0);
+    if (badgeEl) {
+      badgeEl.classList.toggle("hidden", activeFilters === 0);
+      badgeEl.textContent = String(activeFilters);
+    }
+
     const total = Number(state.mediaTotal || 0);
     const markBtn = $("#media-mark-filtered-btn");
     const ignBtn = $("#media-ignore-filtered-btn");
     if (markBtn) {
-      markBtn.textContent = `Mark all ${total.toLocaleString()} filtered`;
+      markBtn.textContent = total > 0 ? `Mark Filtered (${total.toLocaleString()})` : "Mark Filtered";
       markBtn.disabled = total === 0;
     }
     if (ignBtn) {
-      ignBtn.textContent = `Ignore all ${total.toLocaleString()} filtered`;
+      ignBtn.textContent = total > 0 ? `Ignore Filtered (${total.toLocaleString()})` : "Ignore Filtered";
       ignBtn.disabled = total === 0;
     }
 
     const metaEl = $("#media-results-meta");
     if (metaEl) {
+      const hiddenIgn = Number(c.hidden_by_ignored_chats || 0);
+      const hiddenNote = hiddenIgn > 0 ? ` · ${hiddenIgn.toLocaleString()} hidden from ignored chats` : "";
       metaEl.textContent = total
-        ? `Showing ${state.mediaItems.length.toLocaleString()} of ${total.toLocaleString()} items`
-        : "0 items match current filters";
+        ? `Showing ${state.mediaItems.length.toLocaleString()} of ${total.toLocaleString()} items${hiddenNote}`
+        : `0 items match current filters${hiddenNote}`;
     }
   }
 
   function renderMediaBulkBar() {
     const bar = $("#media-bulk-bar");
     if (!bar) return;
-    const c = state.mediaCounts || {};
-    const queued = Number(c.queued || 0);
-    const queuedBytes = Number(c.queued_bytes || 0);
+    const showView = state.view === "media" || state.view === "people";
+    const qs = state.queuedSummary || {};
+    const queued = Number(qs.queued_count || 0);
+    const queuedBytes = Number(qs.queued_bytes || 0);
+    const queuedLikely = Number(qs.queued_likely || 0);
     const saveJob = state.photosSyncStatus?.save_job || {};
     const running = Boolean(saveJob.running);
     const failed = Number(saveJob.failed || 0);
     const hasAlert = Boolean(state.mediaBulkAlert);
 
-    const visible = queued > 0 || running || failed > 0 || hasAlert;
-    bar.classList.toggle("hidden", !visible);
+    if (queued === 0 || queuedLikely === 0 || running) {
+      state.mediaBulkLikelyWarnOpen = false;
+    }
+    const showWarn = Boolean(state.mediaBulkLikelyWarnOpen) && queued > 0 && queuedLikely > 0 && !running;
+    const showProgress = running || failed > 0;
+    const visible = showView && (queued > 0 || running || showWarn || hasAlert || showProgress);
 
-    const summaryEl = $("#media-bulk-summary");
-    if (summaryEl) {
-      summaryEl.textContent = `${queued.toLocaleString()} marked to save · ${fmtMediaBulkBytes(queuedBytes)}`;
+    if (!visible) {
+      state.mediaBulkSheetOpen = false;
+    }
+    bar.classList.toggle("hidden", !visible);
+    $("#view-media")?.classList.toggle("has-save-dock", visible && state.view === "media");
+    $("#view-people")?.classList.toggle("has-save-dock", visible && state.view === "people");
+
+    const expandBtn = $("#media-bulk-expand-btn");
+    const moreBtn = $("#media-bulk-more-btn");
+    const sheetEl = $("#media-bulk-sheet");
+    if (expandBtn) {
+      const arrow = state.mediaBulkSheetOpen ? "▾" : "▴";
+      expandBtn.textContent = `✓ ${queued.toLocaleString()} · ${fmtMediaBulkBytes(queuedBytes)} ${arrow}`;
+      expandBtn.setAttribute("aria-expanded", state.mediaBulkSheetOpen ? "true" : "false");
+    }
+    if (moreBtn) {
+      moreBtn.setAttribute("aria-expanded", state.mediaBulkSheetOpen ? "true" : "false");
+    }
+    if (sheetEl) {
+      sheetEl.classList.toggle("hidden", !state.mediaBulkSheetOpen || !visible);
     }
 
     const libSel = $("#media-bulk-library");
@@ -8014,9 +8432,13 @@
     const saveBtn = $("#media-bulk-save-btn");
     const exportBtn = $("#media-bulk-export-btn");
     const clearBtn = $("#media-bulk-clear-btn");
+    const viewQueuedBtn = $("#media-bulk-view-queued-btn");
 
     if (saveBtn) {
-      saveBtn.textContent = `Save to Photos (${queued.toLocaleString()})`;
+      const fullSpan = saveBtn.querySelector(".dock-save-label-full");
+      const compactSpan = saveBtn.querySelector(".dock-save-label-compact");
+      if (fullSpan) fullSpan.textContent = "Save to Photos";
+      if (compactSpan) compactSpan.textContent = `Save (${queued.toLocaleString()})`;
       saveBtn.disabled = queued === 0 || running || !hasLib;
     }
     if (exportBtn) {
@@ -8026,15 +8448,13 @@
     if (clearBtn) {
       clearBtn.disabled = queued === 0 || running;
     }
+    if (viewQueuedBtn) {
+      viewQueuedBtn.disabled = queued === 0;
+    }
 
     const warnEl = $("#media-bulk-likely-warn");
     const warnTextEl = $("#media-bulk-likely-warn-text");
-    const queuedLikely = Number(c.queued_likely || 0);
-    if (queued === 0 || queuedLikely === 0 || running) {
-      state.mediaBulkLikelyWarnOpen = false;
-    }
     if (warnEl) {
-      const showWarn = Boolean(state.mediaBulkLikelyWarnOpen) && queued > 0 && queuedLikely > 0 && !running;
       warnEl.classList.toggle("hidden", !showWarn);
       if (showWarn && warnTextEl) {
         warnTextEl.textContent = `${queuedLikely.toLocaleString()} of ${queued.toLocaleString()} queued items look similar to existing Photos originals (e.g. AirDrop/camera full-res).`;
@@ -8049,7 +8469,6 @@
     const errToggle = $("#media-save-errors-toggle");
     const errList = $("#media-save-errors-list");
 
-    const showProgress = running || failed > 0;
     if (progWrap) progWrap.classList.toggle("hidden", !showProgress);
 
     if (showProgress) {
@@ -8146,7 +8565,7 @@
     const bottomLeft = cardEl.querySelector(".media-card-bottom-left");
     if (bottomLeft) {
       bottomLeft.querySelector(".photos-status-badge")?.remove();
-      const badgeHtml = renderPhotosStatusBadge(it.saved_libraries, it.triage, it.visual_matches);
+      const badgeHtml = renderPhotosStatusBadge(it.saved_libraries, it.triage, it.visual_matches, { visualQuality: it.visual_quality });
       if (badgeHtml) bottomLeft.insertAdjacentHTML("afterbegin", badgeHtml);
     }
   }
@@ -8194,7 +8613,7 @@
       updateMediaCardElementInPlace(cardEl, item);
     }
     renderMediaGalleryCounts();
-    renderMediaBulkBar();
+    refreshQueuedSummary();
   }
 
   async function triageSingleMediaCard(idx, nextState) {
@@ -8231,13 +8650,13 @@
         const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
         renderMediaGalleryGrid();
         renderMediaGalleryCounts();
-        renderMediaBulkBar();
+        refreshQueuedSummary();
         if (scrollEl) scrollEl.scrollTop = prevScroll;
       }, 150);
     } else {
       updateMediaCardElementInPlace(cardEl, item);
       renderMediaGalleryCounts();
-      renderMediaBulkBar();
+      refreshQueuedSummary();
     }
   }
 
@@ -8273,9 +8692,11 @@
         savedLibraries: Array.isArray(it.saved_libraries) ? it.saved_libraries : [],
         triage: it.triage ?? null,
         visualMatches: Array.isArray(it.visual_matches) ? it.visual_matches : [],
+        visualQuality: it.visual_quality ?? null,
         width: Number(it.width || 0),
         height: Number(it.height || 0),
         size: Number(it.size || 0),
+        durationS: Number(it.duration_s || 0),
         latestTs: it.latest_ts ?? 0,
       };
     });
@@ -8286,7 +8707,12 @@
       const thumbUrl = mediaUrlFor(it.sha256, "thumb=1");
       const isQueued = it.triage === "queued";
       const isIgnored = it.status === "ignored" || it.triage === "ignored";
-      const photosBadge = renderPhotosStatusBadge(it.saved_libraries, it.triage, it.visual_matches);
+      const photosBadge = renderPhotosStatusBadge(
+        it.saved_libraries,
+        it.triage,
+        it.visual_matches,
+        { visualQuality: it.visual_quality },
+      );
       const named = Array.isArray(it.named_people) ? it.named_people : [];
       const faceCount = Number(it.face_count || 0);
       let facePill = "";
@@ -8393,6 +8819,7 @@
     if (data?.counts && typeof data.counts === "object") {
       state.mediaCounts = data.counts;
     }
+    state.mediaLoaded = true;
 
     renderMediaGalleryCounts();
     renderMediaGalleryGrid();
@@ -8409,8 +8836,11 @@
 
   async function loadMediaView() {
     updateMediaAddLibModeUi();
-    await loadPhotosSyncStatus({ schedulePoll: true });
-    await loadMediaFilterOptions();
+    await Promise.all([
+      loadPhotosSyncStatus({ schedulePoll: true }),
+      loadMediaFilterOptions(),
+      loadIgnoredChatsState(),
+    ]);
     await loadMediaGallery({ append: false });
   }
 
@@ -8605,10 +9035,57 @@
       const next = pill.dataset.mediaStatus || "unsaved";
       if (state.mediaStatus === next) return;
       state.mediaStatus = next;
+      if (next !== "likely") {
+        state.mediaLikelyQuality = "all";
+      }
       state.mediaLastToggledSha = null;
       populateMediaLibrarySelects(state.photosSyncStatus?.libraries || []);
       loadMediaGallery();
     });
+  });
+
+  $$("#media-likely-quality-bar [data-media-quality]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.mediaQuality || "all";
+      if (state.mediaLikelyQuality === next) return;
+      state.mediaLikelyQuality = next;
+      state.mediaLastToggledSha = null;
+      loadMediaGallery();
+    });
+  });
+
+  $("#media-ignore-photos-better-btn").addEventListener("click", async () => {
+    const count = Number(state.mediaCounts?.likely_photos_better || 0);
+    if (!count) return;
+    if (!window.confirm(`Ignore all ${count.toLocaleString()} item(s) where Apple Photos already has a higher-quality copy?`)) {
+      return;
+    }
+    try {
+      const res = await api("/api/media/triage" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({
+          state: "ignored",
+          filter: {
+            ...buildMediaFilterPayload(),
+            status: "likely",
+            quality: "photos_better",
+          },
+        }),
+      });
+      await loadMediaGallery({ preserveScroll: true });
+      await refreshQueuedSummary();
+      showToast(`Ignored ${Number(res.updated ?? count).toLocaleString()} item(s)`);
+    } catch (err) {
+      showToast(`Failed to ignore: ${err.message}`);
+    }
+  });
+
+  $("#media-filters-toggle-btn").addEventListener("click", () => {
+    state.mediaFiltersDrawerOpen = !state.mediaFiltersDrawerOpen;
+    const drawer = $("#media-filters-drawer");
+    const btn = $("#media-filters-toggle-btn");
+    if (drawer) drawer.classList.toggle("is-open", state.mediaFiltersDrawerOpen);
+    if (btn) btn.setAttribute("aria-expanded", state.mediaFiltersDrawerOpen ? "true" : "false");
   });
 
   $$("#media-type-pills [data-media-type]").forEach((btn) => {
@@ -8635,10 +9112,27 @@
   });
   $("#media-chat-filter").addEventListener("change", (ev) => {
     state.mediaChatJid = ev.target.value || "";
+    updateChatFilterIgnoreBtn();
     loadMediaGallery();
   });
+  $("#media-chat-ignore-btn").addEventListener("click", async () => {
+    const jid = state.mediaChatJid || "";
+    if (!jid) return;
+    const wantIgnored = !state.ignoredChatJids.has(jid);
+    try {
+      const res = await api("/api/media/ignored-chats" + vaultQueryParam("?"), {
+        method: "POST",
+        body: JSON.stringify({ chat_jids: [jid], ignored: wantIgnored }),
+      });
+      applyIgnoredChatsResponse(res);
+      await loadMediaGallery({ preserveScroll: true });
+      showToast(wantIgnored ? "Chat ignored in Media Gallery" : "Chat un-ignored");
+    } catch (err) {
+      showToast(`Failed: ${err.message}`);
+    }
+  });
   $("#media-sort").addEventListener("change", (ev) => {
-    state.mediaSort = ev.target.value || "most_faces";
+    state.mediaSort = ev.target.value || "priority";
     loadMediaGallery();
   });
   $("#media-search").addEventListener("input", (ev) => {
@@ -8656,11 +9150,188 @@
   });
   $("#media-load-more-btn").addEventListener("click", () => loadMediaGallery({ append: true }));
 
+  // Priority People Modal
+  function renderPriorityPeopleModal() {
+    const listEl = $("#priority-people-list");
+    if (!listEl) return;
+    const people = state.syncedPeople || [];
+    if (!people.length) {
+      listEl.innerHTML = `<div class="muted small">No synced people yet. Sync people in AI → People — Apple Photos Sync.</div>`;
+      return;
+    }
+    listEl.innerHTML = people.map((p) => {
+      const isPrio = Boolean(p.is_priority);
+      const cnt = Number(p.matched_photo_count || 0);
+      return `
+        <div class="media-modal-row">
+          <div class="media-modal-row-info">
+            <span class="media-modal-row-title">${escapeHtml(p.display_name)}</span>
+            <span class="muted small">${cnt.toLocaleString()} matched item${cnt === 1 ? "" : "s"}</span>
+          </div>
+          <button type="button" class="people-star-btn${isPrio ? " is-priority" : ""}" data-modal-person-star="${escapeHtml(p.person_uuid)}" aria-pressed="${isPrio ? "true" : "false"}" title="${isPrio ? "Remove ★ priority" : "Mark as ★ priority person"}">★</button>
+        </div>
+      `;
+    }).join("");
+    listEl.querySelectorAll("[data-modal-person-star]").forEach((btn) => {
+      btn.addEventListener("click", () => togglePersonPriority(btn.dataset.modalPersonStar));
+    });
+  }
+
+  async function openPriorityPeopleModal() {
+    const modal = $("#priority-people-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    const listEl = $("#priority-people-list");
+    if (listEl) listEl.innerHTML = loadingMarkup("Loading people…");
+    try {
+      const data = await api("/api/people" + vaultQueryParam("?"));
+      if (Array.isArray(data?.people)) {
+        state.syncedPeople = sortSyncedPeoplePriorityFirst(data.people);
+      }
+    } catch (_) {}
+    renderPriorityPeopleModal();
+  }
+
+  $("#media-priority-people-btn").addEventListener("click", openPriorityPeopleModal);
+  $("#priority-people-close").addEventListener("click", () => $("#priority-people-modal").classList.add("hidden"));
+  $("#priority-people-modal").addEventListener("click", (ev) => {
+    if (ev.target.id === "priority-people-modal") $("#priority-people-modal").classList.add("hidden");
+  });
+
+  // Ignored Chats Modal
+  async function updateIgnoredChats(chatJids, ignored) {
+    const res = await api("/api/media/ignored-chats" + vaultQueryParam("?"), {
+      method: "POST",
+      body: JSON.stringify({ chat_jids: chatJids, ignored: Boolean(ignored) }),
+    });
+    applyIgnoredChatsResponse(res);
+    renderIgnoredChatsModal();
+    if (state.view === "media") {
+      await loadMediaGallery({ preserveScroll: true });
+    } else {
+      state.mediaLoaded = false;
+    }
+  }
+
+  function renderIgnoredChatsModal() {
+    const ignored = state.ignoredChatsData?.ignored_chats || [];
+    const suggestions = state.ignoredChatsData?.noise_suggestions || [];
+    const addSel = $("#ignored-chat-add-select");
+    if (addSel) {
+      const prev = addSel.value;
+      const available = (state.allChats || []).filter((c) => !state.ignoredChatJids.has(c.chat_jid));
+      addSel.innerHTML = `<option value="">Choose a chat to ignore…</option>` +
+        available.map((c) => `<option value="${escapeHtml(c.chat_jid)}">${escapeHtml(c.display_name || c.chat_jid)}</option>`).join("");
+      if (available.some((c) => c.chat_jid === prev)) addSel.value = prev;
+    }
+
+    const sugWrap = $("#ignored-chats-suggestions-wrap");
+    const sugList = $("#ignored-chats-suggestions-list");
+    if (sugWrap && sugList) {
+      sugWrap.classList.toggle("hidden", !suggestions.length);
+      sugList.innerHTML = suggestions.map((s) => {
+        const metaParts = [];
+        if (s.category) metaParts.push(s.category);
+        if (s.media_count != null) metaParts.push(`${Number(s.media_count).toLocaleString()} media`);
+        if (s.summary) metaParts.push(s.summary);
+        return `
+          <div class="media-modal-row">
+            <div class="media-modal-row-info">
+              <span class="media-modal-row-title">${escapeHtml(s.display_name || s.chat_jid)}</span>
+              <span class="muted small">${escapeHtml(metaParts.join(" · "))}</span>
+            </div>
+            <button type="button" class="btn btn-xs btn-ghost" data-ignore-chat-jid="${escapeHtml(s.chat_jid)}">Ignore</button>
+          </div>
+        `;
+      }).join("");
+      sugList.querySelectorAll("[data-ignore-chat-jid]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            await updateIgnoredChats([btn.dataset.ignoreChatJid], true);
+          } catch (err) {
+            showToast(`Failed: ${err.message}`);
+            btn.disabled = false;
+          }
+        });
+      });
+    }
+
+    const listEl = $("#ignored-chats-list");
+    if (listEl) {
+      if (!ignored.length) {
+        listEl.innerHTML = `<div class="muted small">No ignored chats yet.</div>`;
+      } else {
+        listEl.innerHTML = ignored.map((c) => {
+          const cntText = `${Number(c.media_count || 0).toLocaleString()} media`;
+          return `
+            <div class="media-modal-row">
+              <div class="media-modal-row-info">
+                <span class="media-modal-row-title">${escapeHtml(c.display_name || c.chat_jid)}</span>
+                <span class="muted small">${escapeHtml(cntText)}</span>
+              </div>
+              <button type="button" class="btn btn-xs btn-ghost" data-unignore-chat-jid="${escapeHtml(c.chat_jid)}">Un-ignore</button>
+            </div>
+          `;
+        }).join("");
+        listEl.querySelectorAll("[data-unignore-chat-jid]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+              await updateIgnoredChats([btn.dataset.unignoreChatJid], false);
+            } catch (err) {
+              showToast(`Failed: ${err.message}`);
+              btn.disabled = false;
+            }
+          });
+        });
+      }
+    }
+  }
+
+  async function openIgnoredChatsModal() {
+    const modal = $("#ignored-chats-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    const listEl = $("#ignored-chats-list");
+    if (listEl) listEl.innerHTML = loadingMarkup("Loading ignored chats…");
+    await Promise.all([loadIgnoredChatsState(), loadMediaFilterOptions()]);
+    renderIgnoredChatsModal();
+  }
+
+  $("#media-ignored-chats-btn").addEventListener("click", openIgnoredChatsModal);
+  $("#ignored-chats-close").addEventListener("click", () => $("#ignored-chats-modal").classList.add("hidden"));
+  $("#ignored-chats-modal").addEventListener("click", (ev) => {
+    if (ev.target.id === "ignored-chats-modal") $("#ignored-chats-modal").classList.add("hidden");
+  });
+  $("#ignored-chat-add-btn").addEventListener("click", async () => {
+    const jid = ($("#ignored-chat-add-select")?.value || "").trim();
+    if (!jid) return;
+    try {
+      await updateIgnoredChats([jid], true);
+      showToast("Chat added to Ignored Chats");
+    } catch (err) {
+      showToast(`Failed: ${err.message}`);
+    }
+  });
+  $("#ignored-chats-ignore-all-btn").addEventListener("click", async () => {
+    const jids = (state.ignoredChatsData?.noise_suggestions || []).map((s) => s.chat_jid).filter(Boolean);
+    if (!jids.length) return;
+    try {
+      await updateIgnoredChats(jids, true);
+      showToast(`Ignored ${jids.length} suggested chat(s)`);
+    } catch (err) {
+      showToast(`Failed: ${err.message}`);
+    }
+  });
+
   async function triageFilteredMedia(targetState) {
     const total = Number(state.mediaTotal || 0);
     if (!total) return;
-    if (targetState === "ignored" && total > 20) {
-      if (!window.confirm(`Ignore all ${total.toLocaleString()} filtered media items?`)) return;
+    if (total > 20) {
+      const verb = targetState === "queued" ? "Mark" : "Ignore";
+      const suffix = targetState === "queued" ? " to save to Photos" : "";
+      if (!window.confirm(`${verb} all ${total.toLocaleString()} filtered media items${suffix}?`)) return;
     }
     try {
       const res = await api("/api/media/triage" + vaultQueryParam("?"), {
@@ -8668,6 +9339,7 @@
         body: JSON.stringify({ state: targetState, filter: buildMediaFilterPayload() }),
       });
       await loadMediaGallery({ preserveScroll: true });
+      await refreshQueuedSummary();
       showToast(
         targetState === "queued"
           ? `Marked ${Number(res.updated ?? total).toLocaleString()} items to save`
@@ -8681,7 +9353,44 @@
   $("#media-mark-filtered-btn").addEventListener("click", () => triageFilteredMedia("queued"));
   $("#media-ignore-filtered-btn").addEventListener("click", () => triageFilteredMedia("ignored"));
 
-  // Bulk Save Bar Actions
+  // Bulk Save Dock Actions
+  function toggleBulkSheet(forceOpen = null) {
+    const next = forceOpen === null ? !state.mediaBulkSheetOpen : Boolean(forceOpen);
+    if (state.mediaBulkSheetOpen === next) return;
+    state.mediaBulkSheetOpen = next;
+    renderMediaBulkBar();
+  }
+
+  $("#media-bulk-expand-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleBulkSheet();
+  });
+  $("#media-bulk-more-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleBulkSheet();
+  });
+  $("#media-bulk-alert").addEventListener("click", () => {
+    setMediaBulkAlert("", "");
+    renderMediaBulkBar();
+  });
+  document.addEventListener("click", (ev) => {
+    if (!state.mediaBulkSheetOpen) return;
+    if (!ev.target.closest("#media-bulk-bar")) {
+      toggleBulkSheet(false);
+    }
+  });
+  $("#media-bulk-view-queued-btn").addEventListener("click", () => {
+    toggleBulkSheet(false);
+    state.mediaStatus = "queued";
+    state.mediaLikelyQuality = "all";
+    state.mediaLastToggledSha = null;
+    if (state.view === "media") {
+      loadMediaGallery();
+    } else {
+      switchView("media");
+    }
+  });
+
   $("#media-bulk-album").addEventListener("input", (ev) => {
     ev.target.dataset.dirty = "1";
   });
@@ -8695,11 +9404,12 @@
       : (bulkAlbumEl ? bulkAlbumEl.value.trim() : null);
     if (!library_id) {
       setMediaBulkAlert("warn", "Select a target Apple Photos library first.");
+      toggleBulkSheet(true);
       return;
     }
     if (!overrideShas && skipLikely === null) {
-      const queued = Number(state.mediaCounts?.queued || 0);
-      const queuedLikely = Number(state.mediaCounts?.queued_likely || 0);
+      const queued = Number(state.queuedSummary?.queued_count || 0);
+      const queuedLikely = Number(state.queuedSummary?.queued_likely || 0);
       if (queued > 0 && queuedLikely > 0) {
         state.mediaBulkLikelyWarnOpen = true;
         renderMediaBulkBar();
@@ -8707,6 +9417,7 @@
       }
     }
     state.mediaBulkLikelyWarnOpen = false;
+    state.mediaBulkSheetOpen = false;
     setMediaBulkAlert("", "");
     const payload = { library_id, skip_likely: Boolean(skipLikely) };
     if (album !== null && album !== undefined) payload.album = album;
@@ -8781,14 +9492,28 @@
         body: JSON.stringify({
           state: "clear",
           filter: {
-            bucket: state.mediaBucket,
+            bucket: "all",
             status: "queued",
-            ...(state.mediaLibraryId ? { library_id: state.mediaLibraryId } : {}),
           },
         }),
       });
       setMediaBulkAlert("", "");
-      await loadMediaGallery({ preserveScroll: true });
+      state.mediaBulkSheetOpen = false;
+      state.personMediaItems.forEach((it, idx) => {
+        if (it.photos_triage === "queued") {
+          it.photos_triage = null;
+          updatePeopleCardElementInPlace(
+            document.querySelector(`#people-media-grid .people-media-card[data-person-lb-idx="${idx}"]`),
+            it,
+          );
+        }
+      });
+      if (state.view === "media") {
+        await loadMediaGallery({ preserveScroll: true });
+      } else {
+        state.mediaLoaded = false;
+      }
+      await refreshQueuedSummary();
       showToast("Cleared queued marks");
     } catch (err) {
       showToast(`Clear failed: ${err.message}`);

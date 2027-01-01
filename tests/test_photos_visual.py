@@ -35,9 +35,12 @@ from wa_vault.photos_sync import (
     sync_library,
 )
 from wa_vault.photos_visual import (
+    GALLERY_LIKELY_QUALITIES,
+    VISUAL_QUALITY_TIERS,
     aspect_ratio_ok,
     color_sig_mae,
     color_sig_std,
+    compare_visual_quality,
     duration_ok,
     fingerprint_from_bmp,
     fingerprint_local_media,
@@ -45,6 +48,7 @@ from wa_vault.photos_visual import (
     match_visual_candidates,
     parse_bmp_rgb,
     score_visual_pair,
+    summarize_item_visual_quality,
 )
 from wa_vault.schema import connect_vault, init_vault_db
 from wa_vault.server import create_server
@@ -962,6 +966,170 @@ class VisualScanAndGalleryIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(cancel_res["ok"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
+
+
+class VisualQualityTests(unittest.TestCase):
+    def test_compare_visual_quality_and_summarize_best_match(self) -> None:
+        self.assertEqual(VISUAL_QUALITY_TIERS, ("vault_better", "same", "photos_better"))
+        self.assertEqual(GALLERY_LIKELY_QUALITIES, ("all", "vault_better", "same", "photos_better"))
+
+        # Pixel area primary (>= 1.15x).
+        q_vb = compare_visual_quality(1600, 1200, 100_000, 800, 600, 500_000)
+        self.assertEqual(q_vb, {"tier": "vault_better", "metric": "pixels", "ratio": 4.0})
+
+        q_pb = compare_visual_quality(800, 600, 500_000, 1600, 1200, 100_000)
+        self.assertEqual(q_pb, {"tier": "photos_better", "metric": "pixels", "ratio": 4.0})
+
+        # Within +/-15% pixels: tie-break on file size (>= 1.20x).
+        q_sz_vb = compare_visual_quality(1000, 1000, 300_000, 1000, 1000, 200_000)
+        self.assertEqual(q_sz_vb, {"tier": "vault_better", "metric": "size", "ratio": 1.5})
+
+        q_sz_pb = compare_visual_quality(1050, 1000, 100_000, 1000, 1000, 150_000)
+        self.assertEqual(q_sz_pb, {"tier": "photos_better", "metric": "size", "ratio": 1.5})
+
+        # Within both tolerances -> same (metric pixels).
+        q_same_px = compare_visual_quality(1050, 1000, 105_000, 1000, 1000, 100_000)
+        self.assertEqual(q_same_px, {"tier": "same", "metric": "pixels", "ratio": 1.05})
+
+        # Missing pixels -> fallback to size.
+        self.assertEqual(
+            compare_visual_quality(0, 0, 240_000, 0, 0, 100_000),
+            {"tier": "vault_better", "metric": "size", "ratio": 2.4},
+        )
+        self.assertEqual(
+            compare_visual_quality(0, 0, 100_000, 0, 0, 110_000),
+            {"tier": "same", "metric": "size", "ratio": 1.1},
+        )
+
+        # Missing both pixels and sizes -> unknown.
+        self.assertEqual(
+            compare_visual_quality(0, 0, 0, 1000, 1000, 0),
+            {"tier": "same", "metric": "unknown", "ratio": None},
+        )
+
+        # summarize_item_visual_quality: empty -> None, multiple -> best Photos copy wins.
+        self.assertIsNone(summarize_item_visual_quality(1000, 1000, 200_000, []))
+        best_summary = summarize_item_visual_quality(
+            1000,
+            1000,
+            200_000,
+            [
+                {"width": 500, "height": 500, "orig_size": 50_000, "distance": 0.01},
+                {"width": 2000, "height": 2000, "orig_size": 400_000, "distance": 0.05},
+            ],
+        )
+        self.assertEqual(best_summary, {"tier": "photos_better", "metric": "pixels", "ratio": 4.0})
+
+    def test_likely_quality_counts_filtering_sorting_and_bulk_triage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / "vault"
+            init_vault_db(vdir)
+            init_enrich_db(vdir)
+
+            sha_vb, rel_vb, sz_vb = _write_vault_blob(vdir, b"VAULT-BETTER-IMG", ".jpg")
+            sha_same, rel_same, sz_same = _write_vault_blob(vdir, b"SAME-QUALITY-IMG", ".jpg")
+            sha_pb, rel_pb, sz_pb = _write_vault_blob(vdir, b"PHOTOS-BETTER-IMG", ".jpg")
+
+            vconn = connect_vault(vdir)
+            try:
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c1@s.whatsapp.net', 'Peer', 'dm')")
+                for idx, (sha, rel, sz, ts) in enumerate(
+                    (
+                        (sha_pb, rel_pb, sz_pb, 300.0),
+                        (sha_same, rel_same, sz_same, 200.0),
+                        (sha_vb, rel_vb, sz_vb, 100.0),
+                    ),
+                    start=1,
+                ):
+                    vconn.execute(
+                        "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', ?, ?)",
+                        (sha, sz, rel),
+                    )
+                    vconn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) VALUES ('c1@s.whatsapp.net', ?, ?, 0, 1, ?, 'image/jpeg', ?)",
+                        (f"Q{idx}", ts, sha, rel),
+                    )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            lib_dir = root / "Qual.photoslibrary"
+            _create_photos_lib(lib_dir, assets=[])
+            lib_id = photos_library_id("local", "", str(lib_dir))
+            settings = AppSettings(root / "settings.json")
+            settings.update(
+                photos_libraries=[{"mode": "local", "ssh_host": "", "library_path": str(lib_dir), "label": "Mac"}]
+            )
+
+            econn = connect_enrich(vdir)
+            try:
+                # Vault fingerprints: all 1000x1000
+                for sha, w, h in ((sha_vb, 2000, 2000), (sha_same, 1000, 1000), (sha_pb, 500, 500)):
+                    econn.execute(
+                        "INSERT INTO media_visual_fingerprints (sha256, width, height, dhash_hex, color_sig, duration_s, fingerprinted_at) VALUES (?, ?, ?, '0123456789abcdef', zeroblob(192), 0, 100)",
+                        (sha, w, h),
+                    )
+                # Photos assets: all 1000x1000 (so sha_vb=vault_better, sha_same=same, sha_pb=photos_better)
+                for auuid, sha, sz in (("AVB", sha_vb, sz_vb), ("ASAME", sha_same, sz_same), ("APB", sha_pb, sz_pb)):
+                    econn.execute(
+                        "INSERT INTO photos_library_assets (library_id, asset_uuid, media_kind, orig_size, width, height, duration_s, rel_orig_path, is_trashed, is_hidden, synced_at) VALUES (?, ?, 0, ?, 1000, 1000, 0, 'a.jpg', 0, 0, 100)",
+                        (lib_id, auuid, sz),
+                    )
+                    econn.execute(
+                        "INSERT INTO photos_asset_matches (sha256, library_id, asset_uuid, match_kind, distance, checked_at) VALUES (?, ?, ?, 'visual', 0.02, 100)",
+                        (sha, lib_id, auuid),
+                    )
+                econn.commit()
+            finally:
+                econn.close()
+
+            srv = create_server(
+                vdir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root / "locations.json",
+                settings=settings,
+                start_auto_enrich=False,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                code, gal_likely = _http_json(f"{base}/api/media?bucket=in&status=likely&sort=newest")
+                self.assertEqual(code, 200)
+                self.assertEqual(gal_likely["counts"]["likely"], 3)
+                self.assertEqual(gal_likely["counts"]["likely_vault_better"], 1)
+                self.assertEqual(gal_likely["counts"]["likely_same"], 1)
+                self.assertEqual(gal_likely["counts"]["likely_photos_better"], 1)
+                # Likely status prepends quality rank (vault_better -> same -> photos_better) before sort=newest!
+                self.assertEqual([it["sha256"] for it in gal_likely["items"]], [sha_vb, sha_same, sha_pb])
+                self.assertEqual(gal_likely["items"][0]["visual_quality"]["tier"], "vault_better")
+                self.assertEqual(gal_likely["items"][0]["visual_matches"][0]["quality"]["tier"], "vault_better")
+
+                code, gal_pb = _http_json(f"{base}/api/media?bucket=in&status=likely&quality=photos_better")
+                self.assertEqual(code, 200)
+                self.assertEqual(gal_pb["quality"], "photos_better")
+                self.assertEqual([it["sha256"] for it in gal_pb["items"]], [sha_pb])
+
+                # Bulk ignore all photos_better likely items via filter.
+                code, tri = _http_json(
+                    f"{base}/api/media/triage",
+                    method="POST",
+                    body={"state": "ignored", "filter": {"bucket": "in", "status": "likely", "quality": "photos_better"}},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(tri["updated"], 1)
+
+                code, gal_after = _http_json(f"{base}/api/media?bucket=in&status=likely")
+                self.assertEqual(code, 200)
+                self.assertEqual(gal_after["counts"]["likely"], 2)
+                self.assertEqual(gal_after["counts"]["likely_photos_better"], 0)
+                self.assertEqual(gal_after["counts"]["ignored"], 1)
             finally:
                 srv.shutdown()
                 srv.server_close()

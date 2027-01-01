@@ -34,12 +34,16 @@ from wa_vault.face_sync import (
     FACE_SCAN_VIDEO_MIMES,
     _classify_extract_error,
     _validate_photos_source_config,
+    get_priority_person_uuids,
 )
 from wa_vault.layered import resolve_overlay_dir
 from wa_vault.photos_visual import (
+    GALLERY_LIKELY_QUALITIES,
+    compare_visual_quality,
     fingerprint_from_bmp,
     fingerprint_local_media,
     match_visual_candidates,
+    summarize_item_visual_quality,
 )
 from wa_vault.schema import connect_vault
 from wa_vault.settings import _validate_photos_import_album, photos_library_id
@@ -51,8 +55,9 @@ PHOTOS_SYNC_MIMES: frozenset[str] = PHOTOS_SYNC_IMAGE_MIMES | PHOTOS_SYNC_VIDEO_
 GALLERY_BUCKETS: tuple[str, ...] = ("in", "out", "all")
 GALLERY_STATUSES: tuple[str, ...] = ("unsaved", "likely", "queued", "saved", "ignored", "all")
 GALLERY_MEDIA_TYPES: tuple[str, ...] = ("all", "photo", "video")
-GALLERY_SORTS: tuple[str, ...] = ("most_faces", "newest", "oldest", "largest")
+GALLERY_SORTS: tuple[str, ...] = ("priority", "newest", "oldest", "largest")
 TRIAGE_STATES: tuple[str, ...] = ("queued", "ignored", "clear")
+_QUALITY_SORT_RANK: dict[str, int] = {"vault_better": 0, "same": 1, "photos_better": 2}
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VISIBLE_MEDIA_MSG_SQL = (
@@ -1214,7 +1219,8 @@ def get_media_photos_status_map(
                 rows = conn.execute(
                     f"""
                     SELECT m.sha256, m.library_id, m.asset_uuid, m.match_kind, m.distance,
-                           a.width, a.height, a.orig_size, a.created_ts, a.media_kind
+                           a.width, a.height, a.orig_size, COALESCE(a.duration_s, 0.0) AS duration_s,
+                           a.created_ts, a.media_kind
                     FROM photos_asset_matches m
                     JOIN photos_library_assets a
                       ON a.library_id = m.library_id AND a.asset_uuid = m.asset_uuid
@@ -1247,6 +1253,7 @@ def get_media_photos_status_map(
                                 "width": int(r["width"] or 0),
                                 "height": int(r["height"] or 0),
                                 "orig_size": int(r["orig_size"] or 0),
+                                "duration_s": float(r["duration_s"] or 0.0),
                                 "created_ts": created_unix,
                                 "distance": float(r["distance"] or 0.0),
                                 "media_kind": int(r["media_kind"] or 0),
@@ -1487,6 +1494,185 @@ def _aggregate_vault_media_items(
     return agg
 
 
+def get_ignored_chats(vault_dir: Path) -> dict[str, int]:
+    """Return read-only {chat_jid: ignored_at} mapping from enrich.sqlite."""
+    if not has_enrich_db(vault_dir):
+        return {}
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        if not _has_table(conn, "photos_ignored_chats"):
+            return {}
+        rows = conn.execute("SELECT chat_jid, ignored_at FROM photos_ignored_chats").fetchall()
+        return {
+            str(r["chat_jid"]): int(r["ignored_at"] or 0)
+            for r in rows
+            if r["chat_jid"]
+        }
+    finally:
+        conn.close()
+
+
+def set_ignored_chats(
+    vault_dir: Path,
+    chat_jids: Sequence[str],
+    ignored: bool,
+) -> dict[str, Any]:
+    """Add or remove chat_jids from photos_ignored_chats in enrich.sqlite."""
+    clean_jids = list(dict.fromkeys(str(j or "").strip() for j in chat_jids if str(j or "").strip()))
+    _ensure_enrich_ready(vault_dir)
+    flag = bool(ignored)
+    now_ts = int(time.time())
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if clean_jids:
+            if flag:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO photos_ignored_chats (chat_jid, ignored_at) VALUES (?, ?)",
+                    [(cj, now_ts) for cj in clean_jids],
+                )
+            else:
+                for start in range(0, len(clean_jids), 500):
+                    chunk = clean_jids[start : start + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM photos_ignored_chats WHERE chat_jid IN ({ph})",
+                        chunk,
+                    )
+        all_rows = conn.execute(
+            "SELECT chat_jid FROM photos_ignored_chats ORDER BY chat_jid ASC"
+        ).fetchall()
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "ignored": flag,
+        "updated": len(clean_jids),
+        "ignored_chat_jids": [str(r["chat_jid"]) for r in all_rows if r["chat_jid"]],
+    }
+
+
+def list_ignored_chats_summary(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Return ignored_chats with metadata and unignored noise_suggestions from chat_profiles."""
+    ignored_map = get_ignored_chats(vault_dir)
+    agg = _aggregate_vault_media_items(vault_dir, overlay_dir=overlay_dir)
+    media_counts: dict[str, int] = {}
+    for item in agg.values():
+        for cj in item["chat_jids"]:
+            media_counts[cj] = media_counts.get(cj, 0) + 1
+
+    odir = resolve_overlay_dir(vault_dir, overlay_dir)
+    chat_meta: dict[str, dict[str, str]] = {}
+    for base_dir in (vault_dir, odir):
+        if base_dir is None or not (base_dir / "vault.sqlite").is_file():
+            continue
+        vconn = connect_vault(base_dir, readonly=True)
+        try:
+            for r in vconn.execute("SELECT chat_jid, display_name, chat_type FROM chats").fetchall():
+                cj = str(r["chat_jid"] or "").strip()
+                if not cj:
+                    continue
+                entry = chat_meta.setdefault(cj, {"display_name": "", "chat_type": ""})
+                dname = str(r["display_name"] or "").strip()
+                ctype = str(r["chat_type"] or "").strip()
+                if dname and not entry["display_name"]:
+                    entry["display_name"] = dname
+                if ctype and not entry["chat_type"]:
+                    entry["chat_type"] = ctype
+        finally:
+            vconn.close()
+
+    ignored_chats = [
+        {
+            "chat_jid": cj,
+            "display_name": (chat_meta.get(cj) or {}).get("display_name") or cj,
+            "chat_type": (chat_meta.get(cj) or {}).get("chat_type") or "",
+            "media_count": media_counts.get(cj, 0),
+            "ignored_at": ignored_at,
+        }
+        for cj, ignored_at in sorted(ignored_map.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    noise_by_jid: dict[str, dict[str, Any]] = {}
+    if has_enrich_db(vault_dir):
+        econn = connect_enrich(vault_dir, readonly=True)
+        try:
+            if _has_table(econn, "chat_profiles"):
+                rows = econn.execute(
+                    """
+                    SELECT chat_jid, category, summary
+                    FROM chat_profiles
+                    WHERE relevance = 'noise'
+                    ORDER BY created_at DESC
+                    """
+                ).fetchall()
+                for r in rows:
+                    cj = str(r["chat_jid"] or "").strip()
+                    if not cj or cj in ignored_map or cj in noise_by_jid:
+                        continue
+                    mc = media_counts.get(cj, 0)
+                    if mc <= 0:
+                        continue
+                    meta = chat_meta.get(cj) or {}
+                    noise_by_jid[cj] = {
+                        "chat_jid": cj,
+                        "display_name": meta.get("display_name") or cj,
+                        "chat_type": meta.get("chat_type") or "",
+                        "media_count": mc,
+                        "category": str(r["category"] or ""),
+                        "summary": str(r["summary"] or ""),
+                    }
+        finally:
+            econn.close()
+
+    noise_suggestions = sorted(
+        noise_by_jid.values(),
+        key=lambda it: (-it["media_count"], it["display_name"].lower(), it["chat_jid"]),
+    )
+    return {
+        "ignored_chats": ignored_chats,
+        "noise_suggestions": noise_suggestions,
+    }
+
+
+def get_queued_triage_summary(
+    vault_dir: Path,
+    *,
+    overlay_dir: Path | None = None,
+    libraries: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, int]:
+    """Return {queued_count, queued_bytes, queued_likely} across currently queued triage items."""
+    queued_shas = _load_queued_shas(vault_dir)
+    if not queued_shas:
+        return {"queued_count": 0, "queued_bytes": 0, "queued_likely": 0}
+    blobs = _collect_vault_media_blobs(vault_dir, overlay_dir=overlay_dir)
+    photos_status = get_media_photos_status_map(vault_dir, queued_shas, libraries)
+    queued_count = 0
+    queued_bytes = 0
+    queued_likely = 0
+    for sha in queued_shas:
+        blob = blobs.get(sha)
+        if blob is None:
+            continue
+        pstat = photos_status.get(sha, {})
+        if pstat.get("photos_saved_libraries"):
+            continue
+        queued_count += 1
+        queued_bytes += int(blob.get("size") or 0)
+        if pstat.get("photos_visual_matches"):
+            queued_likely += 1
+    return {
+        "queued_count": queued_count,
+        "queued_bytes": queued_bytes,
+        "queued_likely": queued_likely,
+    }
+
+
 def query_media_gallery(
     vault_dir: Path,
     *,
@@ -1502,12 +1688,13 @@ def query_media_gallery(
     q: str | None = None,
     from_ts: float | None = None,
     to_ts: float | None = None,
-    sort: str = "most_faces",
+    quality: str = "all",
+    sort: str = "priority",
     offset: int = 0,
     limit: int = 60,
     ids_only: bool = False,
 ) -> dict[str, Any]:
-    """Query unified Vault Media Gallery with IN/OUT bucket, Apple Photos match, triage, and face filters."""
+    """Query unified Vault Media Gallery with IN/OUT bucket, Apple Photos match, triage, quality, and priority filters."""
     eff_bucket = str(bucket or "in").strip().lower()
     if eff_bucket not in GALLERY_BUCKETS:
         raise ValueError(f"bucket must be one of {GALLERY_BUCKETS}; got {bucket!r}")
@@ -1517,7 +1704,10 @@ def query_media_gallery(
     eff_media_type = str(media_type or "all").strip().lower()
     if eff_media_type not in GALLERY_MEDIA_TYPES:
         raise ValueError(f"media_type must be one of {GALLERY_MEDIA_TYPES}; got {media_type!r}")
-    eff_sort = str(sort or "most_faces").strip().lower()
+    eff_quality = str(quality or "all").strip().lower()
+    if eff_quality not in GALLERY_LIKELY_QUALITIES:
+        raise ValueError(f"quality must be one of {GALLERY_LIKELY_QUALITIES}; got {quality!r}")
+    eff_sort = str(sort or "priority").strip().lower()
     if eff_sort not in GALLERY_SORTS:
         raise ValueError(f"sort must be one of {GALLERY_SORTS}; got {sort!r}")
 
@@ -1532,6 +1722,18 @@ def query_media_gallery(
     shas = sorted(agg.keys())
     photos_status = get_media_photos_status_map(vault_dir, shas, libraries)
     face_counts, named_people_map, all_matched_uuids = _load_face_annotations(vault_dir, shas)
+    ignored_jids = set(get_ignored_chats(vault_dir).keys())
+    priority_uuids = get_priority_person_uuids(vault_dir)
+
+    chat_priority_people: dict[str, set[str]] = {}
+    if priority_uuids:
+        for sha, item in agg.items():
+            prio_in_item = all_matched_uuids.get(sha, set()) & priority_uuids
+            if not prio_in_item:
+                continue
+            for cj in item["chat_jids"]:
+                if cj not in ignored_jids:
+                    chat_priority_people.setdefault(cj, set()).update(prio_in_item)
 
     fp_dims: dict[str, tuple[int, int]] = {}
     if shas and has_enrich_db(vault_dir):
@@ -1551,6 +1753,7 @@ def query_media_gallery(
 
     # Enrich & apply non-bucket, non-status filters first so in_total / out_total are accurate.
     pre_bucket: list[dict[str, Any]] = []
+    hidden_by_ignored_chats = 0
     for sha in shas:
         item = agg[sha]
         if eff_media_type != "all" and item["media_type"] != eff_media_type:
@@ -1592,14 +1795,19 @@ def query_media_gallery(
             if eff_q not in haystack:
                 continue
 
+        if not eff_chat_jid and item["chat_jids"] and all(cj in ignored_jids for cj in item["chat_jids"]):
+            if eff_bucket == "all" or item["bucket"] == eff_bucket:
+                hidden_by_ignored_chats += 1
+            continue
+
         pstat = photos_status.get(sha, {})
         saved_libs = list(pstat.get("photos_saved_libraries") or [])
         all_visual = list(pstat.get("photos_visual_matches") or [])
-        scoped_visual = (
-            [vm for vm in all_visual if vm["library_id"] == eff_lib_id]
-            if eff_lib_id
-            else all_visual
-        )
+        scoped_visual = [
+            dict(vm)
+            for vm in all_visual
+            if not eff_lib_id or vm["library_id"] == eff_lib_id
+        ]
         triage = pstat.get("photos_triage")
         saved_ids = {lib["id"] for lib in saved_libs}
         is_saved = (eff_lib_id in saved_ids) if eff_lib_id else bool(saved_ids)
@@ -1616,8 +1824,30 @@ def query_media_gallery(
             item_status = "unsaved"
 
         vw, vh = fp_dims.get(sha, (0, 0))
+        vsz = int(item["size"] or 0)
+        for vm in scoped_visual:
+            vm["quality"] = compare_visual_quality(
+                vw,
+                vh,
+                vsz,
+                int(vm.get("width") or 0),
+                int(vm.get("height") or 0),
+                int(vm.get("orig_size") or 0),
+            )
+        visual_quality = summarize_item_visual_quality(vw, vh, vsz, scoped_visual)
+
+        active_chat_jids = [cj for cj in item["chat_jids"] if (eff_chat_jid or cj not in ignored_jids)]
+        chat_priority_people_count = max(
+            (len(chat_priority_people.get(cj, ())) for cj in active_chat_jids),
+            default=0,
+        )
+        item_priority_people_count = sum(
+            1 for p in npeople if p["person_uuid"] in priority_uuids
+        )
+
         item["saved_libraries"] = saved_libs
         item["visual_matches"] = scoped_visual
+        item["visual_quality"] = visual_quality
         item["width"] = vw
         item["height"] = vh
         item["triage"] = triage
@@ -1625,6 +1855,8 @@ def query_media_gallery(
         item["face_count"] = face_counts.get(sha, 0)
         item["named_people"] = npeople
         item["named_people_count"] = len(npeople)
+        item["chat_priority_people_count"] = chat_priority_people_count
+        item["item_priority_people_count"] = item_priority_people_count
         pre_bucket.append(item)
 
     in_total = sum(1 for it in pre_bucket if it["bucket"] == "in")
@@ -1637,6 +1869,9 @@ def query_media_gallery(
 
     cnt_unsaved = 0
     cnt_likely = 0
+    cnt_likely_vault_better = 0
+    cnt_likely_same = 0
+    cnt_likely_photos_better = 0
     cnt_queued = 0
     cnt_queued_likely = 0
     cnt_saved = 0
@@ -1648,6 +1883,14 @@ def query_media_gallery(
             cnt_unsaved += 1
         elif st == "likely":
             cnt_likely += 1
+            vq = it.get("visual_quality")
+            tier = vq["tier"] if vq else "same"
+            if tier == "vault_better":
+                cnt_likely_vault_better += 1
+            elif tier == "photos_better":
+                cnt_likely_photos_better += 1
+            else:
+                cnt_likely_same += 1
         elif st == "queued":
             cnt_queued += 1
             queued_bytes += int(it["size"] or 0)
@@ -1661,6 +1904,9 @@ def query_media_gallery(
     counts = {
         "unsaved": cnt_unsaved,
         "likely": cnt_likely,
+        "likely_vault_better": cnt_likely_vault_better,
+        "likely_same": cnt_likely_same,
+        "likely_photos_better": cnt_likely_photos_better,
         "queued": cnt_queued,
         "queued_likely": cnt_queued_likely,
         "saved": cnt_saved,
@@ -1669,21 +1915,46 @@ def query_media_gallery(
         "queued_bytes": queued_bytes,
         "in_total": in_total,
         "out_total": out_total,
+        "ignored_chats_count": len(ignored_jids),
+        "hidden_by_ignored_chats": hidden_by_ignored_chats,
+        "priority_people_count": len(priority_uuids),
     }
 
     if eff_status == "all":
-        filtered = bucket_items
+        filtered = list(bucket_items)
     else:
         filtered = [it for it in bucket_items if it["status"] == eff_status]
 
-    if eff_sort == "most_faces":
-        filtered.sort(key=lambda it: (-it["face_count"], -it["named_people_count"], -it["latest_ts"], it["sha256"]))
-    elif eff_sort == "newest":
-        filtered.sort(key=lambda it: (-it["latest_ts"], it["sha256"]))
-    elif eff_sort == "oldest":
-        filtered.sort(key=lambda it: (it["latest_ts"], it["sha256"]))
-    elif eff_sort == "largest":
-        filtered.sort(key=lambda it: (-it["size"], -it["latest_ts"], it["sha256"]))
+    if eff_quality != "all":
+        filtered = [
+            it
+            for it in filtered
+            if it["visual_quality"] is not None and it["visual_quality"]["tier"] == eff_quality
+        ]
+
+    def _base_sort_key(it: dict[str, Any]) -> tuple[Any, ...]:
+        if eff_sort == "priority":
+            return (
+                -it["chat_priority_people_count"],
+                -it["item_priority_people_count"],
+                -it["latest_ts"],
+                it["sha256"],
+            )
+        if eff_sort == "newest":
+            return (-it["latest_ts"], it["sha256"])
+        if eff_sort == "oldest":
+            return (it["latest_ts"], it["sha256"])
+        return (-it["size"], -it["latest_ts"], it["sha256"])
+
+    if eff_status == "likely":
+        filtered.sort(
+            key=lambda it: (
+                _QUALITY_SORT_RANK.get((it.get("visual_quality") or {}).get("tier", "same"), 1),
+                *_base_sort_key(it),
+            )
+        )
+    else:
+        filtered.sort(key=_base_sort_key)
 
     total = len(filtered)
     if ids_only:
@@ -1697,6 +1968,7 @@ def query_media_gallery(
         "bucket": eff_bucket,
         "status": eff_status,
         "library_id": eff_lib_id,
+        "quality": eff_quality,
         "sort": eff_sort,
         "total": total,
         "offset": eff_offset,

@@ -961,15 +961,19 @@ def replace_photos_people_and_rematch(
     try:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("BEGIN IMMEDIATE")
+        existing_priority = {
+            str(r[0])
+            for r in conn.execute("SELECT person_uuid FROM photos_people WHERE is_priority = 1").fetchall()
+        }
         conn.execute("DELETE FROM photos_people")
         if people_rows:
             conn.executemany(
                 """
                 INSERT INTO photos_people
-                    (person_uuid, display_name, full_name, person_uri, sample_count, centroid_f16, engine, synced_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (person_uuid, display_name, full_name, person_uri, sample_count, centroid_f16, engine, synced_at, is_priority)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                people_rows,
+                [(*row, 1 if row[0] in existing_priority else 0) for row in people_rows],
             )
         if seed_rows:
             conn.executemany(
@@ -1316,6 +1320,7 @@ def _person_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "matched_image_count": int(row["matched_image_count"] or 0),
         "matched_video_count": int(row["matched_video_count"] or 0),
         "synced_at": str(row["synced_at"] or ""),
+        "is_priority": bool(row["is_priority"]),
     }
 
 
@@ -1340,7 +1345,8 @@ def list_synced_people(
                 COUNT(DISTINCT m.sha256) AS matched_photo_count,
                 COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NULL THEN m.sha256 END) AS matched_image_count,
                 COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NOT NULL THEN m.sha256 END) AS matched_video_count,
-                p.synced_at
+                p.synced_at,
+                p.is_priority
             FROM photos_people p
             LEFT JOIN media_face_matches m
                 ON m.person_uuid = p.person_uuid AND m.engine = p.engine
@@ -1348,7 +1354,7 @@ def list_synced_people(
                 ON f.sha256 = m.sha256 AND f.engine = m.engine AND f.face_idx = m.face_idx
             WHERE p.engine = ?
             GROUP BY p.person_uuid
-            ORDER BY matched_photo_count DESC, LOWER(p.display_name) ASC, p.person_uuid ASC
+            ORDER BY p.is_priority DESC, matched_photo_count DESC, LOWER(p.display_name) ASC, p.person_uuid ASC
             """,
             (engine,),
         ).fetchall()
@@ -1382,7 +1388,8 @@ def get_synced_person(
                 COUNT(DISTINCT m.sha256) AS matched_photo_count,
                 COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NULL THEN m.sha256 END) AS matched_image_count,
                 COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NOT NULL THEN m.sha256 END) AS matched_video_count,
-                p.synced_at
+                p.synced_at,
+                p.is_priority
             FROM photos_people p
             LEFT JOIN media_face_matches m
                 ON m.person_uuid = p.person_uuid AND m.engine = p.engine
@@ -1394,6 +1401,48 @@ def get_synced_person(
             (engine, puuid),
         ).fetchone()
         return _person_row_to_dict(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def set_person_priority(
+    vault_dir: Path,
+    person_uuid: str,
+    is_priority: bool,
+) -> dict[str, Any] | None:
+    """Toggle priority status for a synced Apple Photos person; returns None if not found."""
+    puuid = str(person_uuid or "").strip()
+    if not puuid or not has_enrich_db(vault_dir):
+        return None
+    ensure_enrich_migrated(vault_dir)
+    flag = bool(is_priority)
+    conn = connect_enrich(vault_dir, readonly=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE photos_people SET is_priority = ? WHERE person_uuid = ?",
+            (1 if flag else 0, puuid),
+        )
+        if cur.rowcount == 0:
+            conn.rollback()
+            return None
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "person_uuid": puuid, "is_priority": flag}
+
+
+def get_priority_person_uuids(vault_dir: Path) -> set[str]:
+    """Read-only lookup returning person_uuid set where is_priority = 1."""
+    if not has_enrich_db(vault_dir):
+        return set()
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(photos_people)").fetchall()}
+        if "is_priority" not in cols:
+            return set()
+        rows = conn.execute("SELECT person_uuid FROM photos_people WHERE is_priority = 1").fetchall()
+        return {str(r[0]) for r in rows if r[0]}
     finally:
         conn.close()
 
@@ -1491,7 +1540,8 @@ def get_synced_people_by_uuids(
                 COUNT(DISTINCT m.sha256) AS matched_photo_count,
                 COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NULL THEN m.sha256 END) AS matched_image_count,
                 COUNT(DISTINCT CASE WHEN m.sha256 IS NOT NULL AND f.frame_idx IS NOT NULL THEN m.sha256 END) AS matched_video_count,
-                p.synced_at
+                p.synced_at,
+                p.is_priority
             FROM photos_people p
             LEFT JOIN media_face_matches m
                 ON m.person_uuid = p.person_uuid AND m.engine = p.engine

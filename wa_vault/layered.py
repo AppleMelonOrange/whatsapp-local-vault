@@ -1274,7 +1274,9 @@ class LayeredVaultReader:
                             m.sent_ts,
                             COALESCE(NULLIF(m.media_mime, ''), b.mime, '') AS mime,
                             m.msg_type,
-                            m.caption
+                            m.caption,
+                            COALESCE(b.size, m.media_size, 0) AS size,
+                            COALESCE(m.media_duration_s, 0.0) AS duration_s
                         FROM messages m
                         LEFT JOIN media_blobs b ON b.sha256 = m.media_sha256
                         WHERE m.media_sha256 IN ({ph}){chat_clause}{media_clause}{vis_clause}
@@ -1300,7 +1302,9 @@ class LayeredVaultReader:
                             m.sent_ts,
                             COALESCE(NULLIF(m.media_mime, ''), b.mime, '') AS mime,
                             m.msg_type,
-                            m.caption
+                            m.caption,
+                            COALESCE(b.size, m.media_size, 0) AS size,
+                            COALESCE(m.media_duration_s, 0.0) AS duration_s
                         FROM {tbl} m
                         LEFT JOIN {blob_tbl} b ON b.sha256 = m.media_sha256
                         WHERE m.media_sha256 IN ({ph}){chat_clause}{media_clause}{vis_clause}{not_dup}
@@ -1322,12 +1326,28 @@ class LayeredVaultReader:
         total = len(deduped)
         page = deduped[eff_offset : eff_offset + eff_limit]
         chat_names = self._lookup_chat_names(str(r["chat_jid"]) for r in page)
+        fp_dims: dict[str, tuple[int, int]] = {}
+        page_shas = sorted({str(r["sha256"]) for r in page if r.get("sha256")})
+        if page_shas and self.has_enrich and self.enrich_conn is not None:
+            has_fp = self.enrich_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_visual_fingerprints'"
+            ).fetchone()
+            if has_fp is not None:
+                for idx in range(0, len(page_shas), 500):
+                    chunk = page_shas[idx : idx + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for fr in self.enrich_conn.execute(
+                        f"SELECT sha256, width, height FROM media_visual_fingerprints WHERE sha256 IN ({ph})",
+                        chunk,
+                    ).fetchall():
+                        fp_dims[str(fr["sha256"])] = (int(fr["width"] or 0), int(fr["height"] or 0))
         items: list[dict[str, Any]] = []
         for row in page:
             sha = str(row["sha256"])
             cjid = str(row["chat_jid"])
             meta = matched.get(sha) or {}
             sent_ts = row.get("sent_ts")
+            vw, vh = fp_dims.get(sha, (0, 0))
             items.append(
                 {
                     "sha256": sha,
@@ -1339,6 +1359,10 @@ class LayeredVaultReader:
                     "mime": str(row.get("mime") or ""),
                     "msg_type": row.get("msg_type"),
                     "caption": row.get("caption"),
+                    "size": int(row.get("size") or 0),
+                    "duration_s": float(row.get("duration_s") or 0.0),
+                    "width": vw,
+                    "height": vh,
                     "score": meta.get("score"),
                     "box": meta.get("box"),
                 }

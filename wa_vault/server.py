@@ -42,13 +42,23 @@ from wa_vault.enrich import (
     update_user_annotation,
 )
 from wa_vault.enrich_manager import ENRICH_TIERS, EnrichmentManager
-from wa_vault.face_sync import FaceSyncManager, get_faces_for_shas, list_synced_people
+from wa_vault.face_sync import (
+    FaceSyncManager,
+    get_faces_for_shas,
+    list_synced_people,
+    set_person_priority,
+)
 from wa_vault.photos_sync import (
     PhotosLibrarySyncManager,
+    compare_visual_quality,
     export_media_to_folder,
     get_media_photos_status_map,
+    get_queued_triage_summary,
+    list_ignored_chats_summary,
     query_media_gallery,
+    set_ignored_chats,
     set_media_triage,
+    summarize_item_visual_quality,
 )
 from wa_vault.mlx_lock import get_mlx_lock
 from wa_vault.identity import (
@@ -957,6 +967,8 @@ def _make_handler(app: VaultApp):
                 return self._handle_photos_sync_asset_thumb(path, qs)
             if path == "/api/media":
                 return self._handle_media_gallery(qs)
+            if path == "/api/media/ignored-chats":
+                return self._handle_media_ignored_chats_get(qs)
             if path == "/api/people":
                 return self._handle_people_list(qs)
             # Must precede /api/people/<uuid>/media so "media" is never parsed as a UUID.
@@ -1075,6 +1087,11 @@ def _make_handler(app: VaultApp):
                 return self._handle_photos_sync_libraries(qs)
             if path == "/api/media/triage":
                 return self._handle_media_triage(qs)
+            if path == "/api/media/ignored-chats":
+                return self._handle_media_ignored_chats_post(qs)
+            if path.startswith("/api/people/") and path.endswith("/priority"):
+                puuid = unquote(path[len("/api/people/") : -len("/priority")]).strip("/")
+                return self._handle_person_priority(puuid, qs)
             if path == "/api/media/save-to-photos":
                 return self._handle_media_save_to_photos(qs)
             if path == "/api/media/save-to-photos/cancel":
@@ -3434,9 +3451,9 @@ def _make_handler(app: VaultApp):
             self._send_json(payload)
 
         def _attach_photos_status(self, vdir: Path, items: list[dict[str, Any]]) -> None:
-            if not items or app.settings is None:
+            if not items:
                 return
-            libs = app.settings.effective_photos_libraries()
+            libs = app.settings.effective_photos_libraries() if app.settings is not None else []
             smap = get_media_photos_status_map(
                 vdir,
                 [str(it.get("sha256") or "") for it in items],
@@ -3446,8 +3463,24 @@ def _make_handler(app: VaultApp):
                 sha = str(it.get("sha256") or "").strip().lower()
                 st = smap.get(sha)
                 it["photos_saved_libraries"] = list(st["photos_saved_libraries"]) if st else []
-                it["photos_visual_matches"] = list(st["photos_visual_matches"]) if st else []
+                vw = int(it.get("width") or 0)
+                vh = int(it.get("height") or 0)
+                vsz = int(it.get("size") or 0)
+                vmatches: list[dict[str, Any]] = []
+                for vm in (st["photos_visual_matches"] if st else ()):
+                    vm_copy = dict(vm)
+                    vm_copy["quality"] = compare_visual_quality(
+                        vw,
+                        vh,
+                        vsz,
+                        int(vm_copy.get("width") or 0),
+                        int(vm_copy.get("height") or 0),
+                        int(vm_copy.get("orig_size") or 0),
+                    )
+                    vmatches.append(vm_copy)
+                it["photos_visual_matches"] = vmatches
                 it["photos_triage"] = st["photos_triage"] if st else None
+                it["visual_quality"] = summarize_item_visual_quality(vw, vh, vsz, vmatches)
 
         def _parse_bool_flag(self, raw: Any, default: bool = False) -> bool:
             if raw is None:
@@ -3482,7 +3515,8 @@ def _make_handler(app: VaultApp):
             person_uuid = (qs.get("person_uuid", [""])[0] or "").strip() or None
             chat_jid = (qs.get("chat_jid", [""])[0] or "").strip() or None
             q = (qs.get("q", [""])[0] or "").strip() or None
-            sort = (qs.get("sort", ["most_faces"])[0] or "most_faces").strip().lower()
+            quality = (qs.get("quality", ["all"])[0] or "all").strip().lower()
+            sort = (qs.get("sort", ["priority"])[0] or "priority").strip().lower()
             try:
                 has_named_person = self._parse_bool_flag(qs.get("has_named_person", [""])[0], False)
                 ids_only = self._parse_bool_flag(qs.get("ids_only", [""])[0], False)
@@ -3502,6 +3536,7 @@ def _make_handler(app: VaultApp):
                         "bucket": bucket,
                         "status": status,
                         "library_id": library_id,
+                        "quality": quality,
                         "sort": sort,
                         "total": 0,
                         "offset": offset,
@@ -3509,6 +3544,9 @@ def _make_handler(app: VaultApp):
                         "counts": {
                             "unsaved": 0,
                             "likely": 0,
+                            "likely_vault_better": 0,
+                            "likely_same": 0,
+                            "likely_photos_better": 0,
                             "queued": 0,
                             "queued_likely": 0,
                             "saved": 0,
@@ -3517,6 +3555,9 @@ def _make_handler(app: VaultApp):
                             "queued_bytes": 0,
                             "in_total": 0,
                             "out_total": 0,
+                            "ignored_chats_count": 0,
+                            "hidden_by_ignored_chats": 0,
+                            "priority_people_count": 0,
                         },
                         "items": [],
                     }
@@ -3538,6 +3579,7 @@ def _make_handler(app: VaultApp):
                     q=q,
                     from_ts=from_ts,
                     to_ts=to_ts,
+                    quality=quality,
                     sort=sort,
                     offset=offset,
                     limit=limit,
@@ -3557,7 +3599,22 @@ def _make_handler(app: VaultApp):
                 else PhotosLibrarySyncManager(Path("."), settings=app.settings)
             )
             assert mgr is not None
-            self._send_json(mgr.status(app.settings))
+            payload = mgr.status(app.settings)
+            odir = app.overlay_dir_for(vdir)
+            if vdir is not None and has_any_layer(vdir, odir):
+                libs = app.settings.effective_photos_libraries() if app.settings is not None else []
+                payload["queued_summary"] = get_queued_triage_summary(
+                    vdir,
+                    overlay_dir=odir,
+                    libraries=libs,
+                )
+            else:
+                payload["queued_summary"] = {
+                    "queued_count": 0,
+                    "queued_bytes": 0,
+                    "queued_likely": 0,
+                }
+            self._send_json(payload)
 
         def _handle_photos_sync_start(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)
@@ -3703,7 +3760,8 @@ def _make_handler(app: VaultApp):
                         q=(str(raw_filter.get("q") or "").strip() or None),
                         from_ts=from_ts_val,
                         to_ts=to_ts_val,
-                        sort=str(raw_filter.get("sort") or "most_faces"),
+                        quality=str(raw_filter.get("quality") or "all"),
+                        sort=str(raw_filter.get("sort") or "priority"),
                         ids_only=True,
                     )
                 except ValueError as exc:
@@ -3718,6 +3776,75 @@ def _make_handler(app: VaultApp):
                 return self._send_json({"error": str(exc)}, 400)
             out["shas_count"] = len(target_shas)
             self._send_json(out)
+
+        def _handle_media_ignored_chats_get(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"ignored_chats": [], "noise_suggestions": []})
+            self._send_json(list_ignored_chats_summary(vdir, overlay_dir=odir))
+
+        def _handle_media_ignored_chats_post(self, qs: dict[str, list[str]]) -> None:
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            raw_ignored = body.get("ignored")
+            if not isinstance(raw_ignored, bool):
+                return self._send_json({"error": "ignored must be a boolean."}, 400)
+
+            if "chat_jids" in body:
+                raw_jids = body.get("chat_jids")
+                if not isinstance(raw_jids, list) or not all(isinstance(j, str) for j in raw_jids):
+                    return self._send_json({"error": "chat_jids must be a list of chat JID strings."}, 400)
+                target_jids = list(raw_jids)
+            elif "chat_jid" in body:
+                raw_jid = body.get("chat_jid")
+                if not isinstance(raw_jid, str) or not raw_jid.strip():
+                    return self._send_json({"error": "chat_jid must be a non-empty string."}, 400)
+                target_jids = [raw_jid]
+            else:
+                return self._send_json({"error": "Either chat_jids or chat_jid is required."}, 400)
+
+            res = set_ignored_chats(vdir, target_jids, raw_ignored)
+            summary = list_ignored_chats_summary(vdir, overlay_dir=odir)
+            self._send_json({**res, **summary})
+
+        def _handle_person_priority(self, person_uuid: str, qs: dict[str, list[str]]) -> None:
+            if not person_uuid:
+                return self._send_json({"error": "Person not found."}, 404)
+            vdir, ok = self._resolve_vdir(qs)
+            if not ok:
+                return
+            odir = app.overlay_dir_for(vdir)
+            if vdir is None or not has_any_layer(vdir, odir):
+                return self._send_json({"error": "No initialized vault at location."}, 404)
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object.")
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+
+            raw_prio = body.get("is_priority")
+            if not isinstance(raw_prio, bool):
+                return self._send_json({"error": "is_priority must be a boolean."}, 400)
+
+            res = set_person_priority(vdir, person_uuid, raw_prio)
+            if res is None:
+                return self._send_json({"error": "Person not found."}, 404)
+            self._send_json(res)
 
         def _handle_media_save_to_photos(self, qs: dict[str, list[str]]) -> None:
             vdir, ok = self._resolve_vdir(qs)

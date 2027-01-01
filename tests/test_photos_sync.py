@@ -390,8 +390,18 @@ class PhotosSyncAndGalleryTests(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertTrue(
-                    {"photos_library_assets", "photos_asset_matches", "photos_media_triage"}.issubset(names)
+                    {
+                        "photos_library_assets",
+                        "photos_asset_matches",
+                        "photos_media_triage",
+                        "photos_ignored_chats",
+                    }.issubset(names)
                 )
+                cols = {
+                    str(r[1])
+                    for r in econn.execute("PRAGMA table_info(photos_people)").fetchall()
+                }
+                self.assertIn("is_priority", cols)
             finally:
                 econn.close()
 
@@ -640,12 +650,15 @@ class PhotosSyncAndGalleryTests(unittest.TestCase):
             finally:
                 econn.close()
 
-            gal_in = query_media_gallery(vdir, bucket="in", status="all", sort="most_faces")
+            with self.assertRaises(ValueError):
+                query_media_gallery(vdir, bucket="in", status="all", sort="most_faces")
+
+            gal_in = query_media_gallery(vdir, bucket="in", status="all", sort="newest")
             self.assertEqual(gal_in["counts"]["in_total"], 2)
             self.assertEqual(gal_in["counts"]["out_total"], 1)
-            self.assertEqual([it["sha256"] for it in gal_in["items"]], [sha_in_fwd, sha_vid])
-            self.assertEqual(gal_in["items"][0]["face_count"], 3)
-            self.assertEqual(gal_in["items"][1]["face_count"], 1)
+            self.assertEqual([it["sha256"] for it in gal_in["items"]], [sha_vid, sha_in_fwd])
+            self.assertEqual(gal_in["items"][0]["face_count"], 1)
+            self.assertEqual(gal_in["items"][1]["face_count"], 3)
 
             gal_named = query_media_gallery(vdir, bucket="in", status="all", has_named_person=True)
             self.assertEqual([it["sha256"] for it in gal_named["items"]], [sha_in_fwd])
@@ -787,12 +800,25 @@ class PhotosSyncAndGalleryTests(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual(tri_res["updated"], 1)
 
-                # Verify /api/people/media and /api/people/PU1/media carry photos badges.
+                # Verify /api/people/media and /api/people/PU1/media carry photos badges + quality + media metadata.
                 code, ppl_media = _http_json(f"{base}/api/people/media?person_uuid=PU1")
                 self.assertEqual(code, 200)
                 by_sha = {it["sha256"]: it for it in ppl_media["items"]}
                 self.assertEqual([l["label"] for l in by_sha[sha_saved]["photos_saved_libraries"]], ["Mac Photos"])
                 self.assertEqual(by_sha[sha_unsaved]["photos_triage"], "queued")
+                for item in ppl_media["items"]:
+                    self.assertIn("width", item)
+                    self.assertIn("height", item)
+                    self.assertGreater(item["size"], 0)
+                    self.assertIn("duration_s", item)
+                    self.assertIn("visual_quality", item)
+
+                code, status_queued = _http_json(f"{base}/api/photos-sync/status")
+                self.assertEqual(code, 200)
+                self.assertEqual(
+                    status_queued["queued_summary"],
+                    {"queued_count": 1, "queued_bytes": sz_unsaved, "queued_likely": 0},
+                )
 
                 code, p_media = _http_json(f"{base}/api/people/PU1/media")
                 self.assertEqual(code, 200)
@@ -801,6 +827,212 @@ class PhotosSyncAndGalleryTests(unittest.TestCase):
                 # Verify rematch_local updates matches if vault changes.
                 res_rematch = rematch_local(vdir, library_ids=[libs_res["libraries"][0]["id"]])
                 self.assertEqual(res_rematch["matched"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
+
+    def test_priority_people_chat_ranking_and_ignored_chats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / "vault"
+            init_vault_db(vdir)
+            init_enrich_db(vdir)
+
+            # 4 photos across 4 chats:
+            # - chat_zero: 0 priority people, newest (ts=400)
+            # - chat_one: 1 priority person (P1), older (ts=200)
+            # - chat_two: 2 priority people (P1, P2), oldest (ts=100)
+            # - chat_noise: noise chat with 1 item + 1 shared item also in chat_one
+            sha_zero, rel_zero, sz_zero = _write_vault_blob(vdir, b"CHAT-ZERO-IMG", ".jpg", "image/jpeg")
+            sha_one, rel_one, sz_one = _write_vault_blob(vdir, b"CHAT-ONE-IMG", ".jpg", "image/jpeg")
+            sha_two, rel_two, sz_two = _write_vault_blob(vdir, b"CHAT-TWO-IMG", ".jpg", "image/jpeg")
+            sha_noise, rel_noise, sz_noise = _write_vault_blob(vdir, b"CHAT-NOISE-IMG", ".jpg", "image/jpeg")
+            sha_shared, rel_shared, sz_shared = _write_vault_blob(vdir, b"CHAT-SHARED-IMG", ".jpg", "image/jpeg")
+
+            vconn = connect_vault(vdir)
+            try:
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c0@s.whatsapp.net', 'Zero Prio', 'dm')")
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c1@g.us', 'One Prio Group', 'group')")
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c2@g.us', 'Two Prio Group', 'group')")
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('cnoise@g.us', 'Spam Promo', 'group')")
+                for sha, sz, rel in (
+                    (sha_zero, sz_zero, rel_zero),
+                    (sha_one, sz_one, rel_one),
+                    (sha_two, sz_two, rel_two),
+                    (sha_noise, sz_noise, rel_noise),
+                    (sha_shared, sz_shared, rel_shared),
+                ):
+                    vconn.execute(
+                        "INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', ?, ?)",
+                        (sha, sz, rel),
+                    )
+                msgs = [
+                    ("c0@s.whatsapp.net", "M0", 400.0, sha_zero, rel_zero),
+                    ("c1@g.us", "M1", 200.0, sha_one, rel_one),
+                    ("c2@g.us", "M2", 100.0, sha_two, rel_two),
+                    ("cnoise@g.us", "MN1", 350.0, sha_noise, rel_noise),
+                    # sha_shared appears in BOTH cnoise and c1 (non-ignored)
+                    ("cnoise@g.us", "MS1", 150.0, sha_shared, rel_shared),
+                    ("c1@g.us", "MS2", 155.0, sha_shared, rel_shared),
+                ]
+                for cj, stz, ts, sha, rel in msgs:
+                    vconn.execute(
+                        "INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) VALUES (?, ?, ?, 0, 1, ?, 'image/jpeg', ?)",
+                        (cj, stz, ts, sha, rel),
+                    )
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            econn = connect_enrich(vdir)
+            try:
+                emb = encode_embedding_f16([1.0] + [0.0] * 511)
+                econn.execute(
+                    "INSERT INTO photos_people (person_uuid, engine, display_name, full_name, sample_count, centroid_f16, synced_at) VALUES ('P1', ?, 'Alice', 'Alice', 1, ?, '2027-01-01T00:00:00Z')",
+                    (DEFAULT_FACE_ENGINE, emb),
+                )
+                econn.execute(
+                    "INSERT INTO photos_people (person_uuid, engine, display_name, full_name, sample_count, centroid_f16, synced_at) VALUES ('P2', ?, 'Bob', 'Bob', 1, ?, '2027-01-01T00:00:00Z')",
+                    (DEFAULT_FACE_ENGINE, emb),
+                )
+                # c1 has P1 (via sha_one); c2 has P1 + P2 (via sha_two); sha_shared has 0 faces yet gets c1's chat priority!
+                for sha, matches in ((sha_one, ["P1"]), (sha_two, ["P1", "P2"])):
+                    econn.execute(
+                        "INSERT INTO media_face_scans (sha256, engine, face_count, created_at) VALUES (?, ?, ?, '2027-01-01T00:00:00Z')",
+                        (sha, DEFAULT_FACE_ENGINE, len(matches)),
+                    )
+                    for idx, puuid in enumerate(matches):
+                        econn.execute(
+                            "INSERT INTO media_faces (sha256, engine, face_idx, frame_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, ?, NULL, 0.1, 0.1, 0.2, 0.2, 0.9, ?, '2027-01-01T00:00:00Z')",
+                            (sha, DEFAULT_FACE_ENGINE, idx, emb),
+                        )
+                        econn.execute(
+                            "INSERT INTO media_face_matches (sha256, engine, face_idx, person_uuid, score, margin, matched_at) VALUES (?, ?, ?, ?, 0.9, 0.2, '2027-01-01T00:00:00Z')",
+                            (sha, DEFAULT_FACE_ENGINE, idx, puuid),
+                        )
+                # Mark cnoise@g.us as noise in chat_profiles.
+                econn.execute(
+                    "INSERT INTO chat_profiles (chat_jid, engine, category, relevance, summary, entities_json, created_at) VALUES ('cnoise@g.us', 'mlx', 'promo', 'noise', 'Promo spam', '[]', '2027-01-01T00:00:00Z')"
+                )
+                # Visual fingerprint for sha_one to verify /api/people/media width/height/visual_quality.
+                econn.execute(
+                    "INSERT INTO media_visual_fingerprints (sha256, width, height, dhash_hex, color_sig, duration_s, fingerprinted_at) VALUES (?, 1200, 900, '0123456789abcdef', zeroblob(192), 0, 100)",
+                    (sha_one,),
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            settings = AppSettings(root / "settings.json")
+            srv = create_server(
+                vdir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root / "locations.json",
+                settings=settings,
+                start_auto_enrich=False,
+            )
+            import threading
+
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+                # 1. When no people are starred, default sort='priority' degrades cleanly to newest!
+                code, gal_none = _http_json(f"{base}/api/media?bucket=in&status=unsaved")
+                self.assertEqual(code, 200)
+                self.assertEqual(gal_none["sort"], "priority")
+                self.assertEqual(gal_none["counts"]["priority_people_count"], 0)
+                self.assertEqual(
+                    [it["sha256"] for it in gal_none["items"]],
+                    [sha_zero, sha_noise, sha_one, sha_shared, sha_two],
+                )
+
+                # 2. Star P1 & P2 via POST /api/people/<uuid>/priority (404 for unknown).
+                code, _ = _http_json(
+                    f"{base}/api/people/MISSING/priority",
+                    method="POST",
+                    body={"is_priority": True},
+                )
+                self.assertEqual(code, 404)
+
+                for puuid in ("P2", "P1"):
+                    code, pr = _http_json(
+                        f"{base}/api/people/{puuid}/priority",
+                        method="POST",
+                        body={"is_priority": True},
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(pr, {"ok": True, "person_uuid": puuid, "is_priority": True})
+
+                code, ppl = _http_json(f"{base}/api/people")
+                self.assertEqual(code, 200)
+                self.assertTrue(all(p["is_priority"] for p in ppl["people"]))
+
+                # Priority ranking: 2-priority chat (c2) -> 1-priority chat (c1: sha_one has item_prio=1, sha_shared has item_prio=0) -> 0-priority chats (newest first).
+                code, gal_prio = _http_json(f"{base}/api/media?bucket=in&status=unsaved&sort=priority")
+                self.assertEqual(code, 200)
+                self.assertEqual(gal_prio["counts"]["priority_people_count"], 2)
+                self.assertEqual(
+                    [it["sha256"] for it in gal_prio["items"]],
+                    [sha_two, sha_one, sha_shared, sha_zero, sha_noise],
+                )
+
+                # 3. Ignored chats summary shows noise_suggestions before ignoring.
+                code, ig_init = _http_json(f"{base}/api/media/ignored-chats")
+                self.assertEqual(code, 200)
+                self.assertEqual(ig_init["ignored_chats"], [])
+                self.assertEqual([n["chat_jid"] for n in ig_init["noise_suggestions"]], ["cnoise@g.us"])
+                self.assertEqual(ig_init["noise_suggestions"][0]["media_count"], 2)
+
+                # Ignore cnoise@g.us -> hides sha_noise, keeps sha_shared (also in c1@g.us!).
+                code, ig_post = _http_json(
+                    f"{base}/api/media/ignored-chats",
+                    method="POST",
+                    body={"chat_jids": ["cnoise@g.us"], "ignored": True},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(ig_post["ignored_chat_jids"], ["cnoise@g.us"])
+                self.assertEqual(ig_post["noise_suggestions"], [])
+                self.assertEqual([c["chat_jid"] for c in ig_post["ignored_chats"]], ["cnoise@g.us"])
+
+                code, gal_ig = _http_json(f"{base}/api/media?bucket=in&status=unsaved")
+                self.assertEqual(code, 200)
+                self.assertEqual(gal_ig["counts"]["ignored_chats_count"], 1)
+                self.assertEqual(gal_ig["counts"]["hidden_by_ignored_chats"], 1)
+                self.assertEqual(
+                    [it["sha256"] for it in gal_ig["items"]],
+                    [sha_two, sha_one, sha_shared, sha_zero],
+                )
+
+                # Explicitly filtering by ignored chat_jid still allows inspecting it!
+                # Under priority sort, sha_shared ranks first because it also belongs to c1@g.us (1 priority person).
+                code, gal_chat = _http_json(f"{base}/api/media?bucket=in&status=unsaved&chat_jid=cnoise%40g.us")
+                self.assertEqual(code, 200)
+                self.assertEqual([it["sha256"] for it in gal_chat["items"]], [sha_shared, sha_noise])
+                code, gal_chat_new = _http_json(f"{base}/api/media?bucket=in&status=unsaved&chat_jid=cnoise%40g.us&sort=newest")
+                self.assertEqual(code, 200)
+                self.assertEqual([it["sha256"] for it in gal_chat_new["items"]], [sha_noise, sha_shared])
+
+                # Un-ignore cnoise@g.us -> restored to noise_suggestions and gallery.
+                code, unig = _http_json(
+                    f"{base}/api/media/ignored-chats",
+                    method="POST",
+                    body={"chat_jid": "cnoise@g.us", "ignored": False},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(unig["ignored_chat_jids"], [])
+                self.assertEqual([n["chat_jid"] for n in unig["noise_suggestions"]], ["cnoise@g.us"])
+
+                # /api/people/media includes width/height from media_visual_fingerprints!
+                code, p1_media = _http_json(f"{base}/api/people/media?person_uuid=P1")
+                self.assertEqual(code, 200)
+                p1_by_sha = {it["sha256"]: it for it in p1_media["items"]}
+                self.assertEqual(p1_by_sha[sha_one]["width"], 1200)
+                self.assertEqual(p1_by_sha[sha_one]["height"], 900)
+                self.assertIsNone(p1_by_sha[sha_one]["visual_quality"])
             finally:
                 srv.shutdown()
                 srv.server_close()
