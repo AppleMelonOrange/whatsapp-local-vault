@@ -27,6 +27,8 @@
   --info: #0369a1;
   --info-bg: #e0f2fe;
   --shadow: 0 1px 0.5px rgba(11, 20, 26, 0.13);
+  --app-height: 100vh;
+  --app-height: 100dvh;
 }
 
 [data-theme="dark"] {
@@ -60,11 +62,22 @@
   --shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
 }
 
+/* iOS Home Screen standalone webapps with viewport-fit=cover + black-translucent
+   miscompute dynamic viewport height shorter than the full screen (bottom gap).
+   Standalone mode has no Safari browser chrome, so 100vh is the exact full-screen
+   height. Forbidden: do not hardcode dynamic viewport height units on layout
+   containers; read var(--app-height) or inherit height: 100% from the root. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  :root {
+    --app-height: 100vh;
+  }
+}
+
 * { box-sizing: border-box; }
 html, body {
   margin: 0;
   padding: 0;
-  height: 100%;
+  height: var(--app-height);
   overflow: hidden;
   overscroll-behavior: none;
   max-width: 100%;
@@ -93,8 +106,7 @@ code {
 
 .app-shell {
   display: flex;
-  height: 100vh;
-  height: 100dvh;
+  height: 100%;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
@@ -2476,12 +2488,17 @@ code {
 
 /* Responsive iPhone / Mobile UI (<= 768px) */
 @media (max-width: 768px) {
-  html, body {
+  html {
+    width: 100%;
+    height: var(--app-height);
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  body {
     position: fixed;
     inset: 0;
     width: 100%;
-    height: 100%;
-    height: 100dvh;
+    height: var(--app-height);
     overflow: hidden;
     overscroll-behavior: none;
   }
@@ -2580,7 +2597,7 @@ code {
     bottom: calc(68px + env(safe-area-inset-bottom));
     top: auto;
     width: auto;
-    max-height: 65dvh;
+    max-height: calc(var(--app-height) * 0.65);
   }
 
   /* Prevent iOS Safari auto-zoom on form controls */
@@ -2666,7 +2683,7 @@ code {
     min-width: 0;
   }
   .messages-scroll {
-    padding: 12px 14px;
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
     overflow-x: hidden;
   }
   .bubble {
@@ -2707,8 +2724,7 @@ code {
     width: 100%;
     min-width: 0;
     max-width: 100%;
-    height: 100%;
-    height: 100dvh;
+    height: var(--app-height);
     z-index: 60;
     border-left: none;
     padding-top: env(safe-area-inset-top);
@@ -2778,7 +2794,7 @@ code {
   .modal-card,
   .modal-card-sm {
     width: calc(100vw - 24px);
-    max-height: 85dvh;
+    max-height: calc(var(--app-height) * 0.85);
   }
   .folder-path-bar {
     flex-wrap: wrap;
@@ -2800,7 +2816,7 @@ code {
   .lightbox video {
     max-width: 100%;
     width: auto;
-    max-height: 76dvh;
+    max-height: calc(var(--app-height) * 0.76);
   }
   .lightbox-vc-grid {
     grid-template-columns: 1fr;
@@ -3940,8 +3956,7 @@ code {
 }
 .ctx-ai-sheet {
   width: min(620px, 100%);
-  max-height: 86vh;
-  max-height: 86dvh;
+  max-height: calc(var(--app-height) * 0.86);
   background: var(--bg-panel);
   color: var(--text-main);
   border: 1px solid var(--border);
@@ -5772,7 +5787,7 @@ code {
   }
   .ctx-ai-sheet {
     width: 100%;
-    max-height: 88dvh;
+    max-height: calc(var(--app-height) * 0.88);
     border-radius: 16px 16px 0 0;
     border-left: none;
     border-right: none;

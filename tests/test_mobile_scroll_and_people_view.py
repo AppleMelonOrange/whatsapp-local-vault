@@ -62,22 +62,58 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
     def test_mobile_viewport_and_lightbox_scroll_lock_css(self) -> None:
         css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
 
+        root_rule = re.search(r":root\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(root_rule)
+        self.assertIn("--app-height: 100vh;", root_rule.group(1))
+        self.assertIn("--app-height: 100dvh;", root_rule.group(1))
+
+        standalone_rule = re.search(
+            r"@media\s*\(display-mode:\s*standalone\),\s*\(display-mode:\s*fullscreen\)\s*\{\s*:root\s*\{([^}]*)\}\s*\}",
+            css,
+        )
+        self.assertIsNotNone(standalone_rule)
+        self.assertIn("--app-height: 100vh;", standalone_rule.group(1))
+
+        self.assertEqual(css.count("dvh"), 1)
+
         base_html = re.search(r"html,\s*body\s*\{([^}]*)\}", css)
         self.assertIsNotNone(base_html)
+        self.assertIn("height: var(--app-height);", base_html.group(1))
         self.assertIn("overflow: hidden;", base_html.group(1))
         self.assertIn("overscroll-behavior: none;", base_html.group(1))
 
+        app_shell = re.search(r"\n\.app-shell\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(app_shell)
+        self.assertIn("height: 100%;", app_shell.group(1))
+
         mobile_block = _extract_media_768_block(css)
-        mobile_html = re.search(r"html,\s*body\s*\{([^}]*)\}", mobile_block)
+        mobile_html = re.search(r"\n\s*html\s*\{([^}]*)\}", mobile_block)
         self.assertIsNotNone(mobile_html)
+        self.assertNotIn("position: fixed;", mobile_html.group(1))
         for prop in (
-            "position: fixed;",
-            "inset: 0;",
-            "height: 100dvh;",
+            "height: var(--app-height);",
             "overflow: hidden;",
             "overscroll-behavior: none;",
         ):
             self.assertIn(prop, mobile_html.group(1))
+
+        mobile_body = re.search(r"\n\s*body\s*\{([^}]*)\}", mobile_block)
+        self.assertIsNotNone(mobile_body)
+        for prop in (
+            "position: fixed;",
+            "inset: 0;",
+            "height: var(--app-height);",
+            "overflow: hidden;",
+            "overscroll-behavior: none;",
+        ):
+            self.assertIn(prop, mobile_body.group(1))
+
+        mobile_info_drawer = re.search(
+            r"/\* Info Drawer full-screen overlay \*/\s*#info-drawer\s*\{([^}]*)\}",
+            mobile_block,
+        )
+        self.assertIsNotNone(mobile_info_drawer)
+        self.assertIn("height: var(--app-height);", mobile_info_drawer.group(1))
 
         frame_rule = re.search(
             r"\.app-shell,\s*\.main-area,\s*\.view,\s*\.view\.active,\s*\.conversation-pane,\s*\.conversation-active,\s*\.chat-sidebar,\s*#info-drawer\s*\{([^}]*)\}",
