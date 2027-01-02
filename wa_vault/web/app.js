@@ -112,9 +112,98 @@
     return out;
   }
 
+  const VIEW_RETURN_LABELS = {
+    chats: "Chats",
+    media: "Media",
+    people: "People",
+    topics: "Topics",
+    profiles: "Profiles",
+    receipts: "Receipts",
+    actions: "Actions",
+    storage: "Storage",
+    sources: "Backups",
+    locations: "Locations",
+    ai: "AI",
+  };
+
+  function deriveJumpReturnLabel(origin) {
+    const o = origin && typeof origin === "object" ? origin : {};
+    if (o.label) return String(o.label);
+    if (o.view === "topics") {
+      return o.activeTopicId ? "Topic" : (o.topicsMode === "profiles" ? "Profiles" : "Topics");
+    }
+    if (o.view === "chats") {
+      if (o.infoOpen) {
+        return o.infoView === "media"
+          ? "Chat Media"
+          : o.infoView === "starred"
+            ? "Starred"
+            : o.infoView === "minutes"
+              ? "Minutes"
+              : "Info";
+      }
+      if (o.globalSearchMode && o.mobileChatOpen === false) return "Search";
+      if (o.fromStanzaId) return "Previous";
+      return "Chats";
+    }
+    return VIEW_RETURN_LABELS[o.view] || "Back";
+  }
+
+  function pushJumpReturnFrame(stack, origin, maxDepth = 20) {
+    const nextStack = Array.isArray(stack) ? stack.slice() : [];
+    const o = origin && typeof origin === "object" ? origin : {};
+    const frame = {
+      id: o.id,
+      view: o.view || "chats",
+      label: deriveJumpReturnLabel(o),
+      scrollTop: Number.isFinite(o.scrollTop) ? Math.max(0, o.scrollTop) : 0,
+      chatJid: o.chatJid || null,
+      fromStanzaId: o.fromStanzaId || null,
+      infoOpen: Boolean(o.infoOpen),
+      infoView: o.infoView || "main",
+      infoMediaTab: o.infoMediaTab || "media",
+      infoScrollTop: Number.isFinite(o.infoScrollTop) ? Math.max(0, o.infoScrollTop) : 0,
+      mobileChatOpen: o.mobileChatOpen == null ? null : Boolean(o.mobileChatOpen),
+      globalSearchMode: Boolean(o.globalSearchMode),
+      topicsMode: o.topicsMode || "topics",
+      activeTopicId: o.activeTopicId || null,
+    };
+    const top = nextStack.length ? nextStack[nextStack.length - 1] : null;
+    if (
+      top &&
+      top.view === frame.view &&
+      top.chatJid === frame.chatJid &&
+      top.fromStanzaId === frame.fromStanzaId &&
+      top.infoOpen === frame.infoOpen &&
+      top.infoView === frame.infoView &&
+      top.mobileChatOpen === frame.mobileChatOpen
+    ) {
+      nextStack[nextStack.length - 1] = frame;
+    } else {
+      nextStack.push(frame);
+    }
+    const capped = maxDepth > 0 && nextStack.length > maxDepth ? nextStack.slice(-maxDepth) : nextStack;
+    return { stack: capped, frame };
+  }
+
+  function popJumpReturnFramesAfter(stack, targetId) {
+    const nextStack = Array.isArray(stack) ? stack.slice() : [];
+    let restoredFrame = null;
+    while (nextStack.length > 0 && nextStack[nextStack.length - 1].id > targetId) {
+      restoredFrame = nextStack.pop();
+    }
+    return { stack: nextStack, restoredFrame };
+  }
+
   if (typeof document === "undefined") {
     if (typeof module !== "undefined" && module.exports) {
-      module.exports = { deriveWhatsAppLinks, renderRichText };
+      module.exports = {
+        deriveWhatsAppLinks,
+        renderRichText,
+        deriveJumpReturnLabel,
+        pushJumpReturnFrame,
+        popJumpReturnFramesAfter,
+      };
     }
     return;
   }
@@ -251,6 +340,7 @@
     hasMoreBefore: false,
     hasMoreAfter: false,
     globalSearchMode: false,
+    jumpReturnStack: [],
     importTimer: null,
     folderCurrentPath: "",
     folderParentPath: null,
@@ -503,6 +593,162 @@
   }
 
   // View switching
+  let jumpReturnSeq = 0;
+
+  function getViewScrollContainer(viewName) {
+    if (viewName === "media") return $("#media-panel-scroll");
+    if (viewName === "chats") return $("#messages-scroll");
+    return $(`#view-${viewName} .panel-page`);
+  }
+
+  function renderJumpReturnButton() {
+    const btn = $("#mobile-chat-back-btn");
+    const labelEl = $("#mobile-chat-back-label");
+    if (!btn) return;
+    const top = state.jumpReturnStack.length ? state.jumpReturnStack[state.jumpReturnStack.length - 1] : null;
+    if (top) {
+      const label = top.label || "Back";
+      btn.classList.add("has-return-target");
+      btn.title = `Back to ${label}`;
+      btn.setAttribute("aria-label", `Back to ${label}`);
+      if (labelEl) labelEl.textContent = label;
+    } else {
+      btn.classList.remove("has-return-target");
+      btn.title = "Back to chats";
+      btn.setAttribute("aria-label", "Back to chats");
+      if (labelEl) labelEl.textContent = "";
+    }
+  }
+
+  function captureAndPushJumpReturn(extra = {}) {
+    const view = extra.view || state.view || "chats";
+    const scrollEl = getViewScrollContainer(view);
+    const infoBody = $("#info-drawer-body");
+    const isMobileOpen = $("#view-chats")?.classList.contains("mobile-chat-open");
+    const origin = {
+      view,
+      scrollTop: scrollEl ? scrollEl.scrollTop : 0,
+      chatJid: state.activeChatJid || null,
+      fromStanzaId: null,
+      infoOpen: Boolean(state.infoOpen),
+      infoView: state.infoView || "main",
+      infoMediaTab: state.infoMediaTab || "media",
+      infoScrollTop: infoBody ? infoBody.scrollTop : 0,
+      mobileChatOpen: extra.mobileChatOpen !== undefined ? extra.mobileChatOpen : (view === "chats" ? Boolean(isMobileOpen) : null),
+      globalSearchMode: Boolean(state.globalSearchMode),
+      topicsMode: state.topicsMode || "topics",
+      activeTopicId: state.activeTopicId || null,
+      ...extra,
+      id: ++jumpReturnSeq,
+    };
+    const res = pushJumpReturnFrame(state.jumpReturnStack, origin);
+    state.jumpReturnStack = res.stack;
+    try {
+      window.history.pushState({ waJumpReturnId: res.frame.id }, "");
+    } catch (_) {}
+    renderJumpReturnButton();
+    return res.frame;
+  }
+
+  function clearJumpReturnStack() {
+    state.jumpReturnStack = [];
+    renderJumpReturnButton();
+  }
+
+  async function restoreJumpReturnFrame(frame) {
+    if (!frame) return;
+    if (frame.view !== "chats") {
+      switchView(frame.view, { skipLoad: true });
+      if (state.infoOpen) toggleInfoDrawer(false);
+      const scrollEl = getViewScrollContainer(frame.view);
+      if (scrollEl) {
+        scrollEl.scrollTop = frame.scrollTop || 0;
+        requestAnimationFrame(() => {
+          scrollEl.scrollTop = frame.scrollTop || 0;
+        });
+      }
+      renderJumpReturnButton();
+      return;
+    }
+
+    if (state.view !== "chats") {
+      switchView("chats", { skipLoad: true });
+    }
+    if (frame.mobileChatOpen === false) {
+      if (state.infoOpen) toggleInfoDrawer(false);
+      setMobileChatOpen(false);
+      renderJumpReturnButton();
+      return;
+    }
+
+    setMobileChatOpen(true);
+    const scrollEl = $("#messages-scroll");
+    if (frame.chatJid && frame.chatJid !== state.activeChatJid) {
+      if (state.infoOpen) toggleInfoDrawer(false);
+      await openChat(frame.chatJid, {
+        preserveReturnStack: true,
+        ...(frame.fromStanzaId ? { aroundStanzaId: frame.fromStanzaId } : {}),
+      });
+      if (!frame.fromStanzaId && scrollEl && state.activeChatJid === frame.chatJid) {
+        scrollEl.scrollTop = frame.scrollTop || 0;
+        requestAnimationFrame(() => {
+          scrollEl.scrollTop = frame.scrollTop || 0;
+        });
+      }
+    } else if (frame.fromStanzaId) {
+      await jumpToStanza(frame.fromStanzaId, { preserveReturnStack: true });
+    } else if (scrollEl) {
+      cancelJumpAnchor();
+      scrollEl.scrollTop = frame.scrollTop || 0;
+      requestAnimationFrame(() => {
+        scrollEl.scrollTop = frame.scrollTop || 0;
+      });
+    }
+
+    if (frame.infoOpen) {
+      state.infoView = frame.infoView || "main";
+      state.infoMediaTab = frame.infoMediaTab || "media";
+      await toggleInfoDrawer(true, { preserveView: true });
+      const infoBody = $("#info-drawer-body");
+      if (infoBody) {
+        infoBody.scrollTop = frame.infoScrollTop || 0;
+        requestAnimationFrame(() => {
+          infoBody.scrollTop = frame.infoScrollTop || 0;
+        });
+      }
+    } else if (state.infoOpen) {
+      toggleInfoDrawer(false);
+    }
+
+    renderJumpReturnButton();
+  }
+
+  function navigateBackFromChat() {
+    if (state.jumpReturnStack.length > 0) {
+      const frame = state.jumpReturnStack.pop();
+      renderJumpReturnButton();
+      restoreJumpReturnFrame(frame);
+      if (window.history && window.history.state && window.history.state.waJumpReturnId === frame.id) {
+        try {
+          window.history.back();
+        } catch (_) {}
+      }
+      return;
+    }
+    setMobileChatOpen(false);
+    if (state.infoOpen) toggleInfoDrawer(false);
+  }
+
+  window.addEventListener("popstate", (ev) => {
+    const targetId = ev.state && typeof ev.state.waJumpReturnId === "number" ? ev.state.waJumpReturnId : 0;
+    const res = popJumpReturnFramesAfter(state.jumpReturnStack, targetId);
+    state.jumpReturnStack = res.stack;
+    renderJumpReturnButton();
+    if (res.restoredFrame) {
+      restoreJumpReturnFrame(res.restoredFrame);
+    }
+  });
+
   function switchView(viewName, opts = {}) {
     state.view = viewName;
     setMobileChatOpen(false);
@@ -511,16 +757,7 @@
     });
     $$(".view").forEach((v) => v.classList.remove("active"));
     $(`#view-${viewName}`).classList.add("active");
-    if (viewName === "topics") {
-      loadTopicsSection();
-    }
-    if (viewName === "people" && !opts.skipLoad) {
-      loadPeopleView(opts.personUuid || null);
-      loadPhotosSyncStatus({ schedulePoll: false });
-    }
-    if (viewName === "media") {
-      loadMediaView();
-    } else {
+    if (viewName !== "media") {
       const st = state.photosSyncStatus;
       const activeJob = Boolean(st && (st.sync_running || st.running || st.save_job?.running));
       if (!activeJob) clearMediaStatusPoll();
@@ -529,6 +766,21 @@
       state.mediaBulkSheetOpen = false;
     }
     renderMediaBulkBar();
+    if (viewName !== "ai") {
+      clearEnrichStatusPoll();
+      clearFaceSyncPoll();
+    }
+    if (opts.skipLoad) return;
+    if (viewName === "topics") {
+      loadTopicsSection();
+    }
+    if (viewName === "people") {
+      loadPeopleView(opts.personUuid || null);
+      loadPhotosSyncStatus({ schedulePoll: false });
+    }
+    if (viewName === "media") {
+      loadMediaView();
+    }
     if (viewName === "receipts") {
       loadReceiptsView();
     }
@@ -550,10 +802,6 @@
     }
     if (viewName === "locations") {
       refreshLocations();
-    }
-    if (viewName !== "ai") {
-      clearEnrichStatusPoll();
-      clearFaceSyncPoll();
     }
     if (viewName === "ai") {
       loadEnrichStatus();
@@ -580,7 +828,10 @@
   }
 
   $$(".rail-btn[data-view]").forEach((btn) => {
-    btn.addEventListener("click", () => switchView(btn.dataset.view));
+    btn.addEventListener("click", () => {
+      clearJumpReturnStack();
+      switchView(btn.dataset.view);
+    });
   });
 
   // Global Backup Check & Startup Banner
@@ -954,7 +1205,16 @@
     el.querySelectorAll(".chat-item").forEach((node) => {
       node.addEventListener("click", () => {
         const sid = node.dataset.stanza;
-        openChat(node.dataset.jid, sid ? { aroundStanzaId: sid } : {});
+        const isMobileGlobalSearch = state.globalSearchMode && window.innerWidth <= 768;
+        if (isMobileGlobalSearch) {
+          captureAndPushJumpReturn({ mobileChatOpen: false, globalSearchMode: true });
+        }
+        openChat(
+          node.dataset.jid,
+          sid
+            ? { aroundStanzaId: sid, preserveReturnStack: isMobileGlobalSearch }
+            : { preserveReturnStack: isMobileGlobalSearch },
+        );
       });
     });
   }
@@ -1069,11 +1329,15 @@
       $("#info-drawer-back").classList.add("hidden");
       $("#info-drawer-body").innerHTML = loadingMarkup("Loading…");
     }
+    renderJumpReturnButton();
   }
 
   async function openChat(jid, opts = {}) {
     clearTimeout(inchatDebounce);
     cancelJumpAnchor();
+    if (!opts.preserveReturnStack) {
+      clearJumpReturnStack();
+    }
     const isNewChat = state.activeChatJid !== jid;
     const seq = ++chatLoadSeq;
     if (isNewChat) {
@@ -1292,6 +1556,7 @@
 
     const hasWaActions = renderWhatsAppActions($("#conv-wa-actions"), c, "bar");
     $("#conv-footer")?.classList.toggle("hidden", !hasWaActions);
+    renderJumpReturnButton();
   }
 
   function getReactionGroups(ex) {
@@ -1587,7 +1852,17 @@
     list.innerHTML = parts.join("");
 
     list.querySelectorAll("[data-jump-stanza]").forEach((el) => {
-      el.addEventListener("click", () => jumpToStanza(el.dataset.jumpStanza));
+      el.addEventListener("click", () => {
+        const targetStanza = el.dataset.jumpStanza;
+        const row = el.closest(".msg-row");
+        const fromStanzaId = row ? (row.dataset.stanzaId || row.dataset.stanza || null) : null;
+        if (targetStanza && fromStanzaId && targetStanza !== fromStanzaId) {
+          captureAndPushJumpReturn({ fromStanzaId });
+        } else if (targetStanza && !fromStanzaId) {
+          captureAndPushJumpReturn();
+        }
+        jumpToStanza(targetStanza);
+      });
     });
     list.querySelectorAll("[data-reaction-toast]").forEach((el) => {
       el.addEventListener("click", () => showToast(el.dataset.reactionToast));
@@ -1728,12 +2003,12 @@
     return true;
   }
 
-  async function jumpToStanza(stanzaId) {
+  async function jumpToStanza(stanzaId, opts = {}) {
     if (!stanzaId || !state.activeChatJid) return;
     if (window.innerWidth <= 768 && state.infoOpen) toggleInfoDrawer(false);
     if (highlightStanza(stanzaId)) return;
     try {
-      await openChat(state.activeChatJid, { aroundStanzaId: stanzaId });
+      await openChat(state.activeChatJid, { aroundStanzaId: stanzaId, preserveReturnStack: true });
     } catch (e) {
       showToast("Original quoted message is not stored in this chat.");
     }
@@ -1842,7 +2117,10 @@
 
   function wireMemberClicks(container) {
     container.querySelectorAll("[data-open-dm]").forEach((el) => {
-      el.addEventListener("click", () => openChat(el.dataset.openDm));
+      el.addEventListener("click", () => {
+        captureAndPushJumpReturn();
+        openChat(el.dataset.openDm, { preserveReturnStack: true });
+      });
     });
   }
 
@@ -2046,7 +2324,10 @@
       el.addEventListener("click", () => openLightbox(el.dataset.previewLightbox, el.dataset.caption, el.dataset.stanza || null, previewItems, idx));
     });
     body.querySelectorAll("[data-open-group]").forEach((el) => {
-      el.addEventListener("click", () => openChat(el.dataset.openGroup));
+      el.addEventListener("click", () => {
+        captureAndPushJumpReturn();
+        openChat(el.dataset.openGroup, { preserveReturnStack: true });
+      });
     });
     const importChatBtn = body.querySelector("[data-import-chat-jid]");
     if (importChatBtn) {
@@ -2305,6 +2586,7 @@
     body.querySelectorAll("[data-jump-stanza]").forEach((el) => {
       el.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        captureAndPushJumpReturn();
         jumpToStanza(el.dataset.jumpStanza);
       });
     });
@@ -2381,7 +2663,10 @@
 
     body.innerHTML = listHtml + loadMoreHtml;
     body.querySelectorAll("[data-jump-stanza]").forEach((el) => {
-      el.addEventListener("click", () => jumpToStanza(el.dataset.jumpStanza));
+      el.addEventListener("click", () => {
+        captureAndPushJumpReturn();
+        jumpToStanza(el.dataset.jumpStanza);
+      });
     });
     const moreBtn = body.querySelector("#drawer-starred-more");
     if (moreBtn) {
@@ -2751,7 +3036,10 @@
       });
     });
     body.querySelectorAll("[data-jump-stanza]").forEach((el) => {
-      el.addEventListener("click", () => jumpToStanza(el.dataset.jumpStanza));
+      el.addEventListener("click", () => {
+        captureAndPushJumpReturn();
+        jumpToStanza(el.dataset.jumpStanza);
+      });
     });
   }
 
@@ -2780,19 +3068,17 @@
     renderMinutesDrawerBody(reqJid);
   }
 
-  function toggleInfoDrawer(force) {
+  function toggleInfoDrawer(force, opts = {}) {
     if (!state.activeChatJid) return;
     state.infoOpen = typeof force === "boolean" ? force : !state.infoOpen;
     $("#info-drawer").classList.toggle("hidden", !state.infoOpen);
     if (state.infoOpen) {
-      state.infoView = "main";
-      loadInfoDrawer();
+      if (!opts.preserveView) state.infoView = "main";
+      return loadInfoDrawer();
     }
+    return Promise.resolve();
   }
-  $("#mobile-chat-back-btn").addEventListener("click", () => {
-    setMobileChatOpen(false);
-    if (state.infoOpen) toggleInfoDrawer(false);
-  });
+  $("#mobile-chat-back-btn").addEventListener("click", navigateBackFromChat);
   $("#conv-minutes-btn").addEventListener("click", () => {
     if (!state.activeChatJid) return;
     if (state.infoOpen && state.infoView === "minutes") {
@@ -2996,9 +3282,12 @@
     const chatJid = state.lightboxChatJid;
     closeLightbox();
     if (!stanzaId) return;
+    if (state.view !== "chats" || (chatJid && state.activeChatJid !== chatJid) || state.infoOpen) {
+      captureAndPushJumpReturn();
+    }
     if (chatJid && (state.view !== "chats" || state.activeChatJid !== chatJid)) {
       switchView("chats");
-      openChat(chatJid, { aroundStanzaId: stanzaId });
+      openChat(chatJid, { aroundStanzaId: stanzaId, preserveReturnStack: true });
     } else {
       jumpToStanza(stanzaId);
     }
@@ -3313,7 +3602,10 @@
       });
     });
     tbody.querySelectorAll(".chat-link").forEach((btn) => {
-      btn.addEventListener("click", () => openChat(btn.dataset.openJid));
+      btn.addEventListener("click", () => {
+        captureAndPushJumpReturn();
+        openChat(btn.dataset.openJid, { preserveReturnStack: true });
+      });
     });
     tbody.querySelectorAll(".storage-import-one").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -4731,6 +5023,7 @@
     clearFaceSyncPoll();
     applyFaceSyncStatus(null);
     showFaceTestMessage("", "");
+    clearJumpReturnStack();
     state.activeChatJid = null;
     state.activeChat = null;
     state.messages = [];
@@ -5613,7 +5906,8 @@
         const jid = btn.dataset.openChat;
         if (!jid) return;
         const sid = btn.dataset.stanza;
-        openChat(jid, sid ? { aroundStanzaId: sid } : {});
+        captureAndPushJumpReturn();
+        openChat(jid, sid ? { aroundStanzaId: sid, preserveReturnStack: true } : { preserveReturnStack: true });
       });
     });
   }
@@ -9822,11 +10116,14 @@
       getMediaUrl: mediaUrlFor,
       onJumpToMessage: (chatJid, stanzaId) => {
         if (!chatJid) return;
+        if (state.view !== "chats" || (chatJid && state.activeChatJid !== chatJid) || state.infoOpen || Boolean(stanzaId)) {
+          captureAndPushJumpReturn();
+        }
         if (state.view !== "chats") switchView("chats");
         if (chatJid === state.activeChatJid && stanzaId) {
           jumpToStanza(stanzaId);
         } else {
-          openChat(chatJid, stanzaId ? { aroundStanzaId: stanzaId } : {});
+          openChat(chatJid, stanzaId ? { aroundStanzaId: stanzaId, preserveReturnStack: true } : { preserveReturnStack: true });
         }
       },
       onOpenSettings: () => switchView("ai"),
