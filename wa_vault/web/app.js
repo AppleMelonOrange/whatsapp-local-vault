@@ -575,6 +575,29 @@
   }
   initTheme();
 
+  // Dynamic Island / camera horizontal safe-area SSOT (apply inset only on the physical notch edge)
+  function resolveIslandSide() {
+    let angle = null;
+    if (window.screen && window.screen.orientation && typeof window.screen.orientation.angle === "number") {
+      angle = window.screen.orientation.angle;
+    } else if (typeof window.orientation === "number") {
+      angle = window.orientation;
+    }
+    if (angle === null) return "none";
+    const norm = ((angle % 360) + 360) % 360;
+    if (norm === 90) return "left";
+    if (norm === 270) return "right";
+    return "none";
+  }
+
+  function syncIslandSide() {
+    document.documentElement.dataset.islandSide = resolveIslandSide();
+  }
+  syncIslandSide();
+  window.screen?.orientation?.addEventListener?.("change", syncIslandSide);
+  window.addEventListener("orientationchange", syncIslandSide);
+  window.addEventListener("resize", syncIslandSide);
+
   $("#theme-toggle").addEventListener("click", () => {
     const root = document.documentElement;
     const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";

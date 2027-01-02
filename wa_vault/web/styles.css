@@ -29,6 +29,8 @@
   --shadow: 0 1px 0.5px rgba(11, 20, 26, 0.13);
   --app-height: 100vh;
   --app-height: 100dvh;
+  --safe-left: 0px;
+  --safe-right: 0px;
 }
 
 [data-theme="dark"] {
@@ -73,6 +75,17 @@
   }
 }
 
+/* iOS reports horizontal safe-area insets symmetrically on both edges in landscape.
+   Only apply the inset on the active Dynamic Island / camera edge so the opposite
+   edge never gets a wasted gap. Forbidden: do not use raw horizontal safe-area env()
+   values on layout containers; read var(--safe-left) / var(--safe-right). */
+:root[data-island-side="left"] {
+  --safe-left: env(safe-area-inset-left);
+}
+:root[data-island-side="right"] {
+  --safe-right: env(safe-area-inset-right);
+}
+
 * { box-sizing: border-box; }
 html, body {
   margin: 0;
@@ -115,14 +128,14 @@ code {
 
 /* Left Rail */
 .rail {
-  width: calc(64px + env(safe-area-inset-left));
+  width: calc(64px + var(--safe-left));
   min-height: 0;
   background: var(--bg-rail);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: calc(12px + env(safe-area-inset-top)) 0 calc(12px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
+  padding: calc(12px + env(safe-area-inset-top)) 0 calc(12px + env(safe-area-inset-bottom)) var(--safe-left);
   gap: 8px;
   flex-shrink: 0;
   overflow-y: auto;
@@ -225,7 +238,7 @@ code {
 /* Account & Location Switcher Popover */
 .switcher-popover {
   position: fixed;
-  left: calc(72px + env(safe-area-inset-left));
+  left: calc(72px + var(--safe-left));
   top: 56px;
   width: min(340px, calc(100vw - 88px));
   max-height: 75vh;
@@ -335,7 +348,7 @@ code {
   position: relative;
   display: flex;
   flex-direction: column;
-  padding-right: env(safe-area-inset-right);
+  padding-right: var(--safe-right);
 }
 
 .new-backup-banner {
@@ -2215,7 +2228,7 @@ code {
   align-items: center;
   justify-content: safe center;
   z-index: 1000;
-  padding: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left));
+  padding: calc(24px + env(safe-area-inset-top)) calc(24px + var(--safe-right)) calc(24px + env(safe-area-inset-bottom)) calc(24px + var(--safe-left));
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2270,7 +2283,7 @@ code {
 .lightbox-close {
   position: absolute;
   top: calc(16px + env(safe-area-inset-top));
-  right: calc(20px + env(safe-area-inset-right));
+  right: calc(20px + var(--safe-right));
   border: none;
   background: rgba(255, 255, 255, 0.15);
   color: #fff;
@@ -2813,11 +2826,11 @@ code {
     order: -1;
   }
   .lightbox {
-    padding: calc(16px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+    padding: calc(16px + env(safe-area-inset-top)) calc(16px + var(--safe-right)) calc(16px + env(safe-area-inset-bottom)) calc(16px + var(--safe-left));
   }
   .lightbox-close {
     top: calc(12px + env(safe-area-inset-top));
-    right: calc(16px + env(safe-area-inset-right));
+    right: calc(16px + var(--safe-right));
     width: 40px;
     height: 40px;
   }

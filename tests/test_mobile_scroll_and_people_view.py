@@ -66,6 +66,8 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
         self.assertIsNotNone(root_rule)
         self.assertIn("--app-height: 100vh;", root_rule.group(1))
         self.assertIn("--app-height: 100dvh;", root_rule.group(1))
+        self.assertIn("--safe-left: 0px;", root_rule.group(1))
+        self.assertIn("--safe-right: 0px;", root_rule.group(1))
 
         standalone_rule = re.search(
             r"@media\s*\(display-mode:\s*standalone\),\s*\(display-mode:\s*fullscreen\)\s*\{\s*:root\s*\{([^}]*)\}\s*\}",
@@ -74,7 +76,17 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
         self.assertIsNotNone(standalone_rule)
         self.assertIn("--app-height: 100vh;", standalone_rule.group(1))
 
+        island_left = re.search(r':root\[data-island-side="left"\]\s*\{([^}]*)\}', css)
+        self.assertIsNotNone(island_left)
+        self.assertIn("--safe-left: env(safe-area-inset-left);", island_left.group(1))
+
+        island_right = re.search(r':root\[data-island-side="right"\]\s*\{([^}]*)\}', css)
+        self.assertIsNotNone(island_right)
+        self.assertIn("--safe-right: env(safe-area-inset-right);", island_right.group(1))
+
         self.assertEqual(css.count("dvh"), 1)
+        self.assertEqual(css.count("env(safe-area-inset-left)"), 1)
+        self.assertEqual(css.count("env(safe-area-inset-right)"), 1)
 
         base_html = re.search(r"html,\s*body\s*\{([^}]*)\}", css)
         self.assertIsNotNone(base_html)
@@ -95,10 +107,14 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
             "overscroll-behavior: contain;",
             "-webkit-overflow-scrolling: touch;",
             "touch-action: pan-y;",
-            "env(safe-area-inset-left)",
+            "var(--safe-left)",
             "env(safe-area-inset-bottom)",
         ):
             self.assertIn(prop, base_rail.group(1))
+
+        switcher_popover = re.search(r"\n\.switcher-popover\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(switcher_popover)
+        self.assertIn("var(--safe-left)", switcher_popover.group(1))
 
         base_rail_brand = re.search(r"\n\.rail-brand\s*\{([^}]*)\}", css)
         self.assertIsNotNone(base_rail_brand)
@@ -177,7 +193,7 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
 
         base_main_area = re.search(r"\n\.main-area\s*\{([^}]*)\}", css)
         self.assertIsNotNone(base_main_area)
-        self.assertIn("padding-right: env(safe-area-inset-right);", base_main_area.group(1))
+        self.assertIn("padding-right: var(--safe-right);", base_main_area.group(1))
 
         lb_base = re.search(r"\n\.lightbox\s*\{([^}]*)\}", css)
         self.assertIsNotNone(lb_base)
@@ -188,14 +204,19 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
             "overflow-y: auto;",
             "overscroll-behavior: contain;",
             "touch-action: pan-y;",
-            "env(safe-area-inset-left)",
-            "env(safe-area-inset-right)",
+            "var(--safe-left)",
+            "var(--safe-right)",
         ):
             self.assertIn(prop, lb_base.group(1))
 
         lb_close_base = re.search(r"\n\.lightbox-close\s*\{([^}]*)\}", css)
         self.assertIsNotNone(lb_close_base)
-        self.assertIn("env(safe-area-inset-right)", lb_close_base.group(1))
+        self.assertIn("var(--safe-right)", lb_close_base.group(1))
+
+        js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertIn("resolveIslandSide", js)
+        self.assertIn("syncIslandSide", js)
+        self.assertIn("dataset.islandSide", js)
 
         lb_mobile_media = re.search(r"\.lightbox img,\s*\.lightbox video\s*\{([^}]*)\}", mobile_block)
         self.assertIsNotNone(lb_mobile_media)
