@@ -115,15 +115,25 @@ code {
 
 /* Left Rail */
 .rail {
-  width: 64px;
+  width: calc(64px + env(safe-area-inset-left));
+  min-height: 0;
   background: var(--bg-rail);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 12px 0;
+  padding: calc(12px + env(safe-area-inset-top)) 0 calc(12px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
   gap: 8px;
   flex-shrink: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  scrollbar-width: none;
+}
+.rail::-webkit-scrollbar {
+  display: none;
 }
 
 .rail-brand {
@@ -135,6 +145,7 @@ code {
   align-items: center;
   justify-content: center;
   margin-bottom: 8px;
+  flex-shrink: 0;
 }
 .brand-dot {
   width: 14px;
@@ -157,6 +168,7 @@ code {
   align-items: center;
   justify-content: center;
   gap: 2px;
+  flex-shrink: 0;
 }
 .rail-btn:hover { background: var(--bg-hover); color: var(--text-main); }
 .rail-btn.active { background: var(--accent-soft); color: var(--accent); }
@@ -213,7 +225,7 @@ code {
 /* Account & Location Switcher Popover */
 .switcher-popover {
   position: fixed;
-  left: 72px;
+  left: calc(72px + env(safe-area-inset-left));
   top: 56px;
   width: min(340px, calc(100vw - 88px));
   max-height: 75vh;
@@ -2549,14 +2561,10 @@ code {
     overflow-y: hidden;
     overscroll-behavior: contain;
     touch-action: pan-x;
-    scrollbar-width: none;
     padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
     border-right: none;
     border-top: 1px solid var(--border);
     gap: 2px;
-  }
-  .rail::-webkit-scrollbar {
-    display: none;
   }
   .rail-brand,
   .rail-spacer {

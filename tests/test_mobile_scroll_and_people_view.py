@@ -86,6 +86,28 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
         self.assertIsNotNone(app_shell)
         self.assertIn("height: 100%;", app_shell.group(1))
 
+        base_rail = re.search(r"\n\.rail\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(base_rail)
+        for prop in (
+            "min-height: 0;",
+            "overflow-y: auto;",
+            "overflow-x: hidden;",
+            "overscroll-behavior: contain;",
+            "-webkit-overflow-scrolling: touch;",
+            "touch-action: pan-y;",
+            "env(safe-area-inset-left)",
+            "env(safe-area-inset-bottom)",
+        ):
+            self.assertIn(prop, base_rail.group(1))
+
+        base_rail_brand = re.search(r"\n\.rail-brand\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(base_rail_brand)
+        self.assertIn("flex-shrink: 0;", base_rail_brand.group(1))
+
+        base_rail_btn = re.search(r"\n\.rail-btn\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(base_rail_btn)
+        self.assertIn("flex-shrink: 0;", base_rail_btn.group(1))
+
         mobile_block = _extract_media_768_block(css)
         mobile_html = re.search(r"\n\s*html\s*\{([^}]*)\}", mobile_block)
         self.assertIsNotNone(mobile_html)
