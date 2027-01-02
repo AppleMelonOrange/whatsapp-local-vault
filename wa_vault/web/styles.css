@@ -335,6 +335,7 @@ code {
   position: relative;
   display: flex;
   flex-direction: column;
+  padding-right: env(safe-area-inset-right);
 }
 
 .new-backup-banner {
@@ -2214,7 +2215,7 @@ code {
   align-items: center;
   justify-content: safe center;
   z-index: 1000;
-  padding: 24px;
+  padding: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left));
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2268,8 +2269,8 @@ code {
 }
 .lightbox-close {
   position: absolute;
-  top: 16px;
-  right: 20px;
+  top: calc(16px + env(safe-area-inset-top));
+  right: calc(20px + env(safe-area-inset-right));
   border: none;
   background: rgba(255, 255, 255, 0.15);
   color: #fff;
@@ -2812,11 +2813,11 @@ code {
     order: -1;
   }
   .lightbox {
-    padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+    padding: calc(16px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
   }
   .lightbox-close {
     top: calc(12px + env(safe-area-inset-top));
-    right: 16px;
+    right: calc(16px + env(safe-area-inset-right));
     width: 40px;
     height: 40px;
   }

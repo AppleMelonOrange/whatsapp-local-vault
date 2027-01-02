@@ -175,6 +175,10 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
         ):
             self.assertIn(prop, rail_rule.group(1))
 
+        base_main_area = re.search(r"\n\.main-area\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(base_main_area)
+        self.assertIn("padding-right: env(safe-area-inset-right);", base_main_area.group(1))
+
         lb_base = re.search(r"\n\.lightbox\s*\{([^}]*)\}", css)
         self.assertIsNotNone(lb_base)
         for prop in (
@@ -184,8 +188,14 @@ class MobileScrollAndPeopleViewTests(unittest.TestCase):
             "overflow-y: auto;",
             "overscroll-behavior: contain;",
             "touch-action: pan-y;",
+            "env(safe-area-inset-left)",
+            "env(safe-area-inset-right)",
         ):
             self.assertIn(prop, lb_base.group(1))
+
+        lb_close_base = re.search(r"\n\.lightbox-close\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(lb_close_base)
+        self.assertIn("env(safe-area-inset-right)", lb_close_base.group(1))
 
         lb_mobile_media = re.search(r"\.lightbox img,\s*\.lightbox video\s*\{([^}]*)\}", mobile_block)
         self.assertIsNotNone(lb_mobile_media)
