@@ -952,26 +952,24 @@
       <!-- MEDIA GALLERY & APPLE PHOTOS SYNC VIEW -->
       <section id="view-media" class="view view-media">
         <div id="media-panel-scroll" class="panel-page media-panel-page">
-          <header class="panel-header">
-            <div>
-              <h1>Media Gallery</h1>
-              <p class="muted">Compare vaulted WhatsApp photos &amp; videos against your Apple Photos libraries, triage what to keep, and save in bulk.</p>
+          <!-- Zone 1: Header & Compact Status Strip -->
+          <header class="panel-header media-panel-header">
+            <div class="media-header-title-row">
+              <h1>Media</h1>
+              <div id="media-lib-pills" class="media-lib-pills"></div>
             </div>
             <div class="header-actions">
-              <button id="media-sync-btn" type="button" class="btn btn-sm btn-primary">Sync Now</button>
+              <button id="media-sync-btn" type="button" class="btn btn-sm btn-primary">Sync</button>
               <button id="media-visual-scan-btn" type="button" class="btn btn-sm btn-ghost">Find Similar</button>
               <button id="media-visual-cancel-btn" type="button" class="btn btn-sm btn-ghost hidden">Pause</button>
               <button id="media-libraries-toggle-btn" type="button" class="btn btn-sm btn-ghost">Libraries</button>
             </div>
           </header>
 
-          <!-- Live Per-Library Sync Status Strip -->
+          <!-- Live Sync & Visual Scan Status Strip -->
           <div id="media-status-strip" class="media-status-strip">
-            <div id="media-lib-pills" class="media-lib-pills"></div>
-            <div class="media-status-strip-right">
-              <div id="media-sync-summary" class="media-sync-summary muted small"></div>
-              <div id="media-visual-status" class="media-visual-status muted small hidden"></div>
-            </div>
+            <div id="media-sync-summary" class="media-sync-summary muted small"></div>
+            <div id="media-visual-status" class="media-visual-status muted small hidden"></div>
           </div>
 
           <!-- Collapsible Multi-Library Manager -->
@@ -1028,89 +1026,117 @@
             </div>
           </div>
 
-          <!-- Primary Bucket Tabs (IN / OUT) + Mobile Filters Toggle -->
-          <div id="media-bucket-tabs" class="media-bucket-tabs" role="tablist" aria-label="Media bucket">
-            <button type="button" class="media-bucket-tab active" data-media-bucket="in" role="tab" aria-selected="true">
-              Received (IN) <span id="media-bucket-in-count" class="media-tab-count">0</span>
-            </button>
-            <button type="button" class="media-bucket-tab" data-media-bucket="out" role="tab" aria-selected="false">
-              Sent (OUT) <span id="media-bucket-out-count" class="media-tab-count">0</span>
-            </button>
-            <button id="media-filters-toggle-btn" type="button" class="btn btn-xs btn-ghost media-filters-toggle-btn" aria-expanded="false" aria-controls="media-filters-drawer">
-              Filters <span id="media-filters-badge" class="pill-count hidden">0</span>
-            </button>
+          <!-- Zone 2: Unified View & Status Bar -->
+          <div class="media-nav-bar">
+            <div id="media-bucket-tabs" class="media-bucket-tabs" role="tablist" aria-label="Media bucket">
+              <button type="button" class="media-bucket-tab active" data-media-bucket="in" role="tab" aria-selected="true">
+                Incoming <span id="media-bucket-in-count" class="media-tab-count">0</span>
+              </button>
+              <button type="button" class="media-bucket-tab" data-media-bucket="out" role="tab" aria-selected="false">
+                Sent <span id="media-bucket-out-count" class="media-tab-count">0</span>
+              </button>
+            </div>
+            <div id="media-status-pills" class="filter-pills domain-filter-pills media-pills-group" role="group" aria-label="Status filter">
+              <button type="button" class="pill active" data-media-status="unsaved">Not Saved <span id="media-count-unsaved" class="pill-count">0</span></button>
+              <button type="button" class="pill pill-likely" data-media-status="likely">Likely <span id="media-count-likely" class="pill-count">0</span></button>
+              <button type="button" class="pill" data-media-status="queued">Queued <span id="media-count-queued" class="pill-count">0</span></button>
+              <button type="button" class="pill" data-media-status="saved">Saved <span id="media-count-saved" class="pill-count">0</span></button>
+              <button type="button" class="pill" data-media-status="ignored">Ignored <span id="media-count-ignored" class="pill-count">0</span></button>
+              <button type="button" class="pill" data-media-status="all">All <span id="media-count-all" class="pill-count">0</span></button>
+            </div>
           </div>
 
-          <!-- Filter & Sort Bar -->
-          <div id="media-filter-bar" class="media-filter-bar">
-            <div class="media-filter-row">
-              <div id="media-status-pills" class="filter-pills domain-filter-pills media-pills-group" role="group" aria-label="Status filter">
-                <button type="button" class="pill active" data-media-status="unsaved">Not Saved <span id="media-count-unsaved" class="pill-count">0</span></button>
-                <button type="button" class="pill pill-likely" data-media-status="likely">Likely <span id="media-count-likely" class="pill-count">0</span></button>
-                <button type="button" class="pill" data-media-status="queued">Queued <span id="media-count-queued" class="pill-count">0</span></button>
-                <button type="button" class="pill" data-media-status="saved">Saved <span id="media-count-saved" class="pill-count">0</span></button>
-                <button type="button" class="pill" data-media-status="ignored">Ignored <span id="media-count-ignored" class="pill-count">0</span></button>
-                <button type="button" class="pill" data-media-status="all">All <span id="media-count-all" class="pill-count">0</span></button>
-              </div>
+          <!-- Likely Quality Sub-Tabs Bar (only visible when status === 'likely') -->
+          <div id="media-likely-quality-bar" class="media-likely-quality-bar hidden" role="group" aria-label="Likely quality filter">
+            <div class="media-likely-quality-tabs">
+              <button type="button" class="pill pill-sub active" data-media-quality="all">All</button>
+              <button type="button" class="pill pill-sub" data-media-quality="vault_better">↑ Vault Better <span id="media-quality-count-vault-better" class="pill-count">0</span></button>
+              <button type="button" class="pill pill-sub" data-media-quality="same">≈ Same <span id="media-quality-count-same" class="pill-count">0</span></button>
+              <button type="button" class="pill pill-sub" data-media-quality="photos_better">↓ Photos Better <span id="media-quality-count-photos-better" class="pill-count">0</span></button>
             </div>
+            <button id="media-ignore-photos-better-btn" type="button" class="btn btn-xs btn-ghost media-ignore-pb-btn hidden">Ignore Photos Better (0)</button>
+          </div>
 
-            <!-- Likely Quality Sub-Tabs Bar (only visible when status === 'likely') -->
-            <div id="media-likely-quality-bar" class="media-likely-quality-bar hidden" role="group" aria-label="Likely quality filter">
-              <div class="media-likely-quality-tabs">
-                <button type="button" class="pill pill-sub active" data-media-quality="all">All</button>
-                <button type="button" class="pill pill-sub" data-media-quality="vault_better">↑ Vault Better <span id="media-quality-count-vault-better" class="pill-count">0</span></button>
-                <button type="button" class="pill pill-sub" data-media-quality="same">≈ Same <span id="media-quality-count-same" class="pill-count">0</span></button>
-                <button type="button" class="pill pill-sub" data-media-quality="photos_better">↓ Photos Better <span id="media-quality-count-photos-better" class="pill-count">0</span></button>
+          <!-- Zone 3: Search / Sort / Quick-Filter Bar + Unified Collapsible Filters Drawer -->
+          <div id="media-filter-bar" class="media-filter-bar">
+            <div class="media-toolbar-primary">
+              <input id="media-search" type="search" class="compact-input media-search-input" placeholder="Search captions, filenames, chats, people…">
+              <span class="media-toolbar-break" aria-hidden="true"></span>
+              <select id="media-sort" class="compact-select media-sort-select" title="Sort order" aria-label="Sort order">
+                <option value="priority" selected>Priority</option>
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+                <option value="largest">Largest</option>
+              </select>
+              <div id="media-type-pills" class="people-match-toggle media-type-pills" role="group" aria-label="Media type filter">
+                <button type="button" class="btn btn-xs active" data-media-type="all" aria-pressed="true">All</button>
+                <button type="button" class="btn btn-xs" data-media-type="photo" aria-pressed="false">Photo</button>
+                <button type="button" class="btn btn-xs" data-media-type="video" aria-pressed="false">Video</button>
               </div>
-              <button id="media-ignore-photos-better-btn" type="button" class="btn btn-xs btn-ghost media-ignore-pb-btn hidden">Ignore Photos Better (0)</button>
+              <label class="media-priority-pill">
+                <input type="checkbox" id="media-has-priority-person">
+                <span>★ Priority Only</span>
+              </label>
+              <button id="media-filters-toggle-btn" type="button" class="btn btn-sm btn-ghost media-filters-toggle-btn" aria-expanded="false" aria-controls="media-filters-drawer">
+                Filters <span id="media-filters-badge" class="pill-count hidden">0</span><span class="media-filters-chevron" aria-hidden="true">▾</span>
+              </button>
             </div>
 
             <div id="media-filters-drawer" class="media-filters-drawer">
-              <div class="toolbar media-toolbar media-drawer-row">
-                <input id="media-search" type="search" class="compact-input flex-1" placeholder="Search captions, filenames, chats, people…">
-                <select id="media-sort" class="compact-select" title="Sort order">
-                  <option value="priority" selected>Priority (People First)</option>
-                  <option value="newest">Newest First</option>
-                  <option value="oldest">Oldest First</option>
-                  <option value="largest">Largest First</option>
-                </select>
-                <div id="media-type-pills" class="people-match-toggle" role="group" aria-label="Media type filter">
-                  <button type="button" class="btn btn-xs active" data-media-type="all" aria-pressed="true">All</button>
-                  <button type="button" class="btn btn-xs" data-media-type="photo" aria-pressed="false">Photos</button>
-                  <button type="button" class="btn btn-xs" data-media-type="video" aria-pressed="false">Videos</button>
-                </div>
-                <label class="inline-check media-named-toggle">
-                  <input type="checkbox" id="media-has-named-person">
-                  Has Named Person
-                </label>
-                <label class="inline-check media-named-toggle">
-                  <input type="checkbox" id="media-has-priority-person">
-                  ★ Priority People Only
-                </label>
-                <button id="media-priority-people-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Choose high-priority people for Priority sort">★ Priority People <span id="media-priority-people-count" class="pill-count">0</span></button>
-                <button id="media-ignored-chats-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Manage ignored / noise chats">Ignored Chats <span id="media-ignored-chats-count" class="pill-count">0</span></button>
-              </div>
-              <div class="toolbar media-toolbar media-drawer-row">
-                <select id="media-library-filter" class="compact-select" title="Library scope">
-                  <option value="">Any Library</option>
-                </select>
-                <select id="media-person-filter" class="compact-select" title="Filter by person">
-                  <option value="">All People</option>
-                </select>
-                <div class="media-chat-filter-wrap">
-                  <select id="media-chat-filter" class="compact-select" title="Filter by chat">
-                    <option value="">All Chats</option>
+              <div class="media-drawer-grid">
+                <label class="media-drawer-field">
+                  <span class="media-drawer-label">Person</span>
+                  <select id="media-person-filter" class="compact-select" title="Filter by person">
+                    <option value="">All People</option>
                   </select>
-                  <button id="media-chat-ignore-btn" type="button" class="btn btn-xs btn-ghost hidden" title="Ignore or un-ignore this chat in Media Gallery">Ignore Chat</button>
+                </label>
+                <div class="media-drawer-field">
+                  <span class="media-drawer-label">Chat</span>
+                  <div class="media-chat-filter-wrap">
+                    <select id="media-chat-filter" class="compact-select" title="Filter by chat" aria-label="Filter by chat">
+                      <option value="">All Chats</option>
+                    </select>
+                    <button id="media-chat-ignore-btn" type="button" class="btn btn-xs btn-ghost hidden" title="Ignore or un-ignore this chat in Media Gallery">Ignore Chat</button>
+                  </div>
                 </div>
-                <input id="media-from-date" type="date" class="compact-input" title="From date" aria-label="From date">
-                <input id="media-to-date" type="date" class="compact-input" title="To date" aria-label="To date">
+                <label class="media-drawer-field">
+                  <span class="media-drawer-label">Library</span>
+                  <select id="media-library-filter" class="compact-select" title="Library scope">
+                    <option value="">Any Library</option>
+                  </select>
+                </label>
+                <div class="media-drawer-field media-drawer-dates-field">
+                  <span class="media-drawer-label">Date Range</span>
+                  <div class="media-drawer-dates">
+                    <input id="media-from-date" type="date" class="compact-input" title="From date" aria-label="From date">
+                    <span class="muted small">–</span>
+                    <input id="media-to-date" type="date" class="compact-input" title="To date" aria-label="To date">
+                  </div>
+                </div>
+                <div class="media-drawer-field">
+                  <span class="media-drawer-label">People Filter</span>
+                  <label class="inline-check media-named-toggle">
+                    <input type="checkbox" id="media-has-named-person">
+                    <span>Has Named Person</span>
+                  </label>
+                </div>
+              </div>
+              <div class="media-drawer-footer">
+                <div class="media-drawer-footer-left">
+                  <button id="media-priority-people-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Choose high-priority people for Priority sort">★ Priority People <span id="media-priority-people-count" class="pill-count">0</span></button>
+                  <button id="media-ignored-chats-btn" type="button" class="btn btn-xs btn-ghost media-trigger-btn" title="Manage ignored / noise chats">Ignored Chats <span id="media-ignored-chats-count" class="pill-count">0</span></button>
+                </div>
+                <button id="media-reset-filters-btn" type="button" class="btn btn-xs btn-ghost">Reset All Filters</button>
               </div>
             </div>
           </div>
 
+          <!-- Zone 4: Minimal Results Strip -->
           <div id="media-results-strip" class="media-results-strip">
-            <div id="media-results-meta" class="media-results-meta muted small"></div>
+            <div class="media-results-left">
+              <div id="media-results-meta" class="media-results-meta muted small"></div>
+              <div id="media-active-filter-chips" class="media-active-filter-chips hidden"></div>
+            </div>
             <div class="media-results-actions">
               <button id="media-mark-filtered-btn" type="button" class="btn btn-xs btn-ghost">Mark Filtered</button>
               <button id="media-ignore-filtered-btn" type="button" class="btn btn-xs btn-ghost">Ignore Filtered</button>

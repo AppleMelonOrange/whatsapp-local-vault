@@ -30,6 +30,7 @@ from wa_vault.face_sync import DEFAULT_FACE_ENGINE, encode_embedding_f16
 from wa_vault.photos_sync import (
     PhotosLibrarySyncManager,
     _photos_index_script_path,
+    get_visual_index_summary,
     open_photos_asset_in_app,
     query_media_gallery,
     set_media_triage,
@@ -790,16 +791,304 @@ class VisualScanAndGalleryIntegrationTests(unittest.TestCase):
             self.assertEqual(gal1["items"][0]["visual_matches"][0]["asset_uuid"], "A1")
 
             # Run 2 (host back online): resumes ONLY with A3, A4 (never re-fetches A1, A2)!
+            # Also verify start_visual_scan pre-seeds matched=1 and finishes with cumulative totals.
             fetched_batches.clear()
             fail_second_batch = False
-            code, _ = mgr.start_visual_scan(library_id=lib_id, scope="full")
+            code, start2 = mgr.start_visual_scan(library_id=lib_id, scope="full")
             self.assertEqual(code, 202)
+            self.assertEqual(start2["visual_job"]["matched"], 1)
             st2 = self._wait_visual_done(mgr)
             self.assertEqual(st2["visual_job"]["pass_name"], "done")
             self.assertIsNone(st2["visual_job"]["error_code"])
             self.assertEqual(fetched_batches, [["A3", "A4"]])
+            self.assertEqual(st2["visual_job"]["assets_total"], 4)
+            self.assertEqual(st2["visual_job"]["assets_done"], 4)
+            self.assertEqual(st2["visual_job"]["vault_total"], 1)
+            self.assertEqual(st2["visual_job"]["vault_done"], 1)
+            self.assertEqual(st2["visual_job"]["matched"], 1)
             self.assertEqual(st2["libraries"][0]["visual_indexed_count"], 4)
             self.assertEqual(st2["libraries"][0]["visual_matched_count"], 1)
+
+    def test_visual_summary_http_miss_skip_and_mod_ts_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / "vault"
+            init_vault_db(vdir)
+            init_enrich_db(vdir)
+
+            # Empty libraries / no matching rows -> zero summary.
+            self.assertEqual(
+                get_visual_index_summary(vdir, []),
+                {"assets_total": 0, "assets_checked": 0, "assets_hashed": 0, "visual_matched": 0, "vault_hashed": 0},
+            )
+            self.assertEqual(
+                get_visual_index_summary(root / "missing-vault", [{"id": "lib-1"}]),
+                {"assets_total": 0, "assets_checked": 0, "assets_hashed": 0, "visual_matched": 0, "vault_hashed": 0},
+            )
+
+            img1 = _pattern_jpeg(root / "img1.jpg", 320, 240, variant=0, quality=92)
+            img1_copy_path = root / "img1_copy.jpg"
+            subprocess.run(
+                ["/usr/bin/sips", "-z", "120", "160", "-s", "format", "jpeg", "-s", "formatOptions", "60", str(root / "img1.jpg"), "--out", str(img1_copy_path)],
+                check=True,
+                capture_output=True,
+            )
+            img1_copy = img1_copy_path.read_bytes()
+            sha1, rel1, sz1 = _write_vault_blob(vdir, img1_copy, ".jpg")
+
+            vconn = connect_vault(vdir)
+            try:
+                vconn.execute("INSERT INTO chats (chat_jid, display_name, chat_type) VALUES ('c1@s.whatsapp.net', 'Peer', 'dm')")
+                vconn.execute("INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', ?, ?)", (sha1, sz1, rel1))
+                vconn.execute("INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) VALUES ('c1@s.whatsapp.net', 'M1', 100.0, 0, 1, ?, 'image/jpeg', ?)", (sha1, rel1))
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            lib_path = "/remote/Pictures/Resume.photoslibrary"
+            lib_id = photos_library_id("ssh", "mini.local", lib_path)
+            lib_cfg = {"id": lib_id, "label": "Mini", "mode": "ssh", "ssh_host": "mini.local", "library_path": lib_path}
+            settings = AppSettings(root / "settings.json")
+            settings.update(photos_libraries=[lib_cfg])
+
+            bmp_match_path = root / "m.bmp"
+            subprocess.run(["/usr/bin/sips", "-z", "16", "16", "-s", "format", "bmp", str(root / "img1.jpg"), "--out", str(bmp_match_path)], check=True, capture_output=True)
+            b64_match = base64.b64encode(bmp_match_path.read_bytes()).decode("ascii")
+
+            other_jpg = root / "other.jpg"
+            _pattern_jpeg(other_jpg, 320, 240, variant=1, quality=90)
+            bmp_other_path = root / "o.bmp"
+            subprocess.run(["/usr/bin/sips", "-z", "16", "16", "-s", "format", "bmp", str(other_jpg), "--out", str(bmp_other_path)], check=True, capture_output=True)
+            b64_other = base64.b64encode(bmp_other_path.read_bytes()).decode("ascii")
+
+            # Seed assets via sync_library: A1 (thumb->match), A2 (MISS), A3 (thumb->other), A4 (trashed, ignored in counts).
+            asset_mod_ts = {"A1": 700000100.0, "A2": 700000100.0, "A3": 700000100.0}
+            fetched_batches: list[list[str]] = []
+            fail_batch_idx: int | None = 2
+
+            def _runner(cmd: list[str], *, stdin_text: str | None = None, **kwargs: object) -> tuple[int, str, str]:
+                remote = cmd[-1]
+                if " stat " in remote:
+                    return 0, "STAT\t1000\t1\t0\t0\n", ""
+                if " list " in remote:
+                    lines = [
+                        f"ASSET\tA1\t0\t1000\t320\t240\t0.0\t700000000.0\t{asset_mod_ts['A1']}\t0\t0\t2026/A1.jpg\n",
+                        f"ASSET\tA2\t0\t1001\t320\t240\t0.0\t700000000.0\t{asset_mod_ts['A2']}\t0\t0\t2026/A2.jpg\n",
+                        f"ASSET\tA3\t0\t1002\t320\t240\t0.0\t700000000.0\t{asset_mod_ts['A3']}\t0\t0\t2026/A3.jpg\n",
+                        "ASSET\tA4\t0\t1003\t320\t240\t0.0\t700000000.0\t700000100.0\t1\t0\t2026/A4.jpg\n",
+                    ]
+                    return 0, "".join(lines), ""
+                if " people " in remote:
+                    return 0, "ASSET_PERSON\tA1\tP1\nASSET_PERSON\tA2\tP1\n", ""
+                if " thumbs " in remote:
+                    uuids = [ln.split("\t")[0] for ln in (stdin_text or "").splitlines() if ln.strip()]
+                    fetched_batches.append(uuids)
+                    if fail_batch_idx is not None and len(fetched_batches) >= fail_batch_idx:
+                        return 255, "", "ssh: connect to host mini.local port 22: Operation timed out"
+                    out = []
+                    for u in uuids:
+                        if u == "A2":
+                            out.append(f"MISS\t{u}\n")
+                        elif u == "A1":
+                            out.append(f"THUMB\t{u}\t{b64_match}\n")
+                        else:
+                            out.append(f"THUMB\t{u}\t{b64_other}\n")
+                    return 0, "".join(out), ""
+                return 1, "", "unexpected"
+
+            res_sync1 = sync_library(vdir, lib_cfg, all_library_ids=[lib_id], runner=_runner)
+            self.assertTrue(res_sync1["ok"])
+
+            mgr = PhotosLibrarySyncManager(vdir, settings=settings, runner=_runner)
+            mgr.THUMB_BATCH_SIZE = 2
+
+            # Run 1: Batch 1 processes A1 (THUMB match) and A2 (MISS), Batch 2 fails on A3.
+            code, _ = mgr.start_visual_scan(library_id=lib_id, scope="full")
+            self.assertEqual(code, 202)
+            st1 = self._wait_visual_done(mgr)
+            self.assertEqual(st1["visual_job"]["error_code"], "host_unreachable")
+            self.assertEqual(fetched_batches, [["A1", "A2"], ["A3"]])
+            self.assertEqual(st1["visual_job"]["assets_total"], 3)
+            self.assertEqual(st1["visual_job"]["assets_done"], 2)
+            self.assertEqual(st1["visual_job"]["matched"], 1)
+
+            sum1 = get_visual_index_summary(vdir, [lib_cfg])
+            self.assertEqual(
+                sum1,
+                {"assets_total": 3, "assets_checked": 2, "assets_hashed": 1, "visual_matched": 1, "vault_hashed": 1},
+            )
+
+            # sync_library with unchanged mod_ts MUST preserve dhash_hex, color_sig, and visual_checked_at (including MISS A2!).
+            res_sync2 = sync_library(vdir, lib_cfg, all_library_ids=[lib_id], force=True, runner=_runner)
+            self.assertTrue(res_sync2["ok"])
+            econn = connect_enrich(vdir, readonly=True)
+            try:
+                rows_keep = {
+                    str(r["asset_uuid"]): r
+                    for r in econn.execute(
+                        "SELECT asset_uuid, dhash_hex, color_sig, visual_checked_at FROM photos_library_assets WHERE library_id = ?",
+                        (lib_id,),
+                    ).fetchall()
+                }
+            finally:
+                econn.close()
+            self.assertIsNotNone(rows_keep["A1"]["dhash_hex"])
+            self.assertIsNotNone(rows_keep["A1"]["color_sig"])
+            self.assertIsNotNone(rows_keep["A1"]["visual_checked_at"])
+            self.assertIsNone(rows_keep["A2"]["dhash_hex"])
+            self.assertIsNotNone(rows_keep["A2"]["visual_checked_at"])
+
+            # Run 2: Resume skips BOTH A1 (hashed) AND A2 (already-checked MISS), fetching ONLY A3!
+            fetched_batches.clear()
+            fail_batch_idx = None
+            code, start2 = mgr.start_visual_scan(library_id=lib_id, scope="full")
+            self.assertEqual(code, 202)
+            self.assertEqual(start2["visual_job"]["matched"], 1)
+            st2 = self._wait_visual_done(mgr)
+            self.assertEqual(st2["visual_job"]["pass_name"], "done")
+            self.assertEqual(fetched_batches, [["A3"]])
+            self.assertEqual(st2["visual_job"]["assets_total"], 3)
+            self.assertEqual(st2["visual_job"]["assets_done"], 3)
+            self.assertEqual(st2["visual_job"]["vault_total"], 1)
+            self.assertEqual(st2["visual_job"]["vault_done"], 1)
+            self.assertEqual(st2["visual_job"]["matched"], 1)
+
+            # Verify HTTP /api/photos-sync/status exposes visual_summary alongside queued_summary.
+            srv = create_server(
+                vdir,
+                host="127.0.0.1",
+                port=0,
+                registry_path=root / "locations.json",
+                settings=settings,
+                start_auto_enrich=False,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                code, http_st = _http_json(f"{base}/api/photos-sync/status")
+                self.assertEqual(code, 200)
+                self.assertEqual(
+                    http_st["visual_summary"],
+                    {"assets_total": 3, "assets_checked": 3, "assets_hashed": 2, "visual_matched": 1, "vault_hashed": 1},
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
+
+            # sync_library with changed mod_ts on A1 & A2 MUST clear dhash_hex, color_sig, visual_checked_at ONLY for edited assets!
+            asset_mod_ts["A1"] = 700000200.0
+            asset_mod_ts["A2"] = 700000200.0
+            res_sync3 = sync_library(vdir, lib_cfg, all_library_ids=[lib_id], force=True, runner=_runner)
+            self.assertTrue(res_sync3["ok"])
+            econn = connect_enrich(vdir, readonly=True)
+            try:
+                rows_edit = {
+                    str(r["asset_uuid"]): r
+                    for r in econn.execute(
+                        "SELECT asset_uuid, dhash_hex, color_sig, visual_checked_at FROM photos_library_assets WHERE library_id = ?",
+                        (lib_id,),
+                    ).fetchall()
+                }
+            finally:
+                econn.close()
+            self.assertIsNone(rows_edit["A1"]["dhash_hex"])
+            self.assertIsNone(rows_edit["A1"]["color_sig"])
+            self.assertIsNone(rows_edit["A1"]["visual_checked_at"])
+            self.assertIsNone(rows_edit["A2"]["visual_checked_at"])
+            # Untouched A3 keeps its fingerprint & visual_checked_at!
+            self.assertIsNotNone(rows_edit["A3"]["dhash_hex"])
+            self.assertIsNotNone(rows_edit["A3"]["color_sig"])
+            self.assertIsNotNone(rows_edit["A3"]["visual_checked_at"])
+
+            # Pass 1 (people) skips already-checked MISS assets and reports cumulative totals!
+            econn = connect_enrich(vdir)
+            try:
+                emb = encode_embedding_f16([1.0] + [0.0] * 511)
+                econn.execute(
+                    "INSERT INTO photos_people (person_uuid, engine, display_name, full_name, sample_count, centroid_f16, synced_at) VALUES ('P1', ?, 'P1', 'P1', 1, ?, '2027-01-01T00:00:00Z')",
+                    (DEFAULT_FACE_ENGINE, emb),
+                )
+                econn.execute(
+                    "INSERT INTO media_face_scans (sha256, engine, face_count, created_at) VALUES (?, ?, 1, '2027-01-01T00:00:00Z')",
+                    (sha1, DEFAULT_FACE_ENGINE),
+                )
+                econn.execute(
+                    "INSERT INTO media_faces (sha256, engine, face_idx, frame_idx, x, y, w, h, det_score, embedding_f16, created_at) VALUES (?, ?, 0, NULL, 0.1, 0.1, 0.2, 0.2, 0.9, ?, '2027-01-01T00:00:00Z')",
+                    (sha1, DEFAULT_FACE_ENGINE, emb),
+                )
+                econn.execute(
+                    "INSERT INTO media_face_matches (sha256, engine, face_idx, person_uuid, score, margin, matched_at) VALUES (?, ?, 0, 'P1', 0.9, 0.2, '2027-01-01T00:00:00Z')",
+                    (sha1, DEFAULT_FACE_ENGINE),
+                )
+                # Mark A2 (already in P1) as checked MISS, keep A1 (in P1) unchecked.
+                econn.execute(
+                    "UPDATE photos_library_assets SET visual_checked_at = 12345 WHERE library_id = ? AND asset_uuid = 'A2'",
+                    (lib_id,),
+                )
+                econn.commit()
+            finally:
+                econn.close()
+
+            fetched_batches.clear()
+            code, _ = mgr.start_visual_scan(library_id=lib_id, scope="people")
+            self.assertEqual(code, 202)
+            st3 = self._wait_visual_done(mgr)
+            self.assertEqual(st3["visual_job"]["pass_name"], "done")
+            self.assertEqual(fetched_batches, [["A1"]])
+            self.assertEqual(st3["visual_job"]["assets_total"], 2)
+            self.assertEqual(st3["visual_job"]["assets_done"], 2)
+            self.assertEqual(st3["visual_job"]["matched"], 1)
+
+            # Test mid-_fingerprint_vault_blobs cancellation when library already has hashed assets (A3):
+            # add 2 vault blobs (both variant=1 matching A3), cancel during fingerprinting of blob #1 ->
+            # committed blob #1 refreshes matches immediately while blob #2 stays unfingerprinted!
+            other_bytes = other_jpg.read_bytes()
+            sha_new, rel_new, sz_new = _write_vault_blob(vdir, other_bytes, ".jpg")
+            img_third = _pattern_jpeg(root / "third.jpg", 320, 240, variant=1, quality=75)
+            sha_third, rel_third, sz_third = _write_vault_blob(vdir, img_third, ".jpg")
+            vconn = connect_vault(vdir)
+            try:
+                vconn.execute("INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', ?, ?)", (sha_new, sz_new, rel_new))
+                vconn.execute("INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) VALUES ('c1@s.whatsapp.net', 'M2', 200.0, 0, 1, ?, 'image/jpeg', ?)", (sha_new, rel_new))
+                vconn.execute("INSERT INTO media_blobs (sha256, ext, mime, size, rel_disk_path) VALUES (?, '.jpg', 'image/jpeg', ?, ?)", (sha_third, sz_third, rel_third))
+                vconn.execute("INSERT INTO messages (chat_jid, stanza_id, sent_ts, is_from_me, msg_type, media_sha256, media_mime, media_rel_path) VALUES ('c1@s.whatsapp.net', 'M3', 300.0, 0, 1, ?, 'image/jpeg', ?)", (sha_third, rel_third))
+                vconn.commit()
+            finally:
+                vconn.close()
+
+            from wa_vault import photos_sync as ps_mod
+            orig_fp = ps_mod.fingerprint_local_media
+            fp_shas: list[str] = []
+
+            def _cancelling_fp(path: Path, mime: str, duration_s: float = 0.0):
+                fp_shas.append(path.stem)
+                res = orig_fp(path, mime, duration_s=duration_s)
+                if len(fp_shas) >= 1:
+                    mgr.cancel_visual_scan()
+                return res
+
+            with mock.patch("wa_vault.photos_sync.fingerprint_local_media", side_effect=_cancelling_fp):
+                code, _ = mgr.start_visual_scan(library_id=lib_id, scope="full")
+                self.assertEqual(code, 202)
+                st_cancel = self._wait_visual_done(mgr)
+            self.assertEqual(st_cancel["visual_job"]["pass_name"], "cancelled")
+            self.assertEqual(len(fp_shas), 1)
+            committed_sha = fp_shas[0]
+            econn = connect_enrich(vdir, readonly=True)
+            try:
+                matched_shas = {
+                    str(r["sha256"])
+                    for r in econn.execute(
+                        "SELECT sha256 FROM photos_asset_matches WHERE library_id = ? AND match_kind = 'visual'",
+                        (lib_id,),
+                    ).fetchall()
+                }
+            finally:
+                econn.close()
+            self.assertIn(committed_sha, matched_shas)
+            self.assertEqual(st_cancel["visual_job"]["matched"], len(matched_shas))
 
     def test_http_routes_counts_skip_likely_and_asset_thumb(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

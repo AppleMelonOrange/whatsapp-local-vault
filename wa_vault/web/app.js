@@ -8113,18 +8113,25 @@
 
     if (syncBtn) {
       syncBtn.disabled = syncRunning || !libs.length;
-      syncBtn.textContent = syncRunning ? "Syncing…" : "Sync Now";
+      syncBtn.textContent = syncRunning ? "Syncing…" : "Sync";
     }
 
     const visualJob = (st && st.visual_job) || {};
     const visualRunning = Boolean(visualJob.running);
+    const vs = (st && st.visual_summary) || {};
+    const vsTotal = Number(vs.assets_total || 0);
+    const vsChecked = Number(vs.assets_checked || 0);
+    const vsMatched = Number(vs.visual_matched || 0);
+    const hasResumableVisual = vsTotal > 0 && vsChecked > 0 && vsChecked < vsTotal;
     const visualScanBtn = $("#media-visual-scan-btn");
     const visualCancelBtn = $("#media-visual-cancel-btn");
     const visualStatusEl = $("#media-visual-status");
 
     if (visualScanBtn) {
       visualScanBtn.disabled = visualRunning || !libs.length;
-      visualScanBtn.textContent = visualRunning ? "Scanning Similar…" : "Find Similar";
+      visualScanBtn.textContent = visualRunning
+        ? "Scanning…"
+        : (hasResumableVisual ? "Resume Similar" : "Find Similar");
     }
     if (visualCancelBtn) {
       visualCancelBtn.classList.toggle("hidden", !visualRunning);
@@ -8141,33 +8148,47 @@
         const assetsTotal = Number(visualJob.assets_total || 0);
         const vaultDone = Number(visualJob.vault_done || 0);
         const vaultTotal = Number(visualJob.vault_total || 0);
-        const done = assetsTotal > 0 ? assetsDone : vaultDone;
-        const total = assetsTotal > 0 ? assetsTotal : vaultTotal;
         const visMatched = Number(visualJob.matched || 0);
-        vText = total > 0
-          ? `${passLabel}: ${done.toLocaleString()} / ${total.toLocaleString()} · ${visMatched.toLocaleString()} similar`
-          : `${passLabel}… · ${visMatched.toLocaleString()} similar`;
+        if (assetsTotal > 0) {
+          vText = `${passLabel} · ${assetsDone.toLocaleString()} / ${assetsTotal.toLocaleString()} · ${visMatched.toLocaleString()} similar`;
+        } else if (vaultTotal > 0) {
+          vText = `Fingerprinting vault · ${vaultDone.toLocaleString()} / ${vaultTotal.toLocaleString()} · ${visMatched.toLocaleString()} similar`;
+        } else {
+          vText = `${passLabel}… · ${visMatched.toLocaleString()} similar`;
+        }
         vCls += " is-running";
       } else if (visualJob.error_code === "host_unreachable") {
-        vText = "Similar scan paused (library offline — resumes when online)";
+        if (vsTotal > 0 && vsChecked > 0) {
+          vText = `Photos offline · ${vsChecked.toLocaleString()} / ${vsTotal.toLocaleString()} indexed · ${vsMatched.toLocaleString()} similar saved — click Resume Similar when online`;
+        } else if (vsMatched > 0) {
+          vText = `Photos offline · ${vsMatched.toLocaleString()} similar saved — click Find Similar when online`;
+        } else {
+          vText = "Photos offline — click Find Similar when online";
+        }
         vCls += " is-warn";
       } else if (visualJob.error_code === "cancelled") {
-        const libMatched = libs.reduce((sum, l) => sum + Number(l.visual_matched_count || 0), 0);
-        const simFound = Number(visualJob.matched || 0) || libMatched;
-        vText = simFound > 0
-          ? `Similar scan paused · ${simFound.toLocaleString()} similar found`
-          : "Similar scan paused";
+        if (hasResumableVisual) {
+          vText = `Paused · ${vsChecked.toLocaleString()} / ${vsTotal.toLocaleString()} indexed · ${vsMatched.toLocaleString()} similar saved`;
+        } else if (vsTotal > 0 && vsChecked >= vsTotal) {
+          vText = `All ${vsTotal.toLocaleString()} indexed · ${vsMatched.toLocaleString()} similar`;
+        } else {
+          const simFound = vsMatched || Number(visualJob.matched || 0);
+          vText = simFound > 0
+            ? `Similar scan paused · ${simFound.toLocaleString()} similar saved`
+            : "Similar scan paused";
+        }
         vCls += " is-warn";
       } else if (visualJob.error) {
-        vText = `Similar scan error: ${visualJob.error}`;
+        vText = vsTotal > 0 && vsChecked > 0
+          ? `Similar scan error (${visualJob.error}) · ${vsChecked.toLocaleString()} / ${vsTotal.toLocaleString()} indexed · ${vsMatched.toLocaleString()} similar saved`
+          : `Similar scan error: ${visualJob.error}`;
         vCls += " is-err";
-      } else {
-        const libMatched = libs.reduce((sum, l) => sum + Number(l.visual_matched_count || 0), 0);
-        const libIndexed = libs.reduce((sum, l) => sum + Number(l.visual_indexed_count || 0), 0);
-        const simFound = Number(visualJob.matched || 0) || libMatched;
-        if (simFound > 0 || libIndexed > 0) {
-          vText = `${simFound.toLocaleString()} similar found`;
-        }
+      } else if (hasResumableVisual) {
+        vText = `${vsChecked.toLocaleString()} / ${vsTotal.toLocaleString()} visually indexed · ${vsMatched.toLocaleString()} similar saved`;
+      } else if (vsTotal > 0 && vsChecked >= vsTotal) {
+        vText = `All ${vsTotal.toLocaleString()} indexed · ${vsMatched.toLocaleString()} similar`;
+      } else if (vsChecked > 0) {
+        vText = `${vsChecked.toLocaleString()} visually indexed · ${vsMatched.toLocaleString()} similar saved`;
       }
       if (vText) {
         visualStatusEl.textContent = vText;
@@ -8180,6 +8201,7 @@
 
     populateMediaLibrarySelects(libs);
     renderMediaLibrariesManager(st);
+    renderMediaActiveFilterChips();
 
     const bulkAlbum = $("#media-bulk-album");
     if (bulkAlbum && !bulkAlbum.dataset.dirty && document.activeElement !== bulkAlbum) {
@@ -8277,6 +8299,7 @@
       state.mediaChatJid = chatSel.value;
       updateChatFilterIgnoreBtn();
     }
+    renderMediaActiveFilterChips();
   }
 
   function applyIgnoredChatsResponse(data) {
@@ -8377,16 +8400,128 @@
 
   function countActiveMediaDrawerFilters() {
     let n = 0;
-    if (state.mediaQ) n += 1;
-    if (state.mediaSort && state.mediaSort !== "priority") n += 1;
-    if (state.mediaType && state.mediaType !== "all") n += 1;
-    if (state.mediaHasNamedPerson) n += 1;
-    if (state.mediaHasPriorityPerson) n += 1;
-    if (state.mediaLibraryId) n += 1;
     if (state.mediaPersonUuid) n += 1;
     if (state.mediaChatJid) n += 1;
-    if (state.mediaFromDate || state.mediaToDate) n += 1;
+    if (state.mediaLibraryId) n += 1;
+    if (state.mediaHasNamedPerson) n += 1;
+    if (state.mediaFromDate) n += 1;
+    if (state.mediaToDate) n += 1;
     return n;
+  }
+
+  function syncMediaFilterInputsFromState() {
+    const searchEl = $("#media-search");
+    if (searchEl && searchEl.value !== (state.mediaQ || "")) searchEl.value = state.mediaQ || "";
+    const sortEl = $("#media-sort");
+    if (sortEl) sortEl.value = state.mediaSort || "priority";
+    const prioEl = $("#media-has-priority-person");
+    if (prioEl) prioEl.checked = Boolean(state.mediaHasPriorityPerson);
+    const namedEl = $("#media-has-named-person");
+    if (namedEl) namedEl.checked = Boolean(state.mediaHasNamedPerson);
+    const personEl = $("#media-person-filter");
+    if (personEl) personEl.value = state.mediaPersonUuid || "";
+    const chatEl = $("#media-chat-filter");
+    if (chatEl) chatEl.value = state.mediaChatJid || "";
+    const libEl = $("#media-library-filter");
+    if (libEl) libEl.value = state.mediaLibraryId || "";
+    const fromEl = $("#media-from-date");
+    if (fromEl) fromEl.value = state.mediaFromDate || "";
+    const toEl = $("#media-to-date");
+    if (toEl) toEl.value = state.mediaToDate || "";
+    updateChatFilterIgnoreBtn();
+  }
+
+  function getMediaFilterChips() {
+    const chips = [];
+    if (state.mediaQ) {
+      chips.push({ key: "q", label: `Search: "${state.mediaQ}"` });
+    }
+    if (state.mediaType && state.mediaType !== "all") {
+      chips.push({ key: "type", label: `Type: ${state.mediaType === "photo" ? "Photo" : "Video"}` });
+    }
+    if (state.mediaHasPriorityPerson) {
+      chips.push({ key: "priorityOnly", label: "★ Priority Only" });
+    }
+    if (state.mediaHasNamedPerson) {
+      chips.push({ key: "hasNamedPerson", label: "Has Named Person" });
+    }
+    if (state.mediaPersonUuid) {
+      const p = (state.syncedPeople || []).find((x) => x.person_uuid === state.mediaPersonUuid);
+      const name = p?.display_name || $("#media-person-filter")?.selectedOptions?.[0]?.textContent || state.mediaPersonUuid;
+      chips.push({ key: "person", label: `Person: ${name}` });
+    }
+    if (state.mediaChatJid) {
+      const c = (state.allChats || []).find((x) => x.chat_jid === state.mediaChatJid);
+      const name = c?.display_name || $("#media-chat-filter")?.selectedOptions?.[0]?.textContent || state.mediaChatJid;
+      chips.push({ key: "chat", label: `Chat: ${name}` });
+    }
+    if (state.mediaLibraryId) {
+      const libs = state.photosSyncStatus?.libraries || [];
+      const lib = libs.find((x) => x.id === state.mediaLibraryId);
+      const name = lib?.label || state.mediaLibraryId;
+      chips.push({ key: "library", label: `Library: ${name}` });
+    }
+    if (state.mediaFromDate) {
+      chips.push({ key: "fromDate", label: `From: ${state.mediaFromDate}` });
+    }
+    if (state.mediaToDate) {
+      chips.push({ key: "toDate", label: `To: ${state.mediaToDate}` });
+    }
+    return chips;
+  }
+
+  function renderMediaActiveFilterChips() {
+    const chipsEl = $("#media-active-filter-chips");
+    const chips = getMediaFilterChips();
+    const resetBtn = $("#media-reset-filters-btn");
+    if (resetBtn) {
+      resetBtn.disabled = chips.length === 0 && (state.mediaSort || "priority") === "priority";
+    }
+    if (!chipsEl) return;
+    if (!chips.length) {
+      chipsEl.innerHTML = "";
+      chipsEl.classList.add("hidden");
+      return;
+    }
+    const itemsHtml = chips.map((ch) => (
+      `<span class="media-filter-chip"><span class="media-filter-chip-label" title="${escapeHtml(ch.label)}">${escapeHtml(ch.label)}</span><button type="button" class="media-filter-chip-x" data-clear-filter="${escapeHtml(ch.key)}" aria-label="Remove ${escapeHtml(ch.label)}">×</button></span>`
+    )).join("");
+    const clearAllHtml = chips.length >= 2
+      ? `<button type="button" class="media-chip-clear-all" data-clear-all-filters="1">Clear all</button>`
+      : "";
+    chipsEl.innerHTML = itemsHtml + clearAllHtml;
+    chipsEl.classList.remove("hidden");
+  }
+
+  function clearMediaFilter(key) {
+    if (key === "q") state.mediaQ = "";
+    else if (key === "type") state.mediaType = "all";
+    else if (key === "priorityOnly") state.mediaHasPriorityPerson = false;
+    else if (key === "hasNamedPerson") state.mediaHasNamedPerson = false;
+    else if (key === "person") state.mediaPersonUuid = "";
+    else if (key === "chat") state.mediaChatJid = "";
+    else if (key === "library") state.mediaLibraryId = "";
+    else if (key === "fromDate") state.mediaFromDate = "";
+    else if (key === "toDate") state.mediaToDate = "";
+    state.mediaLastToggledSha = null;
+    syncMediaFilterInputsFromState();
+    loadMediaGallery();
+  }
+
+  function resetAllMediaFilters() {
+    state.mediaQ = "";
+    state.mediaSort = "priority";
+    state.mediaType = "all";
+    state.mediaHasPriorityPerson = false;
+    state.mediaHasNamedPerson = false;
+    state.mediaPersonUuid = "";
+    state.mediaChatJid = "";
+    state.mediaLibraryId = "";
+    state.mediaFromDate = "";
+    state.mediaToDate = "";
+    state.mediaLastToggledSha = null;
+    syncMediaFilterInputsFromState();
+    loadMediaGallery();
   }
 
   function renderMediaGalleryCounts() {
@@ -8494,10 +8629,15 @@
     if (metaEl) {
       const hiddenIgn = Number(c.hidden_by_ignored_chats || 0);
       const hiddenNote = hiddenIgn > 0 ? ` · ${hiddenIgn.toLocaleString()} hidden from ignored chats` : "";
-      metaEl.textContent = total
-        ? `Showing ${state.mediaItems.length.toLocaleString()} of ${total.toLocaleString()} items${hiddenNote}`
-        : `0 items match current filters${hiddenNote}`;
+      if (!total) {
+        metaEl.textContent = `0 items${hiddenNote}`;
+      } else if (state.mediaItems.length < total) {
+        metaEl.textContent = `${state.mediaItems.length.toLocaleString()} of ${total.toLocaleString()} items${hiddenNote}`;
+      } else {
+        metaEl.textContent = `${total.toLocaleString()} item${total === 1 ? "" : "s"}${hiddenNote}`;
+      }
     }
+    renderMediaActiveFilterChips();
   }
 
   function renderMediaBulkBar() {
@@ -9266,6 +9406,17 @@
   $("#media-to-date").addEventListener("change", (ev) => {
     state.mediaToDate = ev.target.value || "";
     loadMediaGallery();
+  });
+  $("#media-reset-filters-btn")?.addEventListener("click", resetAllMediaFilters);
+  $("#media-active-filter-chips")?.addEventListener("click", (ev) => {
+    const clearBtn = ev.target.closest("[data-clear-filter]");
+    if (clearBtn) {
+      clearMediaFilter(clearBtn.dataset.clearFilter);
+      return;
+    }
+    if (ev.target.closest("[data-clear-all-filters]")) {
+      resetAllMediaFilters();
+    }
   });
   $("#media-load-more-btn").addEventListener("click", () => loadMediaGallery({ append: true }));
 

@@ -54,6 +54,7 @@ from wa_vault.photos_sync import (
     export_media_to_folder,
     get_media_photos_status_map,
     get_queued_triage_summary,
+    get_visual_index_summary,
     list_ignored_chats_summary,
     open_photos_asset_in_app,
     query_media_gallery,
@@ -3613,12 +3614,20 @@ def _make_handler(app: VaultApp):
                     overlay_dir=odir,
                     libraries=libs,
                 )
+                payload["visual_summary"] = get_visual_index_summary(
+                    vdir,
+                    libraries=libs,
+                )
             else:
                 payload["queued_summary"] = {
                     "queued_count": 0,
                     "queued_bytes": 0,
                     "queued_likely": 0,
                 }
+                payload["visual_summary"] = get_visual_index_summary(
+                    Path("."),
+                    libraries=(),
+                )
             self._send_json(payload)
 
         def _handle_photos_sync_start(self, qs: dict[str, list[str]]) -> None:

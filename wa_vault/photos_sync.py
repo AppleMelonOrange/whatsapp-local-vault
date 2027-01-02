@@ -1010,6 +1010,27 @@ def sync_library(
                         mod_ts = excluded.mod_ts,
                         rel_orig_path = excluded.rel_orig_path,
                         sha256 = excluded.sha256,
+                        dhash_hex = CASE
+                            WHEN excluded.mod_ts IS NOT NULL
+                             AND photos_library_assets.mod_ts IS NOT NULL
+                             AND excluded.mod_ts != photos_library_assets.mod_ts
+                            THEN NULL
+                            ELSE photos_library_assets.dhash_hex
+                        END,
+                        color_sig = CASE
+                            WHEN excluded.mod_ts IS NOT NULL
+                             AND photos_library_assets.mod_ts IS NOT NULL
+                             AND excluded.mod_ts != photos_library_assets.mod_ts
+                            THEN NULL
+                            ELSE photos_library_assets.color_sig
+                        END,
+                        visual_checked_at = CASE
+                            WHEN excluded.mod_ts IS NOT NULL
+                             AND photos_library_assets.mod_ts IS NOT NULL
+                             AND excluded.mod_ts != photos_library_assets.mod_ts
+                            THEN NULL
+                            ELSE photos_library_assets.visual_checked_at
+                        END,
                         is_trashed = excluded.is_trashed,
                         is_hidden = excluded.is_hidden,
                         synced_at = excluded.synced_at
@@ -1776,6 +1797,107 @@ def list_ignored_chats_summary(
         "ignored_chats": ignored_chats,
         "noise_suggestions": noise_suggestions,
     }
+
+
+def _extract_library_ids(libraries: Sequence[Mapping[str, Any]]) -> list[str]:
+    lib_ids: list[str] = []
+    seen: set[str] = set()
+    for lib in libraries:
+        lid = str(lib.get("id") or "").strip()
+        if not lid:
+            lib_path = str(lib.get("library_path") or "").strip()
+            if lib_path:
+                lid = photos_library_id(
+                    str(lib.get("mode") or "local"),
+                    str(lib.get("ssh_host") or ""),
+                    lib_path,
+                )
+        if lid and lid not in seen:
+            seen.add(lid)
+            lib_ids.append(lid)
+    return lib_ids
+
+
+def get_visual_index_summary(
+    vault_dir: Path,
+    libraries: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, int]:
+    """Return read-only DB-backed visual scan summary across configured libraries."""
+    empty = {
+        "assets_total": 0,
+        "assets_checked": 0,
+        "assets_hashed": 0,
+        "visual_matched": 0,
+        "vault_hashed": 0,
+    }
+    lib_ids = _extract_library_ids(libraries)
+    if not lib_ids or not has_enrich_db(vault_dir):
+        return empty
+
+    conn = connect_enrich(vault_dir, readonly=True)
+    try:
+        if not _has_photos_sync_tables(conn):
+            return empty
+        has_checked_col = _has_column(conn, "photos_library_assets", "visual_checked_at")
+        has_dhash_col = _has_column(conn, "photos_library_assets", "dhash_hex")
+        checked_expr = (
+            "COALESCE(SUM(CASE WHEN visual_checked_at IS NOT NULL THEN 1 ELSE 0 END), 0)"
+            if has_checked_col
+            else "0"
+        )
+        hashed_expr = (
+            "COALESCE(SUM(CASE WHEN dhash_hex IS NOT NULL AND dhash_hex != '' THEN 1 ELSE 0 END), 0)"
+            if has_dhash_col
+            else "0"
+        )
+        ph = ",".join("?" for _ in lib_ids)
+        asset_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS assets_total,
+                   {checked_expr} AS assets_checked,
+                   {hashed_expr} AS assets_hashed
+            FROM photos_library_assets
+            WHERE library_id IN ({ph})
+              AND is_trashed = 0
+              AND is_hidden = 0
+            """,
+            lib_ids,
+        ).fetchone()
+        assets_total = int(asset_row["assets_total"] or 0) if asset_row is not None else 0
+        assets_checked = int(asset_row["assets_checked"] or 0) if asset_row is not None else 0
+        assets_hashed = int(asset_row["assets_hashed"] or 0) if asset_row is not None else 0
+
+        match_row = conn.execute(
+            f"""
+            SELECT COUNT(DISTINCT sha256) AS cnt
+            FROM photos_asset_matches
+            WHERE library_id IN ({ph})
+              AND match_kind = 'visual'
+            """,
+            lib_ids,
+        ).fetchone()
+        visual_matched = int(match_row["cnt"] or 0) if match_row is not None else 0
+
+        vault_hashed = 0
+        if _has_table(conn, "media_visual_fingerprints"):
+            v_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM media_visual_fingerprints
+                WHERE dhash_hex IS NOT NULL AND dhash_hex != ''
+                """
+            ).fetchone()
+            vault_hashed = int(v_row["cnt"] or 0) if v_row is not None else 0
+
+        return {
+            "assets_total": assets_total,
+            "assets_checked": assets_checked,
+            "assets_hashed": assets_hashed,
+            "visual_matched": visual_matched,
+            "vault_hashed": vault_hashed,
+        }
+    finally:
+        conn.close()
 
 
 def get_queued_triage_summary(
@@ -3085,6 +3207,9 @@ class PhotosLibrarySyncManager:
         else:
             targets = libs
 
+        target_ids = [lib["id"] for lib in targets]
+        initial_matched = self._count_visual_matches_for_libs(target_ids)
+
         with self._lock:
             if self._visual_job["running"]:
                 return 409, {
@@ -3103,7 +3228,7 @@ class PhotosLibrarySyncManager:
                 "vault_done": 0,
                 "assets_total": 0,
                 "assets_done": 0,
-                "matched": 0,
+                "matched": initial_matched,
                 "error_code": None,
                 "error": None,
                 "started_at": int(time.time()),
@@ -3120,6 +3245,65 @@ class PhotosLibrarySyncManager:
 
         return 202, {"ok": True, "started": True, **self.status(eff_settings)}
 
+    def _count_visual_matches_for_libs(self, library_ids: Sequence[str]) -> int:
+        ids = [str(lid).strip() for lid in library_ids if str(lid).strip()]
+        if not ids or not has_enrich_db(self.vault_dir):
+            return 0
+        conn = connect_enrich(self.vault_dir, readonly=True)
+        try:
+            if not _has_photos_sync_tables(conn):
+                return 0
+            ph = ",".join("?" for _ in ids)
+            row = conn.execute(
+                f"""
+                SELECT COUNT(DISTINCT sha256) AS cnt
+                FROM photos_asset_matches
+                WHERE library_id IN ({ph})
+                  AND match_kind = 'visual'
+                """,
+                ids,
+            ).fetchone()
+            return int(row["cnt"] or 0) if row is not None else 0
+        finally:
+            conn.close()
+
+    def _refresh_matches_if_lib_hashed(
+        self,
+        library_id: str,
+        target_ids: Sequence[str],
+        unmatched_shas: Sequence[str],
+        blobs: Mapping[str, Mapping[str, Any]],
+        durations_by_sha: Mapping[str, float],
+    ) -> None:
+        conn = connect_enrich(self.vault_dir, readonly=True)
+        try:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM photos_library_assets
+                WHERE library_id = ?
+                  AND is_trashed = 0
+                  AND is_hidden = 0
+                  AND dhash_hex IS NOT NULL
+                  AND dhash_hex != ''
+                """,
+                (library_id,),
+            ).fetchone()
+            assets_hashed = int(row["cnt"] or 0) if row is not None else 0
+        finally:
+            conn.close()
+        if assets_hashed > 0:
+            self._refresh_visual_matches_for_lib(
+                library_id,
+                unmatched_shas,
+                blobs,
+                durations_by_sha,
+                int(time.time()),
+            )
+            matched = self._count_visual_matches_for_libs(target_ids)
+            with self._lock:
+                self._visual_job["matched"] = matched
+
     def cancel_visual_scan(self) -> bool:
         with self._lock:
             was_running = bool(self._visual_job.get("running"))
@@ -3134,6 +3318,9 @@ class PhotosLibrarySyncManager:
         should_stop: Callable[[], bool],
     ) -> None:
         if not target_shas:
+            with self._lock:
+                self._visual_job["vault_total"] = 0
+                self._visual_job["vault_done"] = 0
             return
         conn = connect_enrich(self.vault_dir, readonly=True)
         try:
@@ -3142,7 +3329,7 @@ class PhotosLibrarySyncManager:
                 chunk = list(target_shas[start : start + 500])
                 ph = ",".join("?" for _ in chunk)
                 for r in conn.execute(
-                    f"SELECT sha256 FROM media_visual_fingerprints WHERE dhash_hex IS NOT NULL AND sha256 IN ({ph})",
+                    f"SELECT sha256 FROM media_visual_fingerprints WHERE dhash_hex IS NOT NULL AND dhash_hex != '' AND sha256 IN ({ph})",
                     chunk,
                 ).fetchall():
                     existing.add(str(r["sha256"]))
@@ -3151,7 +3338,8 @@ class PhotosLibrarySyncManager:
 
         pending = [sha for sha in target_shas if sha not in existing]
         with self._lock:
-            self._visual_job["vault_done"] = len(target_shas) - len(pending)
+            self._visual_job["vault_total"] = len(target_shas)
+            self._visual_job["vault_done"] = len(existing)
 
         now_ts = int(time.time())
         batch_rows: list[tuple[Any, ...]] = []
@@ -3336,6 +3524,8 @@ class PhotosLibrarySyncManager:
         blobs: Mapping[str, Mapping[str, Any]],
         durations_by_sha: Mapping[str, float],
         should_stop: Callable[[], bool],
+        *,
+        target_ids: Sequence[str] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Stream thumbs in cancellable batches of THUMB_BATCH_SIZE, committing each batch immediately."""
         mode = lib["mode"]
@@ -3428,9 +3618,14 @@ class PhotosLibrarySyncManager:
                 durations_by_sha,
                 now_ts,
             )
+            total_matched = (
+                self._count_visual_matches_for_libs(target_ids)
+                if target_ids and len(target_ids) > 1
+                else matched
+            )
             with self._lock:
                 self._visual_job["assets_done"] += len(chunk)
-                self._visual_job["matched"] = matched
+                self._visual_job["matched"] = total_matched
 
         return True, None, None
 
@@ -3441,11 +3636,14 @@ class PhotosLibrarySyncManager:
         blobs: Mapping[str, Mapping[str, Any]],
         durations_by_sha: Mapping[str, float],
         should_stop: Callable[[], bool],
+        *,
+        all_target_ids: Sequence[str] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         mode = lib["mode"]
         ssh_host = lib["ssh_host"]
         lib_path = lib["library_path"]
         lib_id = lib["id"]
+        target_ids = list(all_target_ids) if all_target_ids else [lib_id]
 
         try:
             _validate_photos_source_config(mode, ssh_host, lib_path)
@@ -3561,15 +3759,16 @@ class PhotosLibrarySyncManager:
 
         p1_shas = sorted(sha for sha in unmatched_shas if vault_people.get(sha))
         if p1_shas:
-            with self._lock:
-                self._visual_job["vault_total"] = len(p1_shas)
-                self._visual_job["vault_done"] = 0
             self._fingerprint_vault_blobs(p1_shas, blobs, durations_by_sha, should_stop)
             if should_stop():
+                self._refresh_matches_if_lib_hashed(
+                    lib_id, target_ids, unmatched_shas, blobs, durations_by_sha
+                )
                 return False, None, None
 
             shared_people = sorted({puuid for sha in p1_shas for puuid in vault_people[sha]})
             p1_assets: list[tuple[str, str, int]] = []
+            p1_total_all = 0
             if shared_people:
                 conn = connect_enrich(self.vault_dir, readonly=True)
                 try:
@@ -3579,13 +3778,12 @@ class PhotosLibrarySyncManager:
                         ph = ",".join("?" for _ in chunk)
                         rows = conn.execute(
                             f"""
-                            SELECT DISTINCT a.asset_uuid, a.rel_orig_path, a.media_kind
+                            SELECT DISTINCT a.asset_uuid, a.rel_orig_path, a.media_kind, a.visual_checked_at
                             FROM photos_library_asset_people ap
                             JOIN photos_library_assets a
                               ON a.library_id = ap.library_id AND a.asset_uuid = ap.asset_uuid
                             WHERE ap.library_id = ?
                               AND ap.person_uuid IN ({ph})
-                              AND a.dhash_hex IS NULL
                               AND a.is_trashed = 0
                               AND a.is_hidden = 0
                             ORDER BY a.asset_uuid
@@ -3596,15 +3794,19 @@ class PhotosLibrarySyncManager:
                             auuid = str(r["asset_uuid"])
                             if auuid not in seen_p1:
                                 seen_p1.add(auuid)
-                                p1_assets.append(
-                                    (auuid, str(r["rel_orig_path"] or ""), int(r["media_kind"] or 0))
-                                )
+                                if r["visual_checked_at"] is None:
+                                    p1_assets.append(
+                                        (auuid, str(r["rel_orig_path"] or ""), int(r["media_kind"] or 0))
+                                    )
+                    p1_assets.sort(key=lambda item: item[0])
+                    p1_total_all = len(seen_p1)
                 finally:
                     conn.close()
 
+            p1_already_checked = max(0, p1_total_all - len(p1_assets))
             with self._lock:
-                self._visual_job["assets_total"] = len(p1_assets)
-                self._visual_job["assets_done"] = 0
+                self._visual_job["assets_total"] = p1_total_all
+                self._visual_job["assets_done"] = p1_already_checked
 
             if p1_assets:
                 ok, err_code, err_hint = self._fetch_and_store_thumb_batches(
@@ -3614,6 +3816,7 @@ class PhotosLibrarySyncManager:
                     blobs,
                     durations_by_sha,
                     should_stop,
+                    target_ids=target_ids,
                 )
                 if not ok:
                     return False, err_code, err_hint
@@ -3625,8 +3828,13 @@ class PhotosLibrarySyncManager:
                     durations_by_sha,
                     int(time.time()),
                 )
+                total_matched = (
+                    self._count_visual_matches_for_libs(target_ids)
+                    if len(target_ids) > 1
+                    else matched
+                )
                 with self._lock:
-                    self._visual_job["matched"] = matched
+                    self._visual_job["matched"] = total_matched
 
         if scope != "full" or should_stop():
             return not should_stop(), None, None
@@ -3634,21 +3842,33 @@ class PhotosLibrarySyncManager:
         # Pass 2: Full incremental fingerprint scan across remaining Vault blobs + Photos assets.
         with self._lock:
             self._visual_job["pass_name"] = "full"
-            self._visual_job["vault_total"] = len(unmatched_shas)
-            self._visual_job["vault_done"] = 0
 
         self._fingerprint_vault_blobs(unmatched_shas, blobs, durations_by_sha, should_stop)
         if should_stop():
+            self._refresh_matches_if_lib_hashed(
+                lib_id, target_ids, unmatched_shas, blobs, durations_by_sha
+            )
             return False, None, None
 
         conn = connect_enrich(self.vault_dir, readonly=True)
         try:
+            p2_total_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM photos_library_assets
+                WHERE library_id = ?
+                  AND is_trashed = 0
+                  AND is_hidden = 0
+                """,
+                (lib_id,),
+            ).fetchone()
+            p2_total_all = int(p2_total_row["cnt"] or 0) if p2_total_row is not None else 0
             p2_rows = conn.execute(
                 """
                 SELECT asset_uuid, rel_orig_path, media_kind
                 FROM photos_library_assets
                 WHERE library_id = ?
-                  AND dhash_hex IS NULL
+                  AND visual_checked_at IS NULL
                   AND is_trashed = 0
                   AND is_hidden = 0
                 ORDER BY asset_uuid
@@ -3662,9 +3882,10 @@ class PhotosLibrarySyncManager:
         finally:
             conn.close()
 
+        p2_already_checked = max(0, p2_total_all - len(p2_assets))
         with self._lock:
-            self._visual_job["assets_total"] = len(p2_assets)
-            self._visual_job["assets_done"] = 0
+            self._visual_job["assets_total"] = p2_total_all
+            self._visual_job["assets_done"] = p2_already_checked
 
         if p2_assets:
             ok, err_code, err_hint = self._fetch_and_store_thumb_batches(
@@ -3674,6 +3895,7 @@ class PhotosLibrarySyncManager:
                 blobs,
                 durations_by_sha,
                 should_stop,
+                target_ids=target_ids,
             )
             if not ok:
                 return False, err_code, err_hint
@@ -3685,8 +3907,13 @@ class PhotosLibrarySyncManager:
                 durations_by_sha,
                 int(time.time()),
             )
+            total_matched = (
+                self._count_visual_matches_for_libs(target_ids)
+                if len(target_ids) > 1
+                else matched
+            )
             with self._lock:
-                self._visual_job["matched"] = matched
+                self._visual_job["matched"] = total_matched
 
         return True, None, None
 
@@ -3699,6 +3926,7 @@ class PhotosLibrarySyncManager:
         should_stop = lambda: self._visual_cancel_event.is_set() or self._stop_event.is_set()
         err_code: str | None = None
         err_msg: str | None = None
+        target_ids = [lib["id"] for lib in targets]
         try:
             blobs = _collect_vault_media_blobs(self.vault_dir, overlay_dir=self.overlay_dir)
             agg = _aggregate_vault_media_items(self.vault_dir, overlay_dir=self.overlay_dir)
@@ -3712,6 +3940,7 @@ class PhotosLibrarySyncManager:
                     blobs,
                     durations_by_sha,
                     should_stop,
+                    all_target_ids=target_ids,
                 )
                 if not ok:
                     err_code = code
