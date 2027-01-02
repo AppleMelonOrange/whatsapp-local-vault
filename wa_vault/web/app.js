@@ -762,7 +762,7 @@
       const activeJob = Boolean(st && (st.sync_running || st.running || st.save_job?.running));
       if (!activeJob) clearMediaStatusPoll();
     }
-    if (viewName !== "media" && viewName !== "people") {
+    if (viewName !== "media") {
       state.mediaBulkSheetOpen = false;
     }
     renderMediaBulkBar();
@@ -776,7 +776,6 @@
     }
     if (viewName === "people") {
       loadPeopleView(opts.personUuid || null);
-      loadPhotosSyncStatus({ schedulePoll: false });
     }
     if (viewName === "media") {
       loadMediaView();
@@ -7488,35 +7487,15 @@
         mime: it.mime || "",
         msgType: it.msg_type ?? null,
         poster: isVid ? mediaUrlFor(it.sha256, "thumb=1") : "",
-        savedLibraries: Array.isArray(it.photos_saved_libraries) ? it.photos_saved_libraries : [],
-        triage: it.photos_triage ?? null,
-        visualMatches: Array.isArray(it.photos_visual_matches) ? it.photos_visual_matches : [],
-        visualQuality: it.visual_quality ?? null,
-        width: Number(it.width || 0),
-        height: Number(it.height || 0),
-        size: Number(it.size || 0),
-        durationS: Number(it.duration_s || 0),
-        latestTs: it.sent_ts ?? it.ts ?? 0,
       };
     });
 
     gridEl.innerHTML = state.personMediaItems.map((it, idx) => {
       const isVid = isVideoMediaItem(it);
       const url = isVid ? mediaUrlFor(it.sha256, "thumb=1") : mediaUrlFor(it.sha256);
-      const isQueued = it.photos_triage === "queued";
-      const isIgnored = it.photos_triage === "ignored";
       const playBadge = isVid
         ? `<span class="info-play-badge people-video-badge">${Number(it.msg_type) === 11 ? "GIF" : escapeHtml(fmtVideoDuration(it.duration_s))}</span>`
         : "";
-      const photosBadge = renderPhotosStatusBadge(
-        it.photos_saved_libraries,
-        it.photos_triage,
-        it.photos_visual_matches,
-        { visualQuality: it.visual_quality },
-      );
-      const actionBtn = isIgnored
-        ? `<button type="button" class="media-card-ignore-btn is-restore" data-people-ignore="${idx}" title="Restore from Ignored">↺</button>`
-        : `<button type="button" class="media-card-ignore-btn" data-people-ignore="${idx}" title="Ignore">✕</button>`;
       const chatName = it.chat_name || it.chat_jid || "";
       const dateStr = fmtDate(it.sent_ts ?? it.ts);
       const aiAttr = aiTargetAttr(
@@ -7527,14 +7506,9 @@
         }),
       );
       return `
-        <div class="people-media-card${isQueued ? " is-queued" : ""}${isIgnored ? " is-ignored" : ""}" data-person-lb-idx="${idx}" ${aiAttr}>
+        <div class="people-media-card" data-person-lb-idx="${idx}" ${aiAttr}>
           <div class="people-media-thumb-wrap">
-            <label class="media-card-check-wrap" title="Mark to save to Apple Photos">
-              <input type="checkbox" class="media-card-check" data-people-check="${idx}" ${isQueued ? "checked" : ""}>
-            </label>
-            ${actionBtn}
             <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.caption || label)}">
-            <div class="media-card-bottom-left">${photosBadge}</div>
             ${playBadge}
           </div>
           <div class="people-media-meta">
@@ -7545,29 +7519,6 @@
       `;
     }).join("");
 
-    gridEl.querySelectorAll(".media-card-check-wrap").forEach((lbl) => {
-      lbl.addEventListener("click", (ev) => ev.stopPropagation());
-    });
-    gridEl.querySelectorAll("[data-people-check]").forEach((cb) => {
-      cb.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        const idx = Number(cb.dataset.peopleCheck);
-        const it = state.personMediaItems[idx];
-        if (!it?.sha256) return;
-        const ok = await triageMediaItem(it.sha256, cb.checked ? "queued" : "clear");
-        if (!ok) cb.checked = !cb.checked;
-      });
-    });
-    gridEl.querySelectorAll("[data-people-ignore]").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const idx = Number(btn.dataset.peopleIgnore);
-        const it = state.personMediaItems[idx];
-        if (!it?.sha256) return;
-        const nextState = btn.classList.contains("is-restore") ? "clear" : "ignored";
-        triageMediaItem(it.sha256, nextState);
-      });
-    });
     gridEl.querySelectorAll("[data-person-lb-idx]").forEach((card) => {
       card.addEventListener("click", () => {
         const idx = Number(card.dataset.personLbIdx);
@@ -7834,7 +7785,7 @@
       openStatusEl.className = "lightbox-vc-open-status hidden";
     }
 
-    if (!sha || (Array.isArray(savedLibs) && savedLibs.length > 0) || !Array.isArray(visualMatches) || !visualMatches.length) {
+    if (!sha || item?.triageEnabled !== true || (Array.isArray(savedLibs) && savedLibs.length > 0) || !Array.isArray(visualMatches) || !visualMatches.length) {
       state.lightboxVisualMatch = null;
       panel.classList.add("hidden");
       lbEl.classList.remove("has-visual-compare");
@@ -7955,14 +7906,14 @@
     const ignoreBtn = $("#lightbox-triage-ignore-btn");
     if (!bar || !badgeEl || !saveBtn || !ignoreBtn) return;
 
-    if (!sha) {
+    const item = (state.lightboxIndex >= 0 && state.lightboxItems[state.lightboxIndex]) || meta || {};
+    if (!sha || item.triageEnabled !== true) {
       bar.classList.add("hidden");
       badgeEl.innerHTML = "";
       updateLightboxVisualCompare(null, null);
       return;
     }
 
-    const item = (state.lightboxIndex >= 0 && state.lightboxItems[state.lightboxIndex]) || meta || {};
     const savedLibs = item.savedLibraries ?? item.saved_libraries ?? item.photos_saved_libraries ?? [];
     const triage = item.triage ?? item.photos_triage ?? null;
     const visualMatches = item.visualMatches ?? item.visual_matches ?? item.photos_visual_matches ?? [];
@@ -7987,33 +7938,6 @@
     updateLightboxVisualCompare(sha, item);
   }
 
-  function updatePeopleCardElementInPlace(cardEl, it) {
-    if (!cardEl || !it) return;
-    const isQueued = it.photos_triage === "queued";
-    const isIgnored = it.photos_triage === "ignored";
-    cardEl.classList.toggle("is-queued", isQueued);
-    cardEl.classList.toggle("is-ignored", isIgnored);
-    const cb = cardEl.querySelector("[data-people-check]");
-    if (cb) cb.checked = isQueued;
-    const actBtn = cardEl.querySelector("[data-people-ignore]");
-    if (actBtn) {
-      actBtn.classList.toggle("is-restore", isIgnored);
-      actBtn.title = isIgnored ? "Restore from Ignored" : "Ignore";
-      actBtn.textContent = isIgnored ? "↺" : "✕";
-    }
-    const bottomLeft = cardEl.querySelector(".media-card-bottom-left");
-    if (bottomLeft) {
-      bottomLeft.querySelector(".photos-status-badge")?.remove();
-      const badgeHtml = renderPhotosStatusBadge(
-        it.photos_saved_libraries,
-        it.photos_triage,
-        it.photos_visual_matches,
-        { visualQuality: it.visual_quality },
-      );
-      if (badgeHtml) bottomLeft.insertAdjacentHTML("afterbegin", badgeHtml);
-    }
-  }
-
   function syncTriageStateAcrossViews(sha, newTriage) {
     const normSha = String(sha || "").trim().toLowerCase();
     if (!normSha) return;
@@ -8024,15 +7948,6 @@
         lbItem.photos_triage = newTriage;
       }
     }
-
-    state.personMediaItems.forEach((it, peopleIdx) => {
-      if (String(it.sha256 || "").trim().toLowerCase() !== normSha) return;
-      it.photos_triage = newTriage;
-      const peopleCard = document.querySelector(
-        `#people-media-grid .people-media-card[data-person-lb-idx="${peopleIdx}"]`,
-      );
-      updatePeopleCardElementInPlace(peopleCard, it);
-    });
 
     let touchedMedia = false;
     state.mediaItems.forEach((it, mediaIdx) => {
@@ -8539,9 +8454,6 @@
     if ((syncFinished || saveFinished || saveProgressed || visualFinished || visualProgressed) && state.view === "media") {
       refreshMediaGalleryInPlace();
     }
-    if ((syncFinished || saveFinished || saveProgressed) && state.view === "people" && state.activePersonUuids.length) {
-      loadPersonMedia(state.activePersonUuids, false);
-    }
     if (saveFinished && saveJob.error && Number(saveJob.failed || 0) === 0) {
       setMediaBulkAlert("err", saveJob.error);
     }
@@ -8937,7 +8849,7 @@
   function renderMediaBulkBar() {
     const bar = $("#media-bulk-bar");
     if (!bar) return;
-    const showView = state.view === "media" || state.view === "people";
+    const showView = state.view === "media";
     const qs = state.queuedSummary || {};
     const queued = Number(qs.queued_count || 0);
     const queuedBytes = Number(qs.queued_bytes || 0);
@@ -8958,8 +8870,7 @@
       state.mediaBulkSheetOpen = false;
     }
     bar.classList.toggle("hidden", !visible);
-    $("#view-media")?.classList.toggle("has-save-dock", visible && state.view === "media");
-    $("#view-people")?.classList.toggle("has-save-dock", visible && state.view === "people");
+    $("#view-media")?.classList.toggle("has-save-dock", visible);
 
     const expandBtn = $("#media-bulk-expand-btn");
     const moreBtn = $("#media-bulk-more-btn");
@@ -9240,6 +9151,7 @@
         poster: isVid ? mediaUrlFor(it.sha256, "thumb=1") : "",
         savedLibraries: Array.isArray(it.saved_libraries) ? it.saved_libraries : [],
         triage: it.triage ?? null,
+        triageEnabled: true,
         visualMatches: Array.isArray(it.visual_matches) ? it.visual_matches : [],
         visualQuality: it.visual_quality ?? null,
         width: Number(it.width || 0),
@@ -10063,15 +9975,6 @@
       });
       setMediaBulkAlert("", "");
       state.mediaBulkSheetOpen = false;
-      state.personMediaItems.forEach((it, idx) => {
-        if (it.photos_triage === "queued") {
-          it.photos_triage = null;
-          updatePeopleCardElementInPlace(
-            document.querySelector(`#people-media-grid .people-media-card[data-person-lb-idx="${idx}"]`),
-            it,
-          );
-        }
-      });
       if (state.view === "media") {
         await loadMediaGallery({ preserveScroll: true });
       } else {
